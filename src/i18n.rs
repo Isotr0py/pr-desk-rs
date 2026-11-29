@@ -7,6 +7,7 @@ const ZH: &[(&str, &str)] = &[
     ("tb_refresh", "刷新"),
     ("tb_import_url", "+ URL"),
     ("import_url_tooltip", "从 GitHub PR URL 导入（Ctrl+V）"),
+    ("import_url_tooltip_mac", "从 GitHub PR URL 导入（Cmd+V）"),
     ("import_url_title", "从 URL 导入 PR"),
     ("import_url_hint", "粘贴 GitHub Pull Request 地址："),
     (
@@ -62,8 +63,16 @@ const ZH: &[(&str, &str)] = &[
         "↑/↓ 移动 · PgUp/PgDn 翻页 · Enter 详情 · o 浏览器打开 · p 置顶 · 1/2/3 优先级 · Ctrl+V URL 导入 · Ctrl/Shift+点击多选 · / 搜索 · Esc 返回",
     ),
     (
+        "statusbar_hints_mac",
+        "↑/↓ 移动 · PgUp/PgDn 翻页 · Enter 详情 · o 浏览器打开 · p 置顶 · 1/2/3 优先级 · Cmd+V URL 导入 · Ctrl/Shift+点击多选 · / 搜索 · Esc 返回",
+    ),
+    (
         "statusbar_hints_inbox",
-        "↑/↓ 移动 · PgUp/PgDn 翻页 · Enter 预览 / 浏览器打开 · Ctrl+V URL 导入 · Esc 返回 · / 搜索",
+        "↑/↓ 移动 · PgUp/PgDn 翻页 · Enter 预览 / 浏览器打开 · Ctrl+V URL 导入 · Esc 返回",
+    ),
+    (
+        "statusbar_hints_inbox_mac",
+        "↑/↓ 移动 · PgUp/PgDn 翻页 · Enter 预览 / 浏览器打开 · Cmd+V URL 导入 · Esc 返回",
     ),
     ("welcome_title", "欢迎使用 PR Desk"),
     (
@@ -206,6 +215,7 @@ const ZH: &[(&str, &str)] = &[
     ("selbar_count_pre", "已选 "),
     ("selbar_count_post", " 项"),
     ("inbox_title", "通知"),
+    ("inbox_mark_read", "标为已读"),
     ("inbox_mark_all_read", "全部已读"),
     ("inbox_mark_all_read_confirm", "确认全部已读？"),
     ("inbox_unread_only", "只看未读"),
@@ -231,7 +241,7 @@ const ZH: &[(&str, &str)] = &[
     ("font_size_normal", "标准"),
     ("font_size_large", "大"),
     ("review_copy_tip", "复制评审报告（Markdown）"),
-    ("high_score_tooltip", "只看代码质量高分（≥8.0）"),
+    ("high_score_tooltip", "只看代码质量高分（≥{0}）"),
     ("tip_pin", "置顶"),
     ("tip_reject", "不采纳"),
     ("col_title", "标题"),
@@ -282,12 +292,13 @@ const ZH: &[(&str, &str)] = &[
     ("review_retry", "重试评审"),
     ("review_failed_hint", "上次评审失败，点击按钮重试"),
     ("review_score_label", "代码质量"),
+    ("review_score_unscored", "未评分"),
+    ("review_legacy_score", "旧版评分"),
+    ("review_stale_head", "旧 head 评审"),
     ("review_size_prefix", "体量："),
     ("review_time_prefix", "评审时间 "),
-    (
-        "review_dimensions",
-        "质量分项（可读性 20% · 正确性 40% · 测试 20% · 安全 20%）",
-    ),
+    ("review_dimensions", "质量分项（{0}）"),
+    ("review_dimension_weight", "{0} {1}%"),
     ("importance_title", "重要性"),
     ("importance_running", "正在校准 PR 重要性…"),
     ("importance_subtitle", "仓库影响与评审顺序，独立于代码质量"),
@@ -499,12 +510,12 @@ const ZH: &[(&str, &str)] = &[
     ("prog_fetch_pr_diff", "拉取 PR diff…"),
     ("prog_rebuild_base", "重建 base 版本（{0}/{1}）…"),
     ("prog_rebuild_head", "重建 head 版本（{0}/{1}）…"),
-    ("prog_ocr_running", "运行 ocr 评审中（最长 30 分钟）…"),
+    ("prog_ocr_running", "运行 ocr 评审中（最长 {0} 分钟）…"),
     ("prog_parse_ocr", "解析 ocr 结果…"),
     ("ocr_done", "ocr 完成：{0} 条行级评论，{1} 个文件"),
     ("err_missing_sha", "PR 元信息缺少 base/head sha"),
     ("err_empty_diff", "PR diff 为空，无文件可评审"),
-    ("err_ocr_timeout", "ocr 评审超时（30 分钟），已终止"),
+    ("err_ocr_timeout", "ocr 评审超时（{0} 分钟），已终止"),
     ("err_ocr_spawn", "启动 ocr 失败（检查 ocr_path 配置：{0}）"),
     ("err_ocr_no_result", "ocr 未生成 result.json"),
     ("err_ocr_exit", "ocr 退出码 {0}：{1}"),
@@ -526,6 +537,10 @@ const EN: &[(&str, &str)] = &[
     (
         "import_url_tooltip",
         "Import a GitHub PR from its URL (Ctrl+V)",
+    ),
+    (
+        "import_url_tooltip_mac",
+        "Import a GitHub PR from its URL (Cmd+V)",
     ),
     ("import_url_title", "Import PR from URL"),
     ("import_url_hint", "Paste a GitHub pull request URL:"),
@@ -585,8 +600,16 @@ const EN: &[(&str, &str)] = &[
         "↑/↓ move · PgUp/PgDn page · Enter details · o open in browser · p pin · 1/2/3 priority · Ctrl+V import URL · Ctrl/Shift+click multi-select · / search · Esc back",
     ),
     (
+        "statusbar_hints_mac",
+        "↑/↓ move · PgUp/PgDn page · Enter details · o open in browser · p pin · 1/2/3 priority · Cmd+V import URL · Ctrl/Shift+click multi-select · / search · Esc back",
+    ),
+    (
         "statusbar_hints_inbox",
-        "↑/↓ move · PgUp/PgDn page · Enter preview / open in browser · Ctrl+V import URL · Esc back · / search",
+        "↑/↓ move · PgUp/PgDn page · Enter preview / open in browser · Ctrl+V import URL · Esc back",
+    ),
+    (
+        "statusbar_hints_inbox_mac",
+        "↑/↓ move · PgUp/PgDn page · Enter preview / open in browser · Cmd+V import URL · Esc back",
     ),
     ("welcome_title", "Welcome to PR Desk"),
     (
@@ -753,6 +776,7 @@ const EN: &[(&str, &str)] = &[
     ("selbar_count_pre", ""),
     ("selbar_count_post", " selected"),
     ("inbox_title", "Notifications"),
+    ("inbox_mark_read", "Mark as read"),
     ("inbox_mark_all_read", "Mark all read"),
     ("inbox_mark_all_read_confirm", "Confirm mark all read?"),
     ("inbox_unread_only", "Unread only"),
@@ -781,7 +805,7 @@ const EN: &[(&str, &str)] = &[
     ("font_size_normal", "Standard"),
     ("font_size_large", "Large"),
     ("review_copy_tip", "Copy review as Markdown"),
-    ("high_score_tooltip", "High code-quality scores only (≥8.0)"),
+    ("high_score_tooltip", "High code-quality scores only (≥{0})"),
     ("tip_pin", "Pin"),
     ("tip_reject", "Reject"),
     ("col_title", "Title"),
@@ -841,12 +865,13 @@ const EN: &[(&str, &str)] = &[
         "Last review failed; click the button to retry",
     ),
     ("review_score_label", "Code quality"),
+    ("review_score_unscored", "Not scored"),
+    ("review_legacy_score", "Legacy score"),
+    ("review_stale_head", "Review of an older head"),
     ("review_size_prefix", "Size: "),
     ("review_time_prefix", "Reviewed "),
-    (
-        "review_dimensions",
-        "Quality dimensions (readability 20% · correctness 40% · tests 20% · security 20%)",
-    ),
+    ("review_dimensions", "Quality dimensions ({0})"),
+    ("review_dimension_weight", "{0} {1}%"),
     ("importance_title", "Importance"),
     ("importance_running", "Calibrating PR importance…"),
     (
@@ -1095,14 +1120,14 @@ const EN: &[(&str, &str)] = &[
     ("prog_fetch_pr_diff", "Fetching PR diff…"),
     ("prog_rebuild_base", "Rebuilding base version ({0}/{1})…"),
     ("prog_rebuild_head", "Rebuilding head version ({0}/{1})…"),
-    ("prog_ocr_running", "Running ocr review (up to 30 min)…"),
+    ("prog_ocr_running", "Running ocr review (up to {0} min)…"),
     ("prog_parse_ocr", "Parsing ocr result…"),
     ("ocr_done", "ocr done: {0} line comments, {1} files"),
     ("err_missing_sha", "PR metadata missing base/head sha"),
     ("err_empty_diff", "PR diff is empty, nothing to review"),
     (
         "err_ocr_timeout",
-        "ocr review timed out (30 min), terminated",
+        "ocr review timed out ({0} min), terminated",
     ),
     (
         "err_ocr_spawn",
@@ -1124,10 +1149,24 @@ fn lookup(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
+fn platform_key(key: &str, macos: bool) -> &str {
+    if !macos {
+        return key;
+    }
+    match key {
+        "import_url_tooltip" => "import_url_tooltip_mac",
+        "statusbar_hints" => "statusbar_hints_mac",
+        "statusbar_hints_inbox" => "statusbar_hints_inbox_mac",
+        other => other,
+    }
+}
+
 /// 取文案：lang=="en" 走英文表（缺 key 回退中文），其它一律中文。
+/// macOS 的粘贴快捷键自动使用 Cmd，其它平台使用 Ctrl。
 /// key 在两张表都不存在时返回 key 本身并 warn 一次（可见、可 grep；
 /// 返回空串会让界面出现无字按钮且无法排查）。
 pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
+    let key = platform_key(key, cfg!(target_os = "macos"));
     let s = if lang == "en" {
         lookup(EN, key).or_else(|| lookup(ZH, key))
     } else {
@@ -1182,6 +1221,53 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_follow_platform_and_inbox_does_not_advertise_search() {
+        for (base, mac) in [
+            ("import_url_tooltip", "import_url_tooltip_mac"),
+            ("statusbar_hints", "statusbar_hints_mac"),
+            ("statusbar_hints_inbox", "statusbar_hints_inbox_mac"),
+        ] {
+            assert_eq!(platform_key(base, false), base);
+            assert_eq!(platform_key(base, true), mac);
+        }
+        for table in [ZH, EN] {
+            for key in [
+                "import_url_tooltip",
+                "statusbar_hints",
+                "statusbar_hints_inbox",
+            ] {
+                let ctrl = lookup(table, platform_key(key, false)).unwrap();
+                let cmd = lookup(table, platform_key(key, true)).unwrap();
+                assert!(ctrl.contains("Ctrl+V"), "{ctrl}");
+                assert!(!ctrl.contains("Cmd+V"), "{ctrl}");
+                assert!(cmd.contains("Cmd+V"), "{cmd}");
+                assert!(!cmd.contains("Ctrl+V"), "{cmd}");
+            }
+            for macos in [false, true] {
+                let hints = lookup(table, platform_key("statusbar_hints_inbox", macos)).unwrap();
+                assert!(!hints.contains("/ 搜索"), "{hints}");
+                assert!(!hints.contains("/ search"), "{hints}");
+            }
+        }
+        let shortcut = if cfg!(target_os = "macos") {
+            "Cmd+V"
+        } else {
+            "Ctrl+V"
+        };
+        assert!(tr("en", "import_url_tooltip").contains(shortcut));
+        assert!(tr("en", "statusbar_hints_inbox").contains(shortcut));
+    }
+
+    #[test]
+    fn single_and_bulk_mark_read_have_distinct_labels() {
+        for lang in ["zh", "en"] {
+            assert_ne!(tr(lang, "inbox_mark_read"), tr(lang, "inbox_mark_all_read"));
+        }
+        assert_eq!(tr("zh", "inbox_mark_read"), "标为已读");
+        assert_eq!(tr("en", "inbox_mark_read"), "Mark as read");
+    }
+
+    #[test]
     fn trf_replaces_placeholders() {
         assert_eq!(
             trf("zh", "added_review", &["o/r", "42"]),
@@ -1198,5 +1284,26 @@ mod tests {
         );
         // 未知 key：trf 拿到的模板是 key 本身，占位符原样保留
         assert_eq!(trf("zh", "missing_key", &["x"]), "missing_key");
+    }
+
+    #[test]
+    fn ocr_timeout_messages_format_runtime_minutes() {
+        for lang in ["zh", "en"] {
+            for key in ["prog_ocr_running", "err_ocr_timeout"] {
+                assert!(tr(lang, key).contains("{0}"));
+                assert!(!tr(lang, key).contains("30"));
+                let message = trf(lang, key, &["45"]);
+                assert!(message.contains("45"), "{message}");
+                assert!(!message.contains("{0}"), "{message}");
+            }
+        }
+        assert_eq!(
+            trf("zh", "err_ocr_timeout", &["45"]),
+            "ocr 评审超时（45 分钟），已终止"
+        );
+        assert_eq!(
+            trf("en", "err_ocr_timeout", &["45"]),
+            "ocr review timed out (45 min), terminated"
+        );
     }
 }

@@ -7,6 +7,26 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+pub const DEFAULT_LLM_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_POLL_INTERVAL_MIN: u64 = 5;
+pub const POLL_INTERVAL_MIN: u64 = 1;
+pub const POLL_INTERVAL_MAX: u64 = 120;
+
+pub fn normalize_llm_base_url(value: &str) -> String {
+    let value = value.trim().trim_end_matches('/');
+    if value.is_empty() {
+        DEFAULT_LLM_BASE_URL.into()
+    } else {
+        value.into()
+    }
+}
+
+pub fn normalize_poll_interval_min(value: impl Into<i128>) -> u64 {
+    value
+        .into()
+        .clamp(POLL_INTERVAL_MIN as i128, POLL_INTERVAL_MAX as i128) as u64
+}
+
 const TEMPLATE: &str = r#"# PR Desk 桌面端配置（也可在应用内 ⚙ 设置页修改，保存后即时生效）
 # AstrBot 服务器地址（插件 web API 挂载于 /api/v1/plugins/extensions/astrbot_plugin_github_pr_review）
 server_url = "http://127.0.0.1:6185"
@@ -113,7 +133,7 @@ pub struct Config {
     pub kimi_cli_path: String,
     /// Kimi CLI 工作区根目录（空/相对路径均锚定 data_dir）
     pub kimi_workspace_root: String,
-    /// 远程数据源档案列表（自定义档；"default" 档由顶层键合成，见 load 的兼容迁移）
+    /// 远程数据源档案列表（仅自定义档；"default" 档始终由顶层键派生，不存入此列表）
     pub profiles: Vec<Profile>,
     /// 当前数据源："local" = 本地模式；"default" = 顶层 server_url/sync_token；其它 = profiles 里的档案名
     pub active_profile: String,
@@ -132,12 +152,12 @@ impl Default for Config {
             github_token: None,
             proxy: String::new(),
             repos: Vec::new(),
-            poll_interval_min: 5,
+            poll_interval_min: DEFAULT_POLL_INTERVAL_MIN,
             theme: "light".into(),
             language: "zh".into(),
             font_scale: 1.0,
             renderer: String::new(),
-            llm_base_url: "https://api.openai.com/v1".into(),
+            llm_base_url: DEFAULT_LLM_BASE_URL.into(),
             llm_api_key: None,
             llm_model: String::new(),
             ocr_path: "ocr".into(),
@@ -286,23 +306,21 @@ impl Config {
             .or_else(|| self.llm_api_key.clone().filter(|t| !t.is_empty()))
     }
 
+    pub fn default_profile(&self) -> Profile {
+        Profile {
+            name: "default".into(),
+            server_url: self.server_url.clone(),
+            sync_token: self.sync_token.clone(),
+            api_key: self.astrbot_api_key.clone(),
+        }
+    }
+
     /// 当前生效的同步档案："local" → None（本地模式）；"default" → 用顶层键构造；
     /// 其它 → profiles 查找。sync_token 为空一律视为 None（同步关闭）。
     pub fn active_sync(&self) -> Option<Profile> {
         match self.active_profile.as_str() {
             "local" => None,
-            "default" => {
-                if self.sync_token.is_empty() {
-                    None
-                } else {
-                    Some(Profile {
-                        name: "default".into(),
-                        server_url: self.server_url.clone(),
-                        sync_token: self.sync_token.clone(),
-                        api_key: self.astrbot_api_key.clone(),
-                    })
-                }
-            }
+            "default" => Some(self.default_profile()).filter(|p| !p.sync_token.is_empty()),
             name => self
                 .profiles
                 .iter()
@@ -312,9 +330,9 @@ impl Config {
         }
     }
 
-    /// "default" 档案是否可用：顶层 sync_token 非空（load 的迁移会同时合成进 profiles）。
+    /// "default" 档案是否可用：顶层 sync_token 非空。
     pub fn has_default_profile(&self) -> bool {
-        !self.sync_token.is_empty() || self.profiles.iter().any(|p| p.name == "default")
+        !self.sync_token.is_empty()
     }
 
     /// 档案是否存在（local 恒存在；default 需顶层 token；自定义查 profiles）。
@@ -333,7 +351,7 @@ impl Config {
         out.extend(
             self.profiles
                 .iter()
-                .filter(|p| !is_reserved_profile_name(&p.name))
+                .filter(|p| valid_profile_name(&p.name) && !is_reserved_profile_name(&p.name))
                 .map(|p| p.name.clone()),
         );
         out
@@ -380,7 +398,10 @@ impl Config {
                     .filter(|s| !s.is_empty())
                     .collect();
             } else if let Some(v) = parse_value(line, "poll_interval_min") {
-                cfg.poll_interval_min = v.trim().parse().unwrap_or(5);
+                cfg.poll_interval_min = match v.trim().parse::<i128>() {
+                    Ok(n) => normalize_poll_interval_min(n),
+                    Err(_) => DEFAULT_POLL_INTERVAL_MIN,
+                };
             } else if let Some(v) = parse_value(line, "theme") {
                 // 只认四种主题，其它值（老配置、手写错误）回退默认
                 let v = unquote(v);
@@ -410,10 +431,7 @@ impl Config {
                     ),
                 }
             } else if let Some(v) = parse_value(line, "llm_base_url") {
-                let v = unquote(v);
-                if !v.is_empty() {
-                    cfg.llm_base_url = v;
-                }
+                cfg.llm_base_url = normalize_llm_base_url(&unquote(v));
             } else if let Some(v) = parse_value(line, "llm_api_key") {
                 cfg.llm_api_key = Some(unquote(v)).filter(|t| !t.is_empty());
             } else if let Some(v) = parse_value(line, "llm_model") {
@@ -453,16 +471,6 @@ impl Config {
                 cfg.panel_width = v.trim().parse::<f64>().ok().filter(|n| *n > 0.0);
             }
         }
-        // 兼容迁移：顶层 sync_token 非空 = 旧版单服务器配置 → 合成 "default" 档（不落新键，
-        // 值始终与顶层键同步：active_sync("default") 直接用顶层键构造）
-        if !cfg.sync_token.is_empty() && !cfg.profiles.iter().any(|p| p.name == "default") {
-            cfg.profiles.push(Profile {
-                name: "default".into(),
-                server_url: cfg.server_url.clone(),
-                sync_token: cfg.sync_token.clone(),
-                api_key: cfg.astrbot_api_key.clone(),
-            });
-        }
         // active_profile 缺省：有顶层 sync_token 的旧配置落 "default"，否则本地模式
         cfg.active_profile = match active {
             Some(name) => name,
@@ -497,11 +505,17 @@ impl Config {
             ),
             ("proxy", quote(&self.proxy)),
             ("repos", repos_toml),
-            ("poll_interval_min", self.poll_interval_min.to_string()),
+            (
+                "poll_interval_min",
+                normalize_poll_interval_min(self.poll_interval_min).to_string(),
+            ),
             ("theme", quote(&self.theme)),
             ("language", quote(&self.language)),
             ("font_scale", self.font_scale.to_string()),
-            ("llm_base_url", quote(&self.llm_base_url)),
+            (
+                "llm_base_url",
+                quote(&normalize_llm_base_url(&self.llm_base_url)),
+            ),
             (
                 "llm_api_key",
                 quote(self.llm_api_key.as_deref().unwrap_or("")),
@@ -869,6 +883,69 @@ mod tests {
     }
 
     #[test]
+    fn llm_base_url_empty_normalizes_on_load_and_save() {
+        let dir = std::env::temp_dir().join(format!("prdesk-cfg-llm-base-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        for value in ["\"\"", "\"   \""] {
+            std::fs::write(&path, format!("llm_base_url = {value}\n")).unwrap();
+            assert_eq!(
+                Config::load(&path).unwrap().llm_base_url,
+                DEFAULT_LLM_BASE_URL
+            );
+        }
+
+        let mut cfg = Config::default();
+        cfg.llm_base_url = "   ".into();
+        cfg.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("llm_base_url = \"{DEFAULT_LLM_BASE_URL}\"")));
+        assert_eq!(
+            Config::load(&path).unwrap().llm_base_url,
+            DEFAULT_LLM_BASE_URL
+        );
+
+        std::fs::write(&path, "llm_base_url = \" http://localhost:11434/v1 \"\n").unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().llm_base_url,
+            "http://localhost:11434/v1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_interval_is_normalized_on_parse_and_save() {
+        assert_eq!(normalize_poll_interval_min(i128::MIN), POLL_INTERVAL_MIN);
+        assert_eq!(normalize_poll_interval_min(i128::MAX), POLL_INTERVAL_MAX);
+        let dir = std::env::temp_dir().join(format!("prdesk-cfg-poll-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (value, want) in [
+            ("-1", POLL_INTERVAL_MIN),
+            ("0", POLL_INTERVAL_MIN),
+            ("1", POLL_INTERVAL_MIN),
+            ("120", POLL_INTERVAL_MAX),
+            ("121", POLL_INTERVAL_MAX),
+            ("18446744073709551615", POLL_INTERVAL_MAX),
+            ("invalid", DEFAULT_POLL_INTERVAL_MIN),
+        ] {
+            std::fs::write(&path, format!("poll_interval_min = {value}\n")).unwrap();
+            assert_eq!(Config::load(&path).unwrap().poll_interval_min, want);
+        }
+
+        let mut cfg = Config::default();
+        cfg.poll_interval_min = u64::MAX;
+        cfg.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("poll_interval_min = 120"));
+        assert_eq!(
+            Config::load(&path).unwrap().poll_interval_min,
+            POLL_INTERVAL_MAX
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unconfigured_detection() {
         assert!(Config::default().is_unconfigured());
         let mut c = Config::default();
@@ -952,16 +1029,14 @@ mod tests {
         )
         .unwrap();
         let cfg = Config::load(&path).unwrap();
-        // 迁移：合成 default 档；active_profile 缺省落 "default"
-        assert!(
-            cfg.profiles
-                .contains(&profile("default", "http://nas:6185", "tok-1", "ak-1"))
+        // 迁移：default 档从顶层键派生，不进入自定义档案列表
+        assert!(cfg.profiles.is_empty());
+        assert_eq!(
+            cfg.default_profile(),
+            profile("default", "http://nas:6185", "tok-1", "ak-1")
         );
         assert_eq!(cfg.active_profile, "default");
-        assert_eq!(
-            cfg.active_sync(),
-            Some(profile("default", "http://nas:6185", "tok-1", "ak-1"))
-        );
+        assert_eq!(cfg.active_sync(), Some(cfg.default_profile()));
         assert_eq!(
             cfg.profile_names(),
             vec!["local".to_string(), "default".to_string()]
@@ -975,6 +1050,7 @@ mod tests {
         );
         assert!(text.contains("active_profile = \"default\""));
         let reloaded = Config::load(&path).unwrap();
+        assert!(reloaded.profiles.is_empty());
         assert_eq!(reloaded.active_profile, "default");
         assert!(reloaded.has_profile("default"));
         let _ = std::fs::remove_dir_all(&dir);

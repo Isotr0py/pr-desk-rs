@@ -2,7 +2,8 @@
 
 use egui::{Color32, FontId, RichText, Ui};
 use pr_desk_rs::diffview::LineKind;
-use pr_desk_rs::i18n::tr;
+use pr_desk_rs::github::CheckState;
+use pr_desk_rs::i18n::{tr, trf};
 
 use crate::state::*;
 use crate::{EguiApp, avatars};
@@ -34,13 +35,14 @@ pub fn ci_color(ci: &str) -> Color32 {
 }
 
 pub fn score_color(s: f64, dark: bool) -> Color32 {
+    let high = pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD;
     match (s, dark) {
         (s, false) if s >= 9.0 => Color32::from_rgb(9, 105, 218),
-        (s, false) if s >= 8.0 => Color32::from_rgb(26, 127, 55),
+        (s, false) if s >= high => Color32::from_rgb(26, 127, 55),
         (s, false) if s >= 7.0 => Color32::from_rgb(154, 103, 0),
         (s, false) if s >= 6.0 => Color32::from_rgb(188, 76, 0),
         (s, true) if s >= 9.0 => Color32::from_rgb(88, 166, 255),
-        (s, true) if s >= 8.0 => Color32::from_rgb(63, 185, 80),
+        (s, true) if s >= high => Color32::from_rgb(63, 185, 80),
         (s, true) if s >= 7.0 => Color32::from_rgb(210, 153, 34),
         (s, true) if s >= 6.0 => Color32::from_rgb(240, 136, 62),
         _ => kind_color(LineKind::Del, dark),
@@ -65,14 +67,21 @@ pub fn severity_color(sev: &str, dark: bool) -> Color32 {
 
 // ── Checks / Files 的 JSON 解析（Msg::Panel / PanelLive / NotifDetail 共用）──
 
-pub fn parse_checks_json(json: &str) -> Vec<(String, String)> {
+pub fn parse_checks_json(json: &str) -> Vec<(String, CheckState)> {
     serde_json::from_str::<Vec<serde_json::Value>>(json)
         .unwrap_or_default()
         .iter()
-        .map(|c| {
+        .map(|check| {
+            let conclusion = check["conclusion"].as_str();
+            // 新数据已是规范三态；旧缓存只有 conclusion，按已完成检查解析。
+            let status = check["status"].as_str().or_else(|| {
+                conclusion
+                    .filter(|conclusion| !conclusion.is_empty())
+                    .map(|_| "completed")
+            });
             (
-                c["name"].as_str().unwrap_or("").to_string(),
-                c["conclusion"].as_str().unwrap_or("").to_string(),
+                check["name"].as_str().unwrap_or("").to_string(),
+                CheckState::from_check_run(status, conclusion),
             )
         })
         .collect()
@@ -555,6 +564,20 @@ struct ImportanceGroupView {
     fraction: f32,
 }
 
+fn importance_group_label(group: &str, lang: &str) -> String {
+    let key = match group {
+        "how_bad" => "importance_group_how_bad",
+        "release" => "importance_group_release",
+        "who_it_hits" => "importance_group_who_it_hits",
+        "evidence" => "importance_group_evidence",
+        "community" => "importance_group_community",
+        "pr_signals" => "importance_group_pr_signals",
+        "penalty" => "importance_group_penalty",
+        _ => "importance_factor_unknown",
+    };
+    tr(lang, key).to_string()
+}
+
 fn importance_group_views(importance: &ImportanceProps, lang: &str) -> Vec<ImportanceGroupView> {
     IMPORTANCE_GROUPS
         .iter()
@@ -562,20 +585,9 @@ fn importance_group_views(importance: &ImportanceProps, lang: &str) -> Vec<Impor
             let label = importance
                 .factors
                 .iter()
-                .find(|factor| factor.group == *group)
-                .map(|factor| factor.label.clone())
-                .unwrap_or_else(|| {
-                    let key = match *group {
-                        "how_bad" => "importance_group_how_bad",
-                        "release" => "importance_group_release",
-                        "who_it_hits" => "importance_group_who_it_hits",
-                        "evidence" => "importance_group_evidence",
-                        "community" => "importance_group_community",
-                        "pr_signals" => "importance_group_pr_signals",
-                        _ => "importance_group_penalty",
-                    };
-                    tr(lang, key).to_string()
-                });
+                .find(|factor| factor.group == *group && !factor.label_key.is_empty())
+                .map(|factor| tr(lang, &factor.label_key).to_string())
+                .unwrap_or_else(|| importance_group_label(group, lang));
             let points = importance
                 .factors
                 .iter()
@@ -812,6 +824,59 @@ fn importance_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
     importance_section(ui, &importance, lang);
 }
 
+fn quality_score_text(score: Option<f32>, lang: &str) -> String {
+    score.map_or_else(
+        || tr(lang, "review_score_unscored").to_string(),
+        |score| format!("{score:.1}"),
+    )
+}
+
+fn quality_dimensions_title(lang: &str) -> String {
+    let dimensions = pr_desk_rs::reviewer::QUALITY_DIMENSION_SPECS
+        .iter()
+        .map(|spec| {
+            let percent = spec.weight * 100.0;
+            let percent = if percent.fract() == 0.0 {
+                format!("{percent:.0}")
+            } else {
+                percent.to_string()
+            };
+            let label = dim_label(spec.key, lang);
+            trf(lang, "review_dimension_weight", &[&label, &percent])
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    trf(lang, "review_dimensions", &[&dimensions])
+}
+
+fn quality_dimension_label(label: &str, lang: &str) -> String {
+    pr_desk_rs::reviewer::QUALITY_DIMENSION_SPECS
+        .iter()
+        .find(|spec| {
+            spec.key == label
+                || dim_label(spec.key, "zh") == label
+                || dim_label(spec.key, "en") == label
+        })
+        .map(|spec| dim_label(spec.key, lang).into_owned())
+        .unwrap_or_else(|| label.to_string())
+}
+
+fn quality_provenance_labels(
+    scoring_version: &str,
+    review_head: &str,
+    current_head: &str,
+    lang: &str,
+) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    if scoring_version != pr_desk_rs::reviewer::QUALITY_SCORING_VERSION {
+        labels.push(tr(lang, "review_legacy_score"));
+    }
+    if !review_head.is_empty() && !current_head.is_empty() && review_head != current_head {
+        labels.push(tr(lang, "review_stale_head"));
+    }
+    labels
+}
+
 fn quality_tab(app: &mut EguiApp, ui: &mut Ui, rv: &ReviewProps, lang: &str) {
     let (running, progress) = app
         .panel
@@ -844,14 +909,37 @@ fn quality_tab(app: &mut EguiApp, ui: &mut Ui, rv: &ReviewProps, lang: &str) {
     }
     // 评分 + 体量行 + 评审时间
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("{:.1}", rv.score))
-                .size(22.0)
-                .strong()
-                .color(score_color(rv.score as f64, ui.visuals().dark_mode)),
-        );
-        ui.weak(format!("/10 · {}", tr(lang, "review_score_label")));
+        if let Some(score) = rv.score {
+            ui.label(
+                RichText::new(quality_score_text(rv.score, lang))
+                    .size(22.0)
+                    .strong()
+                    .color(score_color(score as f64, ui.visuals().dark_mode)),
+            );
+            ui.weak(format!("/10 · {}", tr(lang, "review_score_label")));
+        } else {
+            ui.label(
+                RichText::new(tr(lang, "review_score_unscored"))
+                    .size(22.0)
+                    .strong(),
+            );
+            ui.weak(format!("· {}", tr(lang, "review_score_label")));
+        }
     });
+    let current_head = app
+        .panel
+        .as_ref()
+        .map(|panel| panel.head_sha.as_str())
+        .unwrap_or("");
+    let provenance =
+        quality_provenance_labels(&rv.scoring_version, &rv.head_sha, current_head, lang);
+    if !provenance.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for label in provenance {
+                ui.weak(format!("· {label}"));
+            }
+        });
+    }
     if !rv.size_line.is_empty() {
         ui.weak(format!(
             "{}{}",
@@ -869,11 +957,11 @@ fn quality_tab(app: &mut EguiApp, ui: &mut Ui, rv: &ReviewProps, lang: &str) {
     // 维度分
     if !rv.dimensions.is_empty() {
         ui.add_space(4.0);
-        ui.label(tr(lang, "review_dimensions"));
+        ui.label(quality_dimensions_title(lang));
         for (label, score) in &rv.dimensions {
             // 维度名来自 LLM 输出、长度不可控——行内换行防溢出
             ui.horizontal_wrapped(|ui| {
-                ui.monospace(format!("{label}"));
+                ui.monospace(quality_dimension_label(label, lang));
                 let frac = (*score / 10.0).clamp(0.0, 1.0);
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(120.0, 8.0), egui::Sense::hover());
@@ -996,7 +1084,18 @@ fn convo_tab(app: &mut EguiApp, ui: &mut Ui, convo: &[PlainConvoEntry], lang: &s
     }
 }
 
-fn checks_tab(ui: &mut Ui, checks: &[(String, String)], lang: &str) {
+fn check_label(state: CheckState, lang: &str) -> &'static str {
+    tr(
+        lang,
+        match state {
+            CheckState::Success => "check_success",
+            CheckState::Failure => "check_failure",
+            CheckState::Pending => "check_pending",
+        },
+    )
+}
+
+fn checks_tab(ui: &mut Ui, checks: &[(String, CheckState)], lang: &str) {
     if checks.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(24.0);
@@ -1005,15 +1104,10 @@ fn checks_tab(ui: &mut Ui, checks: &[(String, String)], lang: &str) {
         });
         return;
     }
-    for (name, conclusion) in checks {
+    for (name, state) in checks {
         // CI 检查名可非常长（如 "ci/circleci: build_linux_wheel_..."）——行内换行防溢出
         ui.horizontal_wrapped(|ui| {
-            let (label, color) = match conclusion.as_str() {
-                "success" => (tr(lang, "check_success"), ci_color("success")),
-                "pending" | "" => (tr(lang, "check_pending"), ci_color("pending")),
-                _ => (tr(lang, "check_failure"), ci_color("failure")),
-            };
-            ui.colored_label(color, label);
+            ui.colored_label(ci_color(state.as_str()), check_label(*state, lang));
             ui.label(name);
         });
     }
@@ -1065,8 +1159,9 @@ mod tests {
 
     #[test]
     fn score_colors_have_five_distinct_tiers() {
+        let high = pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD;
         for dark in [false, true] {
-            let colors = [5.9, 6.0, 7.0, 8.0, 9.0].map(|score| score_color(score, dark));
+            let colors = [5.9, 6.0, 7.0, high, 9.0].map(|score| score_color(score, dark));
             for pair in colors.windows(2) {
                 assert_ne!(pair[0], pair[1], "相邻评分档位必须有不同颜色");
             }
@@ -1075,8 +1170,117 @@ mod tests {
             }
             assert_eq!(score_color(6.9, dark), score_color(6.0, dark));
             assert_eq!(score_color(7.9, dark), score_color(7.0, dark));
-            assert_eq!(score_color(8.9, dark), score_color(8.0, dark));
+            assert_eq!(score_color(high + 0.9, dark), score_color(high, dark));
+            assert_ne!(score_color(high - 0.1, dark), score_color(high, dark));
         }
+    }
+
+    #[test]
+    fn checks_use_normalized_state_for_new_and_legacy_json() {
+        let checks = parse_checks_json(
+            &serde_json::json!([
+                {"name": "new-success", "conclusion": "success"},
+                {"name": "new-failure", "conclusion": "failure"},
+                {"name": "new-pending", "conclusion": "pending"},
+                {"name": "old-neutral", "conclusion": "neutral"},
+                {"name": "old-skipped", "conclusion": "skipped"},
+                {"name": "old-running", "status": "in_progress", "conclusion": null},
+                {"name": "old-timeout", "status": "completed", "conclusion": "timed_out"},
+                {"name": "unknown", "status": "completed", "conclusion": "future_state"}
+            ])
+            .to_string(),
+        );
+        let states: Vec<CheckState> = checks.into_iter().map(|(_, state)| state).collect();
+        assert_eq!(
+            states,
+            vec![
+                CheckState::Success,
+                CheckState::Failure,
+                CheckState::Pending,
+                CheckState::Success,
+                CheckState::Success,
+                CheckState::Pending,
+                CheckState::Failure,
+                CheckState::Pending,
+            ]
+        );
+        assert_eq!(check_label(CheckState::Success, "en"), "Passed");
+        assert_eq!(check_label(CheckState::Pending, "en"), "Running");
+        assert_eq!(check_label(CheckState::Failure, "en"), "Failed");
+    }
+
+    #[test]
+    fn quality_score_distinguishes_unscored_from_zero() {
+        assert_eq!(quality_score_text(None, "zh"), "未评分");
+        assert_eq!(quality_score_text(None, "en"), "Not scored");
+        assert_eq!(quality_score_text(Some(0.0), "zh"), "0.0");
+        assert_eq!(quality_score_text(Some(0.0), "en"), "0.0");
+    }
+
+    #[test]
+    fn quality_weights_and_labels_follow_specs_and_current_language() {
+        for lang in ["zh", "en"] {
+            let title = quality_dimensions_title(lang);
+            for spec in pr_desk_rs::reviewer::QUALITY_DIMENSION_SPECS {
+                let label = dim_label(spec.key, lang);
+                assert!(title.contains(label.as_ref()), "{title}");
+                let percent = spec.weight * 100.0;
+                assert!(title.contains(&format!("{percent:.0}%")), "{title}");
+                assert_eq!(quality_dimension_label(spec.key, lang), label);
+                assert_eq!(
+                    quality_dimension_label(dim_label(spec.key, "zh").as_ref(), lang),
+                    label
+                );
+                assert_eq!(
+                    quality_dimension_label(dim_label(spec.key, "en").as_ref(), lang),
+                    label
+                );
+            }
+        }
+        assert_eq!(
+            quality_dimension_label("custom_dimension", "en"),
+            "custom_dimension"
+        );
+    }
+
+    #[test]
+    fn quality_provenance_marks_legacy_scores_and_old_heads() {
+        let current = pr_desk_rs::reviewer::QUALITY_SCORING_VERSION;
+        assert!(quality_provenance_labels(current, "head-a", "head-a", "zh").is_empty());
+        assert!(quality_provenance_labels(current, "head-a", "", "zh").is_empty());
+        assert_eq!(
+            quality_provenance_labels("legacy", "head-a", "head-a", "en"),
+            vec!["Legacy score"]
+        );
+        assert_eq!(
+            quality_provenance_labels(current, "head-a", "head-b", "zh"),
+            vec!["旧 head 评审"]
+        );
+        assert_eq!(
+            quality_provenance_labels("legacy", "head-a", "head-b", "en"),
+            vec!["Legacy score", "Review of an older head"]
+        );
+    }
+
+    #[test]
+    fn importance_group_labels_ignore_language_snapshots() {
+        let importance = ImportanceProps {
+            factors: vec![ImportanceFactorProps {
+                group: "how_bad".into(),
+                label: "缺陷严重度".into(),
+                label_key: "importance_group_how_bad".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            importance_group_views(&importance, "en")[0].label,
+            "How bad"
+        );
+        assert_eq!(
+            importance_group_views(&importance, "zh")[0].label,
+            "缺陷严重度"
+        );
     }
 
     #[test]

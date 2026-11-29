@@ -9,13 +9,10 @@ pub mod github;
 pub mod i18n;
 pub mod importance;
 pub mod importance_llm;
-pub mod markdown;
 pub mod ocr;
 pub mod reviewer;
 pub mod selection;
 pub mod sync;
-
-use anyhow::Context;
 
 /// exe 所在目录（便携应用锚点）；取不到 exe 路径时回退当前目录。
 pub fn exe_dir() -> std::path::PathBuf {
@@ -69,10 +66,11 @@ pub fn http_client_builder(
             || proxy.starts_with("socks5h://");
         anyhow::ensure!(
             scheme_ok,
-            "代理地址格式无效：{proxy}（需形如 http://host:port 或 socks5://host:port）"
+            "代理地址格式无效（需形如 http://host:port 或 socks5://host:port）"
         );
-        let p = reqwest::Proxy::all(proxy)
-            .context("代理地址解析失败（需形如 http://host:port 或 socks5://host:port）")?;
+        let p = reqwest::Proxy::all(proxy).map_err(|_| {
+            anyhow::anyhow!("代理地址解析失败（需形如 http://host:port 或 socks5://host:port）")
+        })?;
         b = b.proxy(p);
     }
     Ok(b)
@@ -90,6 +88,11 @@ pub struct GroupSection {
     pub key: &'static str,
     pub title: String,
     pub idxs: Vec<usize>,
+}
+
+/// 高分快筛只有关闭和 reviewer 统一阈值两态；NULL/0 分都不属于高分。
+pub fn passes_high_quality_filter(score: Option<f64>, min_score: f32) -> bool {
+    min_score <= 0.0 || score.is_some_and(reviewer::is_high_quality)
 }
 
 /// 行数据 → 分组。分区顺序固定：Pinned → 看板 → 待评审 → 已评审 → 不采纳 → 已合入/已关闭；
@@ -114,7 +117,7 @@ pub fn build_sections(
                 .collect();
             if sort_col != "upd" {
                 // 默认列之外才重排（upd 降序 = SQL 输入序，省一次排序且零风险）
-                idx.sort_by(|&a, &b| col_cmp(&rows[a], &rows[b], sort_col, sort_asc));
+                idx.sort_by(|&a, &b| compare_rows(&rows[a], &rows[b], sort_col, sort_asc));
             } else if sort_asc {
                 // upd 升序（最旧在前）：输入序反转
                 idx.reverse();
@@ -157,17 +160,71 @@ pub fn build_sections(
     out
 }
 
-/// 列排序比较器；importance 缺失值始终排最后。未知列回退 updated_at。
-fn col_cmp(
+pub type RowComparator = fn(&serde_json::Value, &serde_json::Value, bool) -> std::cmp::Ordering;
+
+/// 列排序规格：比较器与首次点击方向放在一起，避免表头另维护列名白名单。
+pub struct ColSortSpec {
+    pub id: &'static str,
+    pub compare: RowComparator,
+    pub default_asc: bool,
+}
+
+fn directed(ordering: std::cmp::Ordering, sort_asc: bool) -> std::cmp::Ordering {
+    if sort_asc {
+        ordering
+    } else {
+        ordering.reverse()
+    }
+}
+
+fn str_of(r: &serde_json::Value, key: &str) -> String {
+    r[key].as_str().unwrap_or("").to_lowercase()
+}
+
+fn num(r: &serde_json::Value, key: &str) -> i64 {
+    r[key].as_i64().unwrap_or(0)
+}
+
+fn text_cmp(
     a: &serde_json::Value,
     b: &serde_json::Value,
-    col: &str,
+    sort_asc: bool,
+    key: &str,
+) -> std::cmp::Ordering {
+    directed(str_of(a, key).cmp(&str_of(b, key)), sort_asc)
+}
+
+fn num_cmp(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    sort_asc: bool,
+    key: &str,
+) -> std::cmp::Ordering {
+    directed(num(a, key).cmp(&num(b, key)), sort_asc)
+}
+
+fn priority_cmp(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
     sort_asc: bool,
 ) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let str_of = |r: &serde_json::Value, k: &str| r[k].as_str().unwrap_or("").to_lowercase();
-    let num = |r: &serde_json::Value, k: &str| r[k].as_i64().unwrap_or(0);
-    let assignee_key = |r: &serde_json::Value| match &r["assignees"] {
+    num_cmp(a, b, sort_asc, "priority")
+}
+
+fn number_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    num_cmp(a, b, sort_asc, "number")
+}
+
+fn title_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    text_cmp(a, b, sort_asc, "title")
+}
+
+fn author_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    text_cmp(a, b, sort_asc, "author")
+}
+
+fn assignee_key(r: &serde_json::Value) -> String {
+    match &r["assignees"] {
         serde_json::Value::Array(items) => items
             .iter()
             .filter_map(|item| item.as_str())
@@ -179,67 +236,178 @@ fn col_cmp(
             .join(",")
             .to_lowercase(),
         _ => String::new(),
+    }
+}
+
+fn assignees_cmp(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    sort_asc: bool,
+) -> std::cmp::Ordering {
+    directed(assignee_key(a).cmp(&assignee_key(b)), sort_asc)
+}
+
+fn turn_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    text_cmp(a, b, sort_asc, "turn")
+}
+
+fn review_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    text_cmp(a, b, sort_asc, "review_decision")
+}
+
+/// CI：failure < pending < 无/其它 < success（升序 = 失败在前）。
+fn ci_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    let rank = |r: &serde_json::Value| match r["ci_status"].as_str().unwrap_or("") {
+        "failure" => 0,
+        "pending" => 1,
+        "success" => 3,
+        _ => 2,
     };
-    let ordering = match col {
-        "priority" => num(a, "priority").cmp(&num(b, "priority")),
-        "num" => num(a, "number").cmp(&num(b, "number")),
-        "title" => str_of(a, "title").cmp(&str_of(b, "title")),
-        "author" => str_of(a, "author").cmp(&str_of(b, "author")),
-        "assignees" => assignee_key(a).cmp(&assignee_key(b)),
-        "turn" => str_of(a, "turn").cmp(&str_of(b, "turn")),
-        "review" => str_of(a, "review_decision").cmp(&str_of(b, "review_decision")),
-        // CI：failure < pending < 无/其它 < success（升序 = 失败在前）
-        "ci" => {
-            let rank = |r: &serde_json::Value| match r["ci_status"].as_str().unwrap_or("") {
-                "failure" => 0,
-                "pending" => 1,
-                "success" => 3,
-                _ => 2,
-            };
-            rank(a).cmp(&rank(b))
-        }
-        // Size：XS < S < M < L < XL
-        "size" => {
-            let rank = |r: &serde_json::Value| match r["size_label"].as_str().unwrap_or("") {
-                "XS" => 0,
-                "S" => 1,
-                "M" => 2,
-                "L" => 3,
-                "XL" => 4,
-                _ => 2,
-            };
-            rank(a).cmp(&rank(b))
-        }
-        "changes" => {
-            let ca = num(a, "additions") + num(a, "deletions");
-            let cb = num(b, "additions") + num(b, "deletions");
-            ca.cmp(&cb)
-        }
-        "importance" => {
-            let ia = a["importance_score"].as_f64();
-            let ib = b["importance_score"].as_f64();
-            return match (ia, ib) {
-                (Some(ia), Some(ib)) => {
-                    let o = ia.partial_cmp(&ib).unwrap_or(Ordering::Equal);
-                    if sort_asc { o } else { o.reverse() }
-                }
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            };
-        }
-        "score" => {
-            let sa = a["score"].as_f64().unwrap_or(0.0);
-            let sb = b["score"].as_f64().unwrap_or(0.0);
-            sa.partial_cmp(&sb).unwrap_or(Ordering::Equal)
-        }
-        // "upd"/"age"/默认：updated_at 是 ISO8601 字符串，字典序即时间序
-        _ => str_of(a, "updated_at").cmp(&str_of(b, "updated_at")),
+    directed(rank(a).cmp(&rank(b)), sort_asc)
+}
+
+/// Size：XS < S < M < L < XL。
+fn size_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    let rank = |r: &serde_json::Value| match r["size_label"].as_str().unwrap_or("") {
+        "XS" => 0,
+        "S" => 1,
+        "M" => 2,
+        "L" => 3,
+        "XL" => 4,
+        _ => 2,
     };
-    if sort_asc {
-        ordering
+    directed(rank(a).cmp(&rank(b)), sort_asc)
+}
+
+fn changes_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    let ca = num(a, "additions") + num(a, "deletions");
+    let cb = num(b, "additions") + num(b, "deletions");
+    directed(ca.cmp(&cb), sort_asc)
+}
+
+/// 可选分数只反转有效值之间的大小关系，NULL 在升序和降序中都保持最后。
+fn optional_score_cmp(a: Option<f64>, b: Option<f64>, sort_asc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(a), Some(b)) => directed(a.partial_cmp(&b).unwrap_or(Ordering::Equal), sort_asc),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn importance_cmp(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    sort_asc: bool,
+) -> std::cmp::Ordering {
+    optional_score_cmp(
+        a["importance_score"].as_f64(),
+        b["importance_score"].as_f64(),
+        sort_asc,
+    )
+}
+
+fn quality_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    optional_score_cmp(a["score"].as_f64(), b["score"].as_f64(), sort_asc)
+}
+
+/// updated_at 是 ISO8601 字符串，字典序即时间序。
+fn updated_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> std::cmp::Ordering {
+    text_cmp(a, b, sort_asc, "updated_at")
+}
+
+pub const COL_SORT_SPECS: &[ColSortSpec] = &[
+    ColSortSpec {
+        id: "priority",
+        compare: priority_cmp,
+        default_asc: false,
+    },
+    ColSortSpec {
+        id: "num",
+        compare: number_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "title",
+        compare: title_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "author",
+        compare: author_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "assignees",
+        compare: assignees_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "turn",
+        compare: turn_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "review",
+        compare: review_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "ci",
+        compare: ci_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "size",
+        compare: size_cmp,
+        default_asc: true,
+    },
+    ColSortSpec {
+        id: "changes",
+        compare: changes_cmp,
+        default_asc: false,
+    },
+    ColSortSpec {
+        id: "importance",
+        compare: importance_cmp,
+        default_asc: false,
+    },
+    ColSortSpec {
+        id: "score",
+        compare: quality_cmp,
+        default_asc: false,
+    },
+    ColSortSpec {
+        id: "upd",
+        compare: updated_cmp,
+        default_asc: false,
+    },
+];
+
+pub fn col_sort_spec(id: &str) -> Option<&'static ColSortSpec> {
+    COL_SORT_SPECS.iter().find(|spec| spec.id == id)
+}
+
+pub fn next_sort_direction(current_col: &str, current_asc: bool, next: &ColSortSpec) -> bool {
+    if current_col == next.id {
+        !current_asc
     } else {
-        ordering.reverse()
+        next.default_asc
+    }
+}
+
+/// 未知列回退 updated_at。
+pub fn compare_rows(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    col: &str,
+    sort_asc: bool,
+) -> std::cmp::Ordering {
+    if let Some(spec) = col_sort_spec(col) {
+        (spec.compare)(a, b, sort_asc)
+    } else {
+        updated_cmp(a, b, sort_asc)
     }
 }
 
@@ -295,26 +463,53 @@ mod tests {
     }
 
     #[test]
-    fn importance_sort_keeps_missing_last_and_score_sorts_quality() {
+    fn importance_sort_keeps_missing_last() {
         let mut low = row(1, 0, 0, "pending");
         low["importance_score"] = serde_json::json!(2.0);
-        low["score"] = serde_json::json!(9.0);
         let mut high = row(2, 0, 0, "pending");
         high["importance_score"] = serde_json::json!(8.0);
-        high["score"] = serde_json::json!(1.0);
         let mut missing = row(3, 0, 0, "pending");
         missing["importance_score"] = serde_json::Value::Null;
 
-        assert_eq!(
-            col_cmp(&low, &high, "score", true),
-            std::cmp::Ordering::Greater,
-            "质量排序必须继续读取 score，而不是 importance_score"
-        );
         let rows = vec![missing, high, low];
         for (sort_asc, expected) in [(true, vec![2, 1, 0]), (false, vec![1, 2, 0])] {
             let sections = build_sections(&rows, "zh", "importance", sort_asc);
             assert_eq!(sections[0].idxs, expected);
         }
+    }
+
+    #[test]
+    fn quality_sort_distinguishes_zero_from_missing_in_both_directions() {
+        let mut zero = row(1, 0, 0, "pending");
+        zero["score"] = serde_json::json!(0.0);
+        let mut high = row(2, 0, 0, "pending");
+        high["score"] = serde_json::json!(9.0);
+        let mut low = row(3, 0, 0, "pending");
+        low["score"] = serde_json::json!(1.0);
+        let mut missing = row(4, 0, 0, "pending");
+        missing["score"] = serde_json::Value::Null;
+
+        let rows = vec![missing, zero, high, low];
+        for (sort_asc, expected) in [(true, vec![1, 3, 2, 0]), (false, vec![2, 3, 1, 0])] {
+            let sections = build_sections(&rows, "zh", "score", sort_asc);
+            assert_eq!(sections[0].idxs, expected);
+        }
+    }
+
+    #[test]
+    fn high_quality_filter_uses_reviewer_threshold_and_excludes_missing() {
+        let threshold = reviewer::HIGH_QUALITY_THRESHOLD as f32;
+        assert!(passes_high_quality_filter(None, 0.0));
+        assert!(!passes_high_quality_filter(None, threshold));
+        assert!(!passes_high_quality_filter(Some(0.0), threshold));
+        assert!(!passes_high_quality_filter(
+            Some(reviewer::HIGH_QUALITY_THRESHOLD - 0.1),
+            threshold
+        ));
+        assert!(passes_high_quality_filter(
+            Some(reviewer::HIGH_QUALITY_THRESHOLD),
+            threshold
+        ));
     }
 
     #[test]
@@ -341,8 +536,24 @@ mod tests {
         let alice_array = serde_json::json!({"assignees": ["Alice"]});
         let bob_string = serde_json::json!({"assignees": "[\"bob\"]"});
         let nobody = serde_json::json!({});
-        assert!(col_cmp(&alice_array, &bob_string, "assignees", true).is_lt());
-        assert!(col_cmp(&bob_string, &alice_array, "assignees", true).is_gt());
-        assert!(col_cmp(&nobody, &alice_array, "assignees", true).is_lt());
+        assert!(compare_rows(&alice_array, &bob_string, "assignees", true).is_lt());
+        assert!(compare_rows(&bob_string, &alice_array, "assignees", true).is_gt());
+        assert!(compare_rows(&nobody, &alice_array, "assignees", true).is_lt());
+    }
+
+    #[test]
+    fn invalid_proxy_errors_never_expose_userinfo() {
+        for proxy in [
+            "private-user:private-password@127.0.0.1:7890",
+            "http://private-user:private-password@[::1",
+        ] {
+            let error = http_client_builder(proxy, std::time::Duration::from_secs(1))
+                .err()
+                .expect("非法代理必须返回错误");
+            for output in [error.to_string(), format!("{error:?}")] {
+                assert!(!output.contains("private-user"), "{output}");
+                assert!(!output.contains("private-password"), "{output}");
+            }
+        }
     }
 }

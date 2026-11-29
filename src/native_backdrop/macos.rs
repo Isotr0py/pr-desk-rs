@@ -63,7 +63,7 @@ impl PlatformBackdrop {
         self.alpha_capable = alpha_capable;
         self.visible = visible;
         self.mode = match request {
-            BackdropRequest::Disabled => BackdropMode::Opaque,
+            BackdropRequest::Opaque { .. } => BackdropMode::Opaque,
             BackdropRequest::Glass { .. } => BackdropMode::Gradient,
         };
         self.error = None;
@@ -81,7 +81,7 @@ impl PlatformBackdrop {
         }
 
         match request {
-            BackdropRequest::Disabled => self.hide_for_fallback(mtm, None),
+            BackdropRequest::Opaque { .. } => self.hide_for_fallback(mtm, None),
             BackdropRequest::Glass { .. } if !alpha_capable => {
                 self.hide_for_fallback(mtm, Some("OpenGL framebuffer has no alpha channel"));
             }

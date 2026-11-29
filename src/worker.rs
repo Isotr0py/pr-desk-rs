@@ -2,8 +2,9 @@
 //! 注释里标明的竞态守卫（档案切换串库防护、节流标记乐观记账、在飞去重、
 //! 身份守卫）都是踩坑换来的，不得简化。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +25,147 @@ use crate::state::*;
 static MSG_TX: std::sync::OnceLock<mpsc::Sender<Msg>> = std::sync::OnceLock::new();
 /// 与 MSG_TX 配套的 egui Context（发消息后请求重绘，空闲零 CPU 的关键）。
 static CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WorkScope {
+    profile: String,
+    generation: u64,
+    endpoint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TaskIdentity {
+    scope: WorkScope,
+    repo: String,
+    number: i64,
+}
+
+const SYNC_GENERATION: i64 = 0;
+
+fn endpoint_of(cfg: &Config) -> String {
+    cfg.active_sync()
+        .map(|profile| profile.server_url.trim_end_matches('/').to_string())
+        .unwrap_or_default()
+}
+
+fn endpoint_for_profile(cfg: &Config, name: &str) -> String {
+    if name == cfg.active_profile {
+        return endpoint_of(cfg);
+    }
+    if name == "default" {
+        return cfg.server_url.trim_end_matches('/').to_string();
+    }
+    cfg.profiles
+        .iter()
+        .find(|profile| profile.name == name)
+        .map(|profile| profile.server_url.trim_end_matches('/').to_string())
+        .unwrap_or_default()
+}
+
+fn work_scope(a: &App) -> WorkScope {
+    WorkScope {
+        profile: a.cfg.active_profile.clone(),
+        generation: a.profile_generation,
+        endpoint: endpoint_of(&a.cfg),
+    }
+}
+
+fn bump_generation(a: &mut App) {
+    a.profile_generation = a.profile_generation.wrapping_add(1).max(1);
+    a.generation_profile = a.cfg.active_profile.clone();
+    a.generation_endpoint = endpoint_of(&a.cfg);
+    a.inbox_epoch = a.inbox_epoch.wrapping_add(1).max(1);
+    a.inbox_fetch_id = a.inbox_fetch_id.wrapping_add(1).max(1);
+    a.inbox_more_id = a.inbox_more_id.wrapping_add(1).max(1);
+    a.inbox_fetching = false;
+    a.inbox_fetch_again = false;
+    a.inbox_loading_more = false;
+    a.gh_refreshing = false;
+    a.sync_inflight = false;
+    a.assigned_sync_inflight = false;
+    for (_, flags) in a.background_cancels.drain() {
+        for flag in flags {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn refresh_generation(a: &mut App) {
+    if a.generation_profile != a.cfg.active_profile || a.generation_endpoint != endpoint_of(&a.cfg)
+    {
+        bump_generation(a);
+    }
+}
+
+fn task_identity(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> TaskIdentity {
+    let mut a = app.lock_recover();
+    refresh_generation(&mut a);
+    TaskIdentity {
+        scope: work_scope(&a),
+        repo: repo.to_string(),
+        number,
+    }
+}
+
+fn scope_matches(a: &App, scope: &WorkScope) -> bool {
+    a.cfg.active_profile == scope.profile && a.profile_generation == scope.generation
+}
+
+fn live_response_head_matches(
+    requested: Option<&str>,
+    current: Option<&str>,
+    response: &str,
+) -> bool {
+    if response.is_empty() {
+        return false;
+    }
+    if current.is_none_or(|head| head.is_empty() || head == response) {
+        return true;
+    }
+    current == requested
+}
+
+fn lock_for_scope<'a>(
+    app: &'a Mutex<App>,
+    scope: &WorkScope,
+) -> Option<std::sync::MutexGuard<'a, App>> {
+    let a = app.lock_recover();
+    scope_matches(&a, scope).then_some(a)
+}
+
+fn lock_for_task<'a>(
+    app: &'a Mutex<App>,
+    identity: &TaskIdentity,
+) -> Option<std::sync::MutexGuard<'a, App>> {
+    lock_for_scope(app, &identity.scope)
+}
+
+fn send_scoped(tx: &mpsc::Sender<Msg>, app: &Arc<Mutex<App>>, scope: &WorkScope, msg: Msg) -> bool {
+    if lock_for_scope(app, scope).is_none() {
+        return false;
+    }
+    send(tx, msg);
+    true
+}
+
+fn send_task(
+    tx: &mpsc::Sender<Msg>,
+    app: &Arc<Mutex<App>>,
+    identity: &TaskIdentity,
+    msg: Msg,
+) -> bool {
+    send_scoped(tx, app, &identity.scope, msg)
+}
+
+fn register_cancel(app: &Arc<Mutex<App>>, scope: &WorkScope) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    app.lock_recover()
+        .background_cancels
+        .entry(scope.generation)
+        .or_default()
+        .push(flag.clone());
+    flag
+}
 
 pub fn send_msg(msg: Msg) {
     match MSG_TX.get() {
@@ -92,9 +234,12 @@ pub fn local_update<V: Into<Value>>(
     field: &str,
     value: V,
 ) {
-    let a = app.lock_recover();
+    let mut a = app.lock_recover();
+    refresh_generation(&mut a);
+    let generation = SYNC_GENERATION;
+    let endpoint = endpoint_of(&a.cfg);
     if a.db
-        .local_pr_update(repo, number, field, &value.into())
+        .local_pr_update_scoped(&endpoint, generation, repo, number, field, &value.into())
         .is_ok()
     {
         let lang = a.cfg.language.clone();
@@ -124,11 +269,21 @@ pub fn batch_local_update<V: Into<Value> + Clone>(
     value: V,
 ) {
     let (n, lang) = {
-        let a = app.lock_recover();
+        let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        let generation = SYNC_GENERATION;
+        let endpoint = endpoint_of(&a.cfg);
         let mut n = 0usize;
         for (repo, number) in keys {
             if a.db
-                .local_pr_update(repo, *number, field, &value.clone().into())
+                .local_pr_update_scoped(
+                    &endpoint,
+                    generation,
+                    repo,
+                    *number,
+                    field,
+                    &value.clone().into(),
+                )
                 .is_ok()
             {
                 n += 1;
@@ -257,49 +412,63 @@ pub fn reload_rows_global(app: &Arc<Mutex<App>>) {
 /// 重载列表行（worker 侧：DB 读 + App 更新 + 回送 + 头像预取）。
 /// 同步函数（DB 操作均为同步），不进入 async。
 fn reload_rows(app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>) {
+    let scope = {
+        let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        work_scope(&a)
+    };
+    reload_rows_scoped(app, msg_tx, &scope);
+}
+
+fn reload_rows_scoped(app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>, scope: &WorkScope) {
     let rows = {
-        let a = app.lock_recover();
+        let Some(a) = lock_for_scope(app, scope) else {
+            return;
+        };
         match a.db.list_prs(list_sources(&a.cfg)) {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!("列表加载失败: {e}");
                 let lang = a.cfg.language.clone();
                 drop(a);
-                send(
+                send_scoped(
                     msg_tx,
+                    app,
+                    scope,
                     Msg::Status(trf(&lang, "list_load_failed", &[&e.to_string()])),
                 );
                 return;
             }
         }
     };
-    // 头像 / 组织图标预取名单
     let mut logins = Vec::new();
     let mut orgs = Vec::new();
     for r in &rows {
-        if let Some(a) = r["author"].as_str() {
-            if !a.is_empty() {
-                logins.push(a.to_string());
-            }
+        if let Some(author) = r["author"].as_str().filter(|author| !author.is_empty()) {
+            logins.push(author.to_string());
         }
         orgs.extend(author_orgs(r));
     }
     {
-        let mut a = app.lock_recover();
+        let Some(mut a) = lock_for_scope(app, scope) else {
+            return;
+        };
         a.total = rows.len();
         a.rows = rows.clone();
         recompute_flat(&mut a);
     }
-    // serde_json 行可跨线程
-    send(msg_tx, Msg::Rows(rows));
+    if !send_scoped(msg_tx, app, scope, Msg::Rows(rows)) {
+        return;
+    }
     let app2 = app.clone();
     let msg_tx2 = msg_tx.clone();
+    let scope2 = scope.clone();
     tokio::spawn(async move {
-        // 用 GitHub::new 的标准客户端（与 fetch_inbox 同款构建方式，已证明稳定）；
-        // 之前 prefetch 自建裸客户端在 worker 运行时下会挂死在 send()，原因未查明
         let (token, proxy) = {
-            let c = app2.lock_recover().cfg.clone();
-            (c.token(), c.proxy)
+            let Some(a) = lock_for_scope(&app2, &scope2) else {
+                return;
+            };
+            (a.cfg.token(), a.cfg.proxy.clone())
         };
         let Ok(gh) = github::GitHub::new(token, &proxy) else {
             return;
@@ -307,9 +476,7 @@ fn reload_rows(app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>) {
         let fetched =
             avatars::prefetch(&gh, logins).await + avatars::prefetch_orgs(&gh, orgs).await;
         if fetched > 0 {
-            // 新头像落盘：重建一次让 UI 拿到图（缓存已新鲜，不会递归预取）。
-            // egui 侧纹理按 mtime 失效，这里仅需触发一次重绘
-            send(&msg_tx2, Msg::StatusBarRefresh);
+            send_scoped(&msg_tx2, &app2, &scope2, Msg::StatusBarRefresh);
         }
     });
 }
@@ -374,18 +541,45 @@ fn notif_row_json(
 /// 两臂都拉通知——同一毫秒跑两次全量拉取白烧 API 配额。这里做在飞去重：
 /// 已有拉取在飞时只记「结束后补跑一次」（coalesce，不排队 N 次）。
 pub async fn fetch_inbox(gh: &github::GitHub, app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>) {
+    let scope = {
+        let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        work_scope(&a)
+    };
+    fetch_inbox_scoped(gh, app, msg_tx, &scope).await;
+}
+
+async fn fetch_inbox_scoped(
+    gh: &github::GitHub,
+    app: &Arc<Mutex<App>>,
+    msg_tx: &mpsc::Sender<Msg>,
+    scope: &WorkScope,
+) {
     loop {
-        {
-            let mut a = app.lock_recover();
+        let (request_id, epoch) = {
+            let Some(mut a) = lock_for_scope(app, scope) else {
+                return;
+            };
+            if a.inbox_all_observed.is_some_and(|all| all != a.inbox_all) {
+                a.inbox_epoch = a.inbox_epoch.wrapping_add(1).max(1);
+                a.inbox_page = 1;
+            }
+            a.inbox_all_observed = Some(a.inbox_all);
             if a.inbox_fetching {
                 a.inbox_fetch_again = true;
                 return;
             }
             a.inbox_fetching = true;
-        }
-        fetch_inbox_once(gh, app, msg_tx).await;
+            a.inbox_fetch_id = a.inbox_fetch_id.wrapping_add(1).max(1);
+            a.inbox_epoch = a.inbox_epoch.wrapping_add(1).max(1);
+            (a.inbox_fetch_id, a.inbox_epoch)
+        };
+        fetch_inbox_once(gh, app, msg_tx, scope, request_id, epoch).await;
         let again = {
             let mut a = app.lock_recover();
+            if a.inbox_fetch_id != request_id {
+                return;
+            }
             a.inbox_fetching = false;
             std::mem::take(&mut a.inbox_fetch_again)
         };
@@ -395,138 +589,212 @@ pub async fn fetch_inbox(gh: &github::GitHub, app: &Arc<Mutex<App>>, msg_tx: &mp
     }
 }
 
-async fn fetch_inbox_once(gh: &github::GitHub, app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>) {
+fn inbox_request_current(a: &App, scope: &WorkScope, epoch: u64, all: bool) -> bool {
+    scope_matches(a, scope) && a.inbox_epoch == epoch && a.inbox_all == all
+}
+
+fn inbox_more_request_current(
+    a: &mut App,
+    scope: &WorkScope,
+    request_id: u64,
+    epoch: u64,
+    all: bool,
+) -> bool {
+    if a.inbox_more_id == request_id {
+        a.inbox_loading_more = false;
+    }
+    a.inbox_more_id == request_id && inbox_request_current(a, scope, epoch, all)
+}
+
+async fn fetch_inbox_once(
+    gh: &github::GitHub,
+    app: &Arc<Mutex<App>>,
+    msg_tx: &mpsc::Sender<Msg>,
+    scope: &WorkScope,
+    request_id: u64,
+    epoch: u64,
+) {
     let (has_token, all, pages) = {
-        let a = app.lock_recover();
+        let Some(a) = lock_for_scope(app, scope) else {
+            return;
+        };
         (a.cfg.token().is_some(), a.inbox_all, a.inbox_page.max(1))
     };
-    tracing::info!(
-        "fetch_inbox: has_token={} all={} pages={}",
-        has_token,
-        all,
-        pages
-    );
     if !has_token {
-        // 无 token：关掉可能存在的 UI 加载态（首次进 Inbox 时置过 true）
-        send(msg_tx, Msg::InboxLoading(false));
+        let a = app.lock_recover();
+        if a.inbox_fetch_id == request_id && inbox_request_current(&a, scope, epoch, all) {
+            send(msg_tx, Msg::InboxLoading(false));
+        }
         return;
     }
-    let mut all_ns: Vec<github::Notification> = Vec::new();
+    let mut all_ns = Vec::new();
     let mut seen = HashSet::new();
     let mut has_more = false;
     for page in 1..=pages {
         match gh.fetch_notifications_page(all, page).await {
             Ok((ns, more)) => {
                 has_more = more;
-                for n in ns {
-                    if seen.insert(n.id.clone()) {
-                        all_ns.push(n);
+                for notification in ns {
+                    if seen.insert(notification.id.clone()) {
+                        all_ns.push(notification);
                     }
                 }
-                // 本页未满或没有下一页：后面的页码必然也是空的，提前收工
                 if !more {
                     break;
                 }
             }
             Err(e) => {
-                let lang = lang_of(app);
-                send(
-                    msg_tx,
-                    Msg::Status(trf(&lang, "inbox_fetch_failed", &[&e.to_string()])),
-                );
-                // 失败也要关首次加载态（否则 Inbox 永远停在「加载中」）
-                send(msg_tx, Msg::InboxLoading(false));
+                let a = app.lock_recover();
+                if a.inbox_fetch_id == request_id && inbox_request_current(&a, scope, epoch, all) {
+                    let lang = a.cfg.language.clone();
+                    send(
+                        msg_tx,
+                        Msg::Status(trf(&lang, "inbox_fetch_failed", &[&e.to_string()])),
+                    );
+                    send(msg_tx, Msg::InboxLoading(false));
+                }
                 return;
             }
         }
     }
-    tracing::info!(
-        "fetch_inbox: got {} notifications ({} pages)",
-        all_ns.len(),
-        pages
-    );
     let states = fetch_notif_states(gh, &all_ns).await;
-    {
-        let mut a = app.lock_recover();
-        a.inbox_has_more = has_more;
-    }
     let rows: Vec<Value> = all_ns.iter().map(|n| notif_row_json(n, &states)).collect();
-    send(msg_tx, Msg::InboxRows(rows));
+    let mut a = app.lock_recover();
+    if a.inbox_fetch_id == request_id && inbox_request_current(&a, scope, epoch, all) {
+        a.inbox_has_more = has_more;
+        send(msg_tx, Msg::InboxRows(rows));
+    }
 }
 
 /// 「加载更多」：拉下一页追加到现有列表（去重）。进行中或无下一页时忽略。
 async fn fetch_inbox_more(gh: &github::GitHub, app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>) {
-    let (has_token, all, next_page) = {
+    let (scope, request_id, epoch, has_token, all, next_page) = {
         let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        if a.inbox_all_observed.is_some_and(|old| old != a.inbox_all) {
+            a.inbox_epoch = a.inbox_epoch.wrapping_add(1).max(1);
+            a.inbox_page = 1;
+        }
+        a.inbox_all_observed = Some(a.inbox_all);
         if a.inbox_loading_more || !a.inbox_has_more {
             return;
         }
         a.inbox_loading_more = true;
-        (a.cfg.token().is_some(), a.inbox_all, a.inbox_page + 1)
+        a.inbox_more_id = a.inbox_more_id.wrapping_add(1).max(1);
+        (
+            work_scope(&a),
+            a.inbox_more_id,
+            a.inbox_epoch,
+            a.cfg.token().is_some(),
+            a.inbox_all,
+            a.inbox_page + 1,
+        )
     };
     if !has_token {
-        app.lock_recover().inbox_loading_more = false;
+        let mut a = app.lock_recover();
+        if a.inbox_more_id == request_id {
+            a.inbox_loading_more = false;
+        }
         return;
     }
     let result = gh.fetch_notifications_page(all, next_page).await;
-    // 新页的状态在持锁前查好（GraphQL 一次请求；失败降级为空表）
     let new_states = match &result {
         Ok((ns, _)) => fetch_notif_states(gh, ns).await,
         Err(_) => Default::default(),
     };
-    let merged: Vec<Value>;
-    {
-        let mut a = app.lock_recover();
-        a.inbox_loading_more = false;
-        match result {
-            Ok((ns, more)) => {
-                let mut seen: HashSet<String> = a
-                    .inbox
-                    .iter()
-                    .filter_map(|r| r["id"].as_str().map(|s| s.to_string()))
-                    .collect();
-                a.inbox.extend(
-                    ns.iter()
-                        .filter(|n| seen.insert(n.id.clone()))
-                        .map(|n| notif_row_json(n, &new_states)),
-                );
-                a.inbox_page = next_page;
-                a.inbox_has_more = more;
-                merged = a.inbox.clone();
-            }
-            Err(e) => {
-                let lang = a.cfg.language.clone();
-                drop(a);
-                send(
-                    msg_tx,
-                    Msg::Status(trf(&lang, "inbox_fetch_failed", &[&e.to_string()])),
-                );
-                return;
-            }
+    let mut a = app.lock_recover();
+    if !inbox_more_request_current(&mut a, &scope, request_id, epoch, all) {
+        return;
+    }
+    if a.inbox_page + 1 != next_page {
+        return;
+    }
+    match result {
+        Ok((ns, more)) => {
+            let mut seen: HashSet<String> = a
+                .inbox
+                .iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_string))
+                .collect();
+            a.inbox.extend(
+                ns.iter()
+                    .filter(|notification| seen.insert(notification.id.clone()))
+                    .map(|notification| notif_row_json(notification, &new_states)),
+            );
+            a.inbox_page = next_page;
+            a.inbox_has_more = more;
+            send(msg_tx, Msg::InboxRows(a.inbox.clone()));
+        }
+        Err(e) => {
+            let lang = a.cfg.language.clone();
+            send(
+                msg_tx,
+                Msg::Status(trf(&lang, "inbox_fetch_failed", &[&e.to_string()])),
+            );
         }
     }
-    tracing::info!(
-        "fetch_inbox_more: page {} loaded, total {} rows",
-        next_page,
-        merged.len()
-    );
-    send(msg_tx, Msg::InboxRows(merged));
 }
 
 // ── 评审任务 ──
 
-async fn refine_importance_for_pr(
-    llm: &LlmSettings,
+async fn wait_cancellable<F, T>(
+    future: F,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        anyhow::bail!("{}", tr(lang, "err_ocr_cancelled"));
+    }
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    anyhow::bail!("{}", tr(lang, "err_ocr_cancelled"));
+                }
+            }
+        }
+    }
+}
+
+struct StablePrSnapshot {
+    meta: Value,
+    diff: String,
+    head_sha: String,
+}
+
+async fn fetch_stable_pr_snapshot(
     gh: &github::GitHub,
     repo: &str,
     number: i64,
-) -> Option<pr_desk_rs::importance::ImportanceScore> {
-    let key = (repo.to_string(), number);
-    let mut candidates = gh.fetch_importance_scores(&[key.clone()]).await.ok()?;
-    let candidate = candidates.remove(&key)?;
-    pr_desk_rs::importance_llm::refine_importance(llm, &candidate)
-        .await
-        .ok()
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+) -> anyhow::Result<StablePrSnapshot> {
+    for _ in 0..3 {
+        let meta = wait_cancellable(gh.fetch_pr_meta(repo, number), cancel, lang).await?;
+        let head_sha = meta["head"]["sha"].as_str().unwrap_or("").to_string();
+        if head_sha.is_empty() {
+            anyhow::bail!("{}", tr(lang, "err_missing_sha"));
+        }
+        let diff = wait_cancellable(gh.fetch_diff(repo, number), cancel, lang).await?;
+        let confirmed = wait_cancellable(gh.fetch_pr_meta(repo, number), cancel, lang).await?;
+        if confirmed["head"]["sha"].as_str() == Some(head_sha.as_str()) {
+            return Ok(StablePrSnapshot {
+                meta,
+                diff,
+                head_sha,
+            });
+        }
+    }
+    anyhow::bail!("PR head 在快照拉取期间持续变化")
+}
+
+fn snapshot_matches_review(snapshot: &StablePrSnapshot, review: &Value) -> bool {
+    !snapshot.head_sha.is_empty() && review["head_sha"].as_str() == Some(snapshot.head_sha.as_str())
 }
 
 /// 单个预评审任务体：质量评分 + 重要性校准 + OCR 行级评论，结果入库并回送消息。
@@ -537,104 +805,170 @@ async fn run_review_task(
     g: &github::GitHub,
     app: &Arc<Mutex<App>>,
     msg_tx: &mpsc::Sender<Msg>,
-    profile: &str,
-    repo: &str,
-    number: i64,
+    identity: &TaskIdentity,
 ) -> bool {
     let lang = cfg.language.as_str();
-    send(
+    let repo = identity.repo.as_str();
+    let number = identity.number;
+    let cancel = register_cancel(app, &identity.scope);
+    send_task(
         msg_tx,
+        app,
+        identity,
         Msg::ReviewProgress {
             repo: repo.to_string(),
             number,
             text: trf(lang, "review_start", &[repo, &number.to_string()]),
         },
     );
-    // 进度回调 → channel（状态栏 + 面板进度，见 Msg::ReviewProgress）
     let tx = msg_tx.clone();
-    let (r2, n2) = (repo.to_string(), number);
+    let app2 = app.clone();
+    let identity2 = identity.clone();
     let mut progress = move |text: String| {
-        send(
+        send_task(
             &tx,
+            &app2,
+            &identity2,
             Msg::ReviewProgress {
-                repo: r2.clone(),
-                number: n2,
+                repo: identity2.repo.clone(),
+                number: identity2.number,
                 text,
             },
         );
     };
-    // 设置页的自定义评审模板（exe 旁 review_prompt.md；空/缺失 = 默认模板）
     let custom_prompt = std::fs::read_to_string(pr_desk_rs::exe_dir().join("review_prompt.md"))
         .ok()
         .filter(|s| !s.trim().is_empty());
-    match reviewer::run_review(
-        llm,
-        g,
-        repo,
-        number,
-        &mut progress,
+    match wait_cancellable(
+        reviewer::run_review(
+            llm,
+            g,
+            repo,
+            number,
+            &mut progress,
+            lang,
+            custom_prompt.as_deref(),
+        ),
+        Some(&cancel),
         lang,
-        custom_prompt.as_deref(),
     )
     .await
     {
         Ok(mut v) => {
             progress(tr(lang, "importance_running").into());
-            if let Some(score) = refine_importance_for_pr(llm, g, repo, number).await {
-                store_importance_scores(
-                    app,
-                    profile,
-                    &std::collections::HashMap::from([((repo.to_string(), number), score)]),
-                );
-            } else {
-                tracing::warn!("PR 重要性校准失败 {repo} #{number}，保留后续刷新重试");
+            let importance = wait_cancellable(
+                async {
+                    refresh_importance_for_keys(
+                        g,
+                        app,
+                        msg_tx,
+                        &identity.scope,
+                        vec![(repo.to_string(), number)],
+                    )
+                    .await;
+                    Ok(())
+                },
+                Some(&cancel),
+                lang,
+            )
+            .await;
+            if importance.is_err()
+                || lock_for_task(app, identity).is_none()
+                || cancel.load(Ordering::Relaxed)
+            {
+                return false;
             }
-            // 第二段：OCR 行级评论（评分已拿到，OCR 失败不拖垮整单）
-            match g.fetch_pr_meta(repo, number).await {
-                Ok(meta) => {
-                    match ocr::run_ocr_review(cfg, g, repo, number, &meta, &mut progress, lang)
-                        .await
-                    {
-                        Ok(outcome) => {
-                            send(
-                                msg_tx,
-                                Msg::ReviewProgress {
-                                    repo: repo.to_string(),
-                                    number,
-                                    text: trf(
-                                        lang,
-                                        "ocr_done_status",
-                                        &[
-                                            &outcome.comments.len().to_string(),
-                                            &outcome.files_reviewed.to_string(),
-                                        ],
-                                    ),
-                                },
-                            );
-                            v["comments"] = Value::Array(outcome.comments);
-                        }
-                        Err(e) => {
-                            // 状态栏一闪而过很难捉到，同步写日志
-                            tracing::warn!("OCR 明细获取失败 {repo} #{number}: {e}");
-                            send(
-                                msg_tx,
-                                Msg::Status(trf(lang, "ocr_detail_failed", &[&e.to_string()])),
-                            );
-                        }
+            let mut ocr_snapshot = None;
+            let mut snapshot_error = None;
+            for _ in 0..2 {
+                match fetch_stable_pr_snapshot(g, repo, number, Some(&cancel), lang).await {
+                    Ok(snapshot) if snapshot_matches_review(&snapshot, &v) => {
+                        ocr_snapshot = Some(snapshot);
+                        break;
+                    }
+                    Ok(_) => {
+                        snapshot_error =
+                            Some("评分后 PR head 已变化，丢弃不一致的 OCR 快照".to_string());
+                    }
+                    Err(error) => {
+                        snapshot_error = Some(error.to_string());
+                        break;
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("OCR 前置 meta 拉取失败 {repo} #{number}: {e}");
-                    send(
-                        msg_tx,
-                        Msg::Status(trf(lang, "ocr_detail_failed", &[&e.to_string()])),
+            }
+            if let Some(snapshot) = ocr_snapshot {
+                match ocr::run_ocr_review_with_diff(
+                    cfg,
+                    g,
+                    repo,
+                    &snapshot.meta,
+                    &snapshot.diff,
+                    &mut progress,
+                    lang,
+                    Some(cancel.clone()),
+                    None,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        send_task(
+                            msg_tx,
+                            app,
+                            identity,
+                            Msg::ReviewProgress {
+                                repo: repo.to_string(),
+                                number,
+                                text: trf(
+                                    lang,
+                                    "ocr_done_status",
+                                    &[
+                                        &outcome.comments.len().to_string(),
+                                        &outcome.files_reviewed.to_string(),
+                                    ],
+                                ),
+                            },
+                        );
+                        v["comments"] = Value::Array(outcome.comments);
+                    }
+                    Err(error) => {
+                        tracing::warn!("OCR 明细获取失败 {repo} #{number}: {error}");
+                        send_task(
+                            msg_tx,
+                            app,
+                            identity,
+                            Msg::Status(trf(lang, "ocr_detail_failed", &[&error.to_string()])),
+                        );
+                    }
+                }
+            } else if let Some(error) = snapshot_error {
+                tracing::warn!("OCR 稳定快照获取失败 {repo} #{number}: {error}");
+                send_task(
+                    msg_tx,
+                    app,
+                    identity,
+                    Msg::Status(trf(lang, "ocr_detail_failed", &[&error])),
+                );
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let ok = lock_for_task(app, identity).is_some_and(|a| {
+                let saved =
+                    a.db.upsert_local_review_scoped(&identity.scope.endpoint, SYNC_GENERATION, &v)
+                        .is_ok();
+                if saved && v["summary"].as_str().unwrap_or("").trim().is_empty() {
+                    let _ = a.db.conn.execute(
+                        "UPDATE prs SET review_decision=NULL WHERE repo=?1 AND number=?2",
+                        rusqlite::params![repo, number],
                     );
                 }
-            }
-            let ok = lock_for_profile(app, profile).is_some_and(|a| a.db.upsert_review(&v).is_ok());
+                saved
+            });
             if ok {
-                send(
+                send_task(
                     msg_tx,
+                    app,
+                    identity,
                     Msg::ReviewDone {
                         repo: repo.to_string(),
                         number,
@@ -642,8 +976,10 @@ async fn run_review_task(
                 );
                 true
             } else {
-                send(
+                send_task(
                     msg_tx,
+                    app,
+                    identity,
                     Msg::ReviewFailed {
                         repo: repo.to_string(),
                         number,
@@ -654,12 +990,14 @@ async fn run_review_task(
             }
         }
         Err(e) => {
-            send(
+            send_task(
                 msg_tx,
+                app,
+                identity,
                 Msg::ReviewFailed {
                     repo: repo.to_string(),
                     number,
-                    err: format!("{e}"),
+                    err: e.to_string(),
                 },
             );
             false
@@ -681,10 +1019,11 @@ impl AutoReviewQueue {
         (job.profile.clone(), job.repo.clone(), job.number)
     }
 
-    fn enqueue(&mut self, profile: String, keys: Vec<(String, i64)>) {
+    fn enqueue(&mut self, profile: String, generation: u64, keys: Vec<(String, i64)>) {
         for (repo, number) in keys {
             let job = AutoReviewJob {
                 profile: profile.clone(),
+                generation,
                 repo,
                 number,
             };
@@ -705,6 +1044,18 @@ impl AutoReviewQueue {
     }
 }
 
+fn auto_review_identity(cfg: &Config, job: &AutoReviewJob) -> TaskIdentity {
+    TaskIdentity {
+        scope: WorkScope {
+            profile: job.profile.clone(),
+            generation: job.generation,
+            endpoint: endpoint_of(cfg),
+        },
+        repo: job.repo.clone(),
+        number: job.number,
+    }
+}
+
 fn spawn_auto_review(
     app: &Arc<Mutex<App>>,
     msg_tx: &mpsc::Sender<Msg>,
@@ -714,37 +1065,24 @@ fn spawn_auto_review(
     slots: Arc<Mutex<ReviewSlots>>,
     job: AutoReviewJob,
 ) {
+    let identity = auto_review_identity(&cfg, &job);
     let app2 = app.clone();
     let tx = msg_tx.clone();
     let cmd2 = cmd_tx.clone();
     tokio::spawn(async move {
         let guard = SlotGuard {
             slots,
+            profile: job.profile.clone(),
             repo: job.repo.clone(),
             number: job.number,
         };
         let success = match github::GitHub::new(cfg.token(), &cfg.proxy) {
-            Ok(g) => {
-                let rate = g.rate_limit_handle();
-                let success = run_review_task(
-                    &cfg,
-                    &llm,
-                    &g,
-                    &app2,
-                    &tx,
-                    &job.profile,
-                    &job.repo,
-                    job.number,
-                )
-                .await;
-                if let Some(n) = *rate.lock_recover() {
-                    *app2.lock_recover().rate_limit.lock_recover() = Some(n);
-                }
-                success
-            }
+            Ok(g) => run_review_task(&cfg, &llm, &g, &app2, &tx, &identity).await,
             Err(e) => {
-                send(
+                send_task(
                     &tx,
+                    &app2,
+                    &identity,
                     Msg::ReviewFailed {
                         repo: job.repo.clone(),
                         number: job.number,
@@ -765,9 +1103,10 @@ fn pump_auto_reviews(
     cmd_tx: &UnboundedSender<Cmd>,
     queue: &mut AutoReviewQueue,
 ) {
-    let (cfg, slots) = {
-        let a = app.lock_recover();
-        (a.cfg.clone(), a.review_slots.clone())
+    let (cfg, slots, generation) = {
+        let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        (a.cfg.clone(), a.review_slots.clone(), a.profile_generation)
     };
     if !cfg.auto_review_on_insert {
         queue.clear();
@@ -777,8 +1116,12 @@ fn pump_auto_reviews(
     let mut warned_llm = false;
     while index < queue.pending.len() {
         let job = queue.pending[index].clone();
-        if job.profile != cfg.active_profile || queue.running.contains(&AutoReviewQueue::key(&job))
-        {
+        if job.profile != cfg.active_profile || job.generation != generation {
+            let stale = queue.pending.remove(index).expect("queue index checked");
+            queue.enrolled.remove(&AutoReviewQueue::key(&stale));
+            continue;
+        }
+        if queue.running.contains(&AutoReviewQueue::key(&job)) {
             index += 1;
             continue;
         }
@@ -795,7 +1138,10 @@ fn pump_auto_reviews(
             queue.settle(job);
             continue;
         };
-        match slots.lock_recover().try_acquire(&job.repo, job.number) {
+        match slots
+            .lock_recover()
+            .try_acquire(&job.profile, &job.repo, job.number)
+        {
             Ok(()) => {
                 let job = queue.pending.remove(index).expect("queue index checked");
                 queue.running.insert(AutoReviewQueue::key(&job));
@@ -809,6 +1155,7 @@ fn pump_auto_reviews(
 
 // ── 刷新 / 同步 ──
 
+#[cfg(test)]
 fn store_importance_scores(
     app: &Arc<Mutex<App>>,
     for_profile: &str,
@@ -876,17 +1223,37 @@ fn should_refine_importance(
     cache.method != format!("llm:{model}") && !failed_recently(cache, model, now)
 }
 
+type ImportanceExpectation = (Option<String>, Option<String>);
+type ConditionalImportance = (
+    pr_desk_rs::importance::ImportanceScore,
+    ImportanceExpectation,
+);
+
+fn cache_expectation(cache: Option<&ImportanceCacheState>) -> ImportanceExpectation {
+    (
+        cache.and_then(|cache| (!cache.input_hash.is_empty()).then(|| cache.input_hash.clone())),
+        cache.and_then(|cache| (!cache.method.is_empty()).then(|| cache.method.clone())),
+    )
+}
+
 fn importance_cache_states(
     app: &Arc<Mutex<App>>,
-    for_profile: &str,
-) -> std::collections::HashMap<(String, i64), ImportanceCacheState> {
-    let Some(a) = lock_for_profile(app, for_profile) else {
+    scope: &WorkScope,
+    keys: &[(String, i64)],
+) -> HashMap<(String, i64), ImportanceCacheState> {
+    let Some(a) = lock_for_scope(app, scope) else {
         return Default::default();
     };
-    let sources = list_sources(&a.cfg);
-    a.db.list_prs(sources)
+    let wanted: HashSet<_> = keys.iter().cloned().collect();
+    a.db.list_prs(list_sources(&a.cfg))
         .unwrap_or_default()
         .iter()
+        .filter(|row| {
+            wanted.contains(&(
+                row["repo"].as_str().unwrap_or("").to_string(),
+                row["number"].as_i64().unwrap_or(0),
+            ))
+        })
         .map(|row| {
             (
                 (
@@ -909,16 +1276,47 @@ fn importance_cache_states(
         .collect()
 }
 
+fn store_conditional_importance(
+    app: &Arc<Mutex<App>>,
+    scope: &WorkScope,
+    scores: &HashMap<(String, i64), ConditionalImportance>,
+) -> usize {
+    let Some(a) = lock_for_scope(app, scope) else {
+        return 0;
+    };
+    let now = db::now();
+    let mut updated = 0;
+    for ((repo, number), (score, (expected_hash, expected_method))) in scores {
+        match a.db.set_importance_if_current(
+            repo,
+            *number,
+            score,
+            &now,
+            expected_hash.as_deref(),
+            expected_method.as_deref(),
+        ) {
+            Ok(true) => updated += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!("重要性条件落库失败 {repo} #{number}: {e}"),
+        }
+    }
+    updated
+}
+
 async fn refine_importance_scores(
-    llm: std::sync::Arc<pr_desk_rs::reviewer::LlmSettings>,
-    candidates: Vec<((String, i64), pr_desk_rs::importance::ImportanceCandidate)>,
-) -> std::collections::HashMap<(String, i64), pr_desk_rs::importance::ImportanceScore> {
-    let mut pending = std::collections::VecDeque::from(candidates);
+    llm: Arc<pr_desk_rs::reviewer::LlmSettings>,
+    candidates: Vec<(
+        (String, i64),
+        pr_desk_rs::importance::ImportanceCandidate,
+        ImportanceExpectation,
+    )>,
+) -> HashMap<(String, i64), ConditionalImportance> {
+    let mut pending = VecDeque::from(candidates);
     let mut running = tokio::task::JoinSet::new();
-    let mut out = std::collections::HashMap::new();
+    let mut out = HashMap::new();
     loop {
         while running.len() < 4 {
-            let Some((key, candidate)) = pending.pop_front() else {
+            let Some((key, candidate, expectation)) = pending.pop_front() else {
                 break;
             };
             let llm = llm.clone();
@@ -934,14 +1332,14 @@ async fn refine_importance_scores(
                         fallback
                     }
                 };
-                (key, score)
+                (key, score, expectation)
             });
         }
         let Some(result) = running.join_next().await else {
             break;
         };
-        if let Ok((key, score)) = result {
-            out.insert(key, score);
+        if let Ok((key, score, expectation)) = result {
+            out.insert(key, (score, expectation));
         }
     }
     out
@@ -951,50 +1349,70 @@ async fn refresh_importance_for_keys(
     gh: &github::GitHub,
     app: &Arc<Mutex<App>>,
     msg_tx: &mpsc::Sender<Msg>,
-    for_profile: &str,
+    scope: &WorkScope,
     keys: Vec<(String, i64)>,
 ) {
     if keys.is_empty() {
         return;
     }
     let llm = {
-        let Some(a) = lock_for_profile(app, for_profile) else {
+        let Some(a) = lock_for_scope(app, scope) else {
             return;
         };
-        pr_desk_rs::reviewer::LlmSettings::from_config(&a.cfg)
+        LlmSettings::from_config(&a.cfg)
     };
     match gh.fetch_importance_scores(&keys).await {
         Ok(candidates) => {
-            let cache = importance_cache_states(app, for_profile);
+            let cache = importance_cache_states(app, scope, &keys);
             let now = chrono::Utc::now();
             let model = llm.as_ref().map(|llm| llm.model.as_str());
-            let mut baseline = std::collections::HashMap::new();
+            let mut baseline = HashMap::new();
             let mut refine = Vec::new();
             for (key, candidate) in candidates {
                 let cached = cache.get(&key);
-                if !reuse_importance(&candidate, cached, model, now) {
-                    baseline.insert(key.clone(), candidate.score.clone());
+                let old_expectation = cache_expectation(cached);
+                let needs_baseline = !reuse_importance(&candidate, cached, model, now);
+                if needs_baseline {
+                    baseline.insert(
+                        key.clone(),
+                        (candidate.score.clone(), old_expectation.clone()),
+                    );
                 }
                 if let Some(model) = model
                     && should_refine_importance(&candidate, cached, model, now)
                 {
-                    refine.push((key, candidate));
+                    let expectation = if needs_baseline {
+                        (
+                            Some(candidate.score.input_hash.clone()),
+                            Some(candidate.score.method.clone()),
+                        )
+                    } else {
+                        old_expectation
+                    };
+                    refine.push((key, candidate, expectation));
                 }
             }
-            if store_importance_scores(app, for_profile, &baseline) > 0 {
-                reload_rows(app, msg_tx);
+            if store_conditional_importance(app, scope, &baseline) > 0 {
+                reload_rows_scoped(app, msg_tx, scope);
             }
             if let Some(llm) = llm {
-                let refined = refine_importance_scores(std::sync::Arc::new(llm), refine).await;
-                if store_importance_scores(app, for_profile, &refined) > 0 {
-                    reload_rows(app, msg_tx);
+                let refined = refine_importance_scores(Arc::new(llm), refine).await;
+                if store_conditional_importance(app, scope, &refined) > 0 {
+                    reload_rows_scoped(app, msg_tx, scope);
                 }
             }
-            if keys
-                .iter()
-                .any(|(repo, number)| panel_matches(app, repo, *number))
-            {
-                send(msg_tx, Msg::ReopenPanel);
+            let reopen = {
+                let Some(a) = lock_for_scope(app, scope) else {
+                    return;
+                };
+                keys.iter().any(|(repo, number)| {
+                    a.selected
+                        .as_ref()
+                        .is_some_and(|(r, n)| r == repo && *n == *number)
+                })
+            };
+            if reopen {
+                send_scoped(msg_tx, app, scope, Msg::ReopenPanel);
             }
         }
         Err(e) => tracing::warn!("批量计算 PR 重要性失败（保留旧结果）: {e}"),
@@ -1005,21 +1423,29 @@ async fn refresh_importance(
     gh: &github::GitHub,
     app: &Arc<Mutex<App>>,
     msg_tx: &mpsc::Sender<Msg>,
-    for_profile: &str,
+    scope: &WorkScope,
 ) {
     let keys = {
-        let Some(a) = lock_for_profile(app, for_profile) else {
+        let Some(a) = lock_for_scope(app, scope) else {
             return;
         };
-        match a.db.list_pr_keys() {
-            Ok(keys) => keys,
+        match a.db.list_prs(list_sources(&a.cfg)) {
+            Ok(rows) => rows
+                .iter()
+                .map(|row| {
+                    (
+                        row["repo"].as_str().unwrap_or("").to_string(),
+                        row["number"].as_i64().unwrap_or(0),
+                    )
+                })
+                .collect(),
             Err(e) => {
                 tracing::warn!("列出 PR 键失败，跳过重要性刷新: {e}");
                 return;
             }
         }
     };
-    refresh_importance_for_keys(gh, app, msg_tx, for_profile, keys).await;
+    refresh_importance_for_keys(gh, app, msg_tx, scope, keys).await;
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1030,12 +1456,25 @@ struct AssignedImportSummary {
     failed: usize,
 }
 
+#[cfg(test)]
 fn import_assigned_prs(
     app: &Arc<Mutex<App>>,
     prs: &[Value],
     for_profile: &str,
 ) -> Option<(AssignedImportSummary, Vec<(String, i64)>)> {
-    let a = lock_for_profile(app, for_profile)?;
+    let scope = {
+        let a = app.lock_recover();
+        (a.cfg.active_profile == for_profile).then(|| work_scope(&a))?
+    };
+    import_assigned_prs_scoped(app, prs, &scope)
+}
+
+fn import_assigned_prs_scoped(
+    app: &Arc<Mutex<App>>,
+    prs: &[Value],
+    scope: &WorkScope,
+) -> Option<(AssignedImportSummary, Vec<(String, i64)>)> {
+    let a = lock_for_scope(app, scope)?;
     let mut summary = AssignedImportSummary::default();
     let mut new_keys = Vec::new();
     for pr in prs {
@@ -1062,21 +1501,22 @@ async fn sync_assigned_prs(
     app: &Arc<Mutex<App>>,
     msg_tx: &mpsc::Sender<Msg>,
     cmd_tx: &UnboundedSender<Cmd>,
-    for_profile: &str,
+    scope: &WorkScope,
 ) {
     let lang = lang_of(app);
-    send(msg_tx, Msg::Status(tr(&lang, "assigned_syncing").into()));
+    send_scoped(
+        msg_tx,
+        app,
+        scope,
+        Msg::Status(tr(&lang, "assigned_syncing").into()),
+    );
     match gh.fetch_assigned_prs().await {
         Ok(prs) => {
             let found = prs.len();
-            let Some((summary, new_keys)) = import_assigned_prs(app, &prs, for_profile) else {
-                send(
-                    msg_tx,
-                    Msg::Status(tr(&lang, "assigned_sync_discarded").into()),
-                );
+            let Some((summary, new_keys)) = import_assigned_prs_scoped(app, &prs, scope) else {
                 return;
             };
-            reload_rows(app, msg_tx);
+            reload_rows_scoped(app, msg_tx, scope);
             for (repo, number) in &new_keys {
                 let _ = cmd_tx.send(Cmd::FetchPrMeta {
                     repo: repo.clone(),
@@ -1085,12 +1525,15 @@ async fn sync_assigned_prs(
             }
             if !new_keys.is_empty() {
                 let _ = cmd_tx.send(Cmd::QueueAutoReviews {
-                    profile: for_profile.to_string(),
+                    profile: scope.profile.clone(),
+                    generation: scope.generation,
                     keys: new_keys,
                 });
             }
-            send(
+            send_scoped(
                 msg_tx,
+                app,
+                scope,
                 Msg::Status(trf(
                     &lang,
                     "assigned_sync_done",
@@ -1104,10 +1547,14 @@ async fn sync_assigned_prs(
                 )),
             );
         }
-        Err(error) => send(
-            msg_tx,
-            Msg::Status(trf(&lang, "assigned_sync_failed", &[&error.to_string()])),
-        ),
+        Err(error) => {
+            send_scoped(
+                msg_tx,
+                app,
+                scope,
+                Msg::Status(trf(&lang, "assigned_sync_failed", &[&error.to_string()])),
+            );
+        }
     }
 }
 
@@ -1117,11 +1564,13 @@ async fn refresh_pr_metadata(
     gh: &github::GitHub,
     app: &Arc<Mutex<App>>,
     msg_tx: &mpsc::Sender<Msg>,
-    for_profile: &str,
+    scope: &WorkScope,
     update_status: bool,
 ) {
     let keys = {
-        let a = app.lock_recover();
+        let Some(a) = lock_for_scope(app, scope) else {
+            return;
+        };
         match a.db.list_pr_keys() {
             Ok(k) => k,
             Err(e) => {
@@ -1149,7 +1598,7 @@ async fn refresh_pr_metadata(
                         "merged".to_string()
                     }
                 });
-                if let Some(a) = lock_for_profile(app, for_profile) {
+                if let Some(a) = lock_for_scope(app, scope) {
                     if let Err(e) = a.db.set_pr_assignees(&repo, number, &assignees) {
                         tracing::warn!("回写 PR 指派人失败 {repo} #{number}: {e}");
                     }
@@ -1168,7 +1617,7 @@ async fn refresh_pr_metadata(
             }
         }
     }
-    reload_rows(app, msg_tx);
+    reload_rows_scoped(app, msg_tx, scope);
 }
 
 /// 本地模式刷新：本地库是手动策展的（只有 Inbox「+ 预评审」加入的 PR），
@@ -1178,58 +1627,45 @@ async fn refresh_from_github(
     gh: &github::GitHub,
     app: &Arc<Mutex<App>>,
     msg_tx: &mpsc::Sender<Msg>,
-    for_profile: &str,
+    scope: &WorkScope,
 ) {
-    fetch_inbox(gh, app, msg_tx).await;
-    // 本地模式（手动策展）：顺带刷新每个在库 PR 的 GitHub 状态——merged/closed 写入
-    // status 列后分组会把已完结 PR 移出待评审区；否则合入了列表还显示 Open。
-    // sync 模式跳过：行数据由服务端插件负责保持新鲜。
-    let sync_enabled = { app.lock_recover().cfg.active_sync().is_some() };
+    fetch_inbox_scoped(gh, app, msg_tx, scope).await;
+    let sync_enabled = {
+        let Some(a) = lock_for_scope(app, scope) else {
+            return;
+        };
+        a.cfg.active_sync().is_some()
+    };
     if !sync_enabled {
-        // 先用 diff 缓存回填增删行数（纯本地计算；打开过 Files/Diff 的 PR 立即有数，
-        // 列表 +/- 列不再 +0/-0；只填空值，GitHub files API 的真值优先）
-        {
-            // 先取数据放锁，解析（逐行扫描 diff）在锁外做，写完再取锁——
-            // 持锁解析会堵住 UI 线程的 app.lock()，表现为界面冻结
-            let cached = {
-                let a = app.lock_recover();
-                match a.db.list_diff_cache() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!("读取 diff 缓存列表失败: {e}");
-                        Vec::new()
-                    }
-                }
+        let cached = {
+            let Some(a) = lock_for_scope(app, scope) else {
+                return;
             };
-            let sums: Vec<(String, i64, i64, i64)> = cached
-                .iter()
-                .map(|(repo, number, diff)| {
-                    let (adds, dels) = diffview::split_files(diff).iter().fold(
-                        (0i64, 0i64),
-                        |(a, d), (_p, text)| {
-                            (
-                                a + text.lines().filter(|l| l.starts_with('+')).count() as i64,
-                                d + text.lines().filter(|l| l.starts_with('-')).count() as i64,
-                            )
-                        },
-                    );
-                    (repo.clone(), *number, adds, dels)
-                })
-                .collect();
-            {
-                // 写回前校验档案未切换（在途数据不写进切后的库）
-                if let Some(a) = lock_for_profile(app, for_profile) {
-                    for (repo, number, adds, dels) in sums {
-                        let _ = a.db.fill_diff_sums_if_empty(&repo, number, adds, dels);
-                    }
+            match a.db.list_diff_cache() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("读取 diff 缓存列表失败: {e}");
+                    Vec::new()
                 }
             }
+        };
+        let sums: Vec<(String, i64, i64, i64)> = cached
+            .iter()
+            .map(|(repo, number, diff)| {
+                let stats = diffview::diff_stats(diff);
+                (repo.clone(), *number, stats.adds as i64, stats.dels as i64)
+            })
+            .collect();
+        if let Some(a) = lock_for_scope(app, scope) {
+            for (repo, number, adds, dels) in sums {
+                let _ = a.db.fill_diff_sums_if_empty(&repo, number, adds, dels);
+            }
         }
-        refresh_pr_metadata(gh, app, msg_tx, for_profile, true).await;
-        // 作者公开组织成员关系（org 徽章数据源；本地行没人填这个字段，永远不会有 org 标）。
-        // 同样并行
+        refresh_pr_metadata(gh, app, msg_tx, scope, true).await;
         let authors = {
-            let a = app.lock_recover();
+            let Some(a) = lock_for_scope(app, scope) else {
+                return;
+            };
             match a.db.list_authors() {
                 Ok(v) => v,
                 Err(e) => {
@@ -1238,39 +1674,34 @@ async fn refresh_from_github(
                 }
             }
         };
-        {
-            let mut set = tokio::task::JoinSet::new();
-            for author in authors {
-                let g = gh.clone();
-                set.spawn(async move {
-                    let orgs = g.fetch_user_orgs(&author).await;
-                    (author, orgs)
-                });
-            }
-            while let Some(Ok((author, res))) = set.join_next().await {
-                match res {
-                    Ok(orgs) => {
-                        // 同上：档案切走则丢弃
-                        if let Some(a) = lock_for_profile(app, for_profile) {
-                            let _ = a.db.set_author_orgs(&author, &orgs);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!("拉取作者组织失败 {author}: {e}");
+        let mut set = tokio::task::JoinSet::new();
+        for author in authors {
+            let g = gh.clone();
+            set.spawn(async move {
+                let orgs = g.fetch_user_orgs(&author).await;
+                (author, orgs)
+            });
+        }
+        while let Some(Ok((author, res))) = set.join_next().await {
+            match res {
+                Ok(orgs) => {
+                    if let Some(a) = lock_for_scope(app, scope) {
+                        let _ = a.db.set_author_orgs(&author, &orgs);
                     }
                 }
+                Err(e) => tracing::debug!("拉取作者组织失败 {author}: {e}"),
             }
         }
     }
-    refresh_importance(gh, app, msg_tx, for_profile).await;
-    // 本地库是手动策展的：不从 GitHub 拉列表，但必须把库里的现有行装进 UI
-    reload_rows(app, msg_tx);
+    refresh_importance(gh, app, msg_tx, scope).await;
+    reload_rows_scoped(app, msg_tx, scope);
 }
 
 /// 当前生效档案仍是 for_profile 时返回持有的锁守卫，否则 None。
 /// 后台任务（sync 拉取 / GitHub 状态刷新）的网络请求要几秒，其间用户可能已切走档案；
 /// 在途结果若写回「当前」库就会把 A 档案的数据灌进 B 档案（曾致服务器列表串进本地库）。
 /// 检查与写入在同一把锁内完成：SwitchProfile 换库也要这把锁，无法插进来。
+#[cfg(test)]
 fn lock_for_profile<'a>(
     app: &'a Mutex<App>,
     for_profile: &str,
@@ -1283,9 +1714,153 @@ fn lock_for_profile<'a>(
     }
 }
 
-/// 一次 sync_pull → 本地应用 → outbox/reviews push 流程（Cmd::Sync 与 sync 模式下的
-/// RefreshGithub/ReloadConfig 共用）。sync 未启用时静默跳过。
-/// for_profile：发起时的档案名——任何写库阶段发现当前档案已切换则中止（防串库）。
+#[derive(Default)]
+struct SyncFlight {
+    id: u64,
+    again: bool,
+}
+
+static SYNC_FLIGHTS: std::sync::OnceLock<Mutex<HashMap<(String, String), SyncFlight>>> =
+    std::sync::OnceLock::new();
+static NEXT_SYNC_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+struct AcceptedPush {
+    replay: Vec<(i64, Value)>,
+    remove: Vec<i64>,
+    rewrite: Vec<(i64, Value)>,
+}
+
+fn accepted_push_snapshot(outbox: &[(i64, Value)], response: &Value) -> AcceptedPush {
+    let mut result = AcceptedPush::default();
+    for (id, payload) in outbox {
+        let repo = payload["repo"].as_str().unwrap_or("");
+        let number = payload["number"].as_i64().unwrap_or(0);
+        let applied: HashSet<&str> = response["applied"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item["repo"].as_str() == Some(repo) && item["number"].as_i64() == Some(number)
+            })
+            .filter_map(|item| item["fields"].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let conflicts: HashSet<&str> = response["conflicts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item["repo"].as_str() == Some(repo) && item["number"].as_i64() == Some(number)
+            })
+            .filter_map(|item| item["server_values"].as_object())
+            .flat_map(|values| values.keys().map(String::as_str))
+            .collect();
+        let Some(object) = payload.as_object() else {
+            continue;
+        };
+        let mut replay = serde_json::json!({"repo": repo, "number": number});
+        let mut remaining = object.clone();
+        let mut field_count = 0;
+        let mut accepted_count = 0;
+        let mut replay_count = 0;
+        for field in object.keys().filter(|field| {
+            field.as_str() != "repo"
+                && field.as_str() != "number"
+                && field.as_str() != "client_updated_at"
+        }) {
+            field_count += 1;
+            if conflicts.contains(field.as_str()) {
+                accepted_count += 1;
+                remaining.remove(field);
+            } else if applied.contains(field.as_str()) {
+                accepted_count += 1;
+                replay_count += 1;
+                replay[field] = payload[field].clone();
+                remaining.remove(field);
+            }
+        }
+        if replay_count > 0 {
+            result.replay.push((*id, replay));
+        }
+        if accepted_count == field_count && field_count > 0 {
+            result.remove.push(*id);
+        } else if accepted_count > 0 {
+            result.rewrite.push((*id, Value::Object(remaining)));
+        }
+    }
+    result
+}
+
+async fn do_sync_once(
+    app: &Arc<Mutex<App>>,
+    sync_client: &sync::SyncClient,
+    scope: &WorkScope,
+) -> anyhow::Result<Option<(sync::PullSummary, sync::PushSummary, Vec<(String, i64)>)>> {
+    let (since, outbox, reviews_new) = {
+        let Some(a) = lock_for_scope(app, scope) else {
+            return Ok(None);
+        };
+        a.db.claim_unscoped_pending(&scope.endpoint)?;
+        (
+            a.db.get_cursor_scoped(&scope.endpoint, SYNC_GENERATION)?,
+            a.db.outbox_drain_for_sync(&scope.endpoint)?,
+            a.db.unpushed_reviews_for_sync(&scope.endpoint)?,
+        )
+    };
+    let (updates, _) = sync::merge_outbox(&outbox);
+    let mut pushed = sync::PushSummary::default();
+    let mut accepted = Vec::new();
+    if !updates.is_empty() || !reviews_new.is_empty() {
+        let review_keys: Vec<(String, i64, String, String, String, Option<String>)> = reviews_new
+            .iter()
+            .map(|review| {
+                (
+                    review["repo"].as_str().unwrap_or("").to_string(),
+                    review["number"].as_i64().unwrap_or(0),
+                    review["head_sha"].as_str().unwrap_or("").to_string(),
+                    review["input_hash"].as_str().unwrap_or("").to_string(),
+                    review["reviewed_at"].as_str().unwrap_or("").to_string(),
+                    review["summary"].as_str().map(str::to_string),
+                )
+            })
+            .collect();
+        let response = sync_client.push_body(updates, reviews_new).await?;
+        let Some(a) = lock_for_scope(app, scope) else {
+            return Ok(None);
+        };
+        pushed = sync::apply_push_result(&a.db, &response)?;
+        let acknowledgements = accepted_push_snapshot(&outbox, &response);
+        for id in acknowledgements.remove {
+            a.db.outbox_remove_for_sync(&scope.endpoint, id)?;
+        }
+        for (id, payload) in acknowledgements.rewrite {
+            a.db.conn.execute(
+                "UPDATE outbox SET payload=?1 WHERE id=?2 AND endpoint=?3",
+                rusqlite::params![serde_json::to_string(&payload)?, id, scope.endpoint],
+            )?;
+        }
+        accepted = acknowledgements.replay;
+        a.db.mark_reviews_pushed_for_sync(&scope.endpoint, &review_keys)?;
+    }
+
+    let body = sync_client.pull_body(since).await?;
+    let (pulled, auto_review_keys) = {
+        let Some(a) = lock_for_scope(app, scope) else {
+            return Ok(None);
+        };
+        let pulled = sync::apply_pull_scoped(&a.db, &scope.endpoint, SYNC_GENERATION, &body)?;
+        let pending = a.db.outbox_drain_for_sync(&scope.endpoint)?;
+        accepted.extend(pending);
+        a.db.reapply_pending_pr_updates(&accepted)?;
+        let auto_review_keys = pulled.new_pr_keys.clone();
+        (pulled, auto_review_keys)
+    };
+    Ok(Some((pulled, pushed, auto_review_keys)))
+}
+
+/// 同一 profile+endpoint 的同步在飞去重；代际变化只合并一次最新补跑。
 pub async fn do_sync(
     app: &Arc<Mutex<App>>,
     sync_client: &sync::SyncClient,
@@ -1294,106 +1869,95 @@ pub async fn do_sync(
     for_profile: &str,
 ) {
     if !sync_client.enabled() {
-        // 本地模式：静默跳过，状态栏由 UI 侧显示「本地模式」
         return;
     }
-    // 不跨 await 持有 DB 锁：HTTP 与 DB 应用分步，各自短时加锁。
-    // 每次加锁都经 lock_for_profile 校验档案未切换——网络在途期间用户切走档案则
-    // 中止写库（Ok(None)），否则在途结果会灌进切后的库（曾把服务器列表写进本地库）。
-    // 被丢弃的拉取不丢数据：该档案的游标未前进，下次同步会重新拉。
-    let result: anyhow::Result<Option<(sync::PullSummary, sync::PushSummary)>> = async {
-        let since = {
-            let Some(a) = lock_for_profile(app, for_profile) else {
-                return Ok(None);
-            };
-            a.db.get_cursor()?
-        };
-        let body = sync_client.pull_body(since).await?;
-        let pulled = {
-            let Some(a) = lock_for_profile(app, for_profile) else {
-                return Ok(None);
-            };
-            sync::apply_pull(&a.db, &body)?
-        };
-        if !pulled.new_pr_keys.is_empty() {
-            let _ = cmd_tx.send(Cmd::QueueAutoReviews {
-                profile: for_profile.to_string(),
-                keys: pulled.new_pr_keys.clone(),
-            });
-        }
-        let outbox = {
-            let Some(a) = lock_for_profile(app, for_profile) else {
-                return Ok(None);
-            };
-            a.db.outbox_drain()?
-        };
-        let (updates, ids) = sync::merge_outbox(&outbox);
-        let reviews_new = {
-            let Some(a) = lock_for_profile(app, for_profile) else {
-                return Ok(None);
-            };
-            a.db.unpushed_reviews()?
-        };
-        let mut pushed = sync::PushSummary::default();
-        if !updates.is_empty() || !reviews_new.is_empty() {
-            // 推送成功后才标记 reviews 已推（失败则下轮重推）
-            let review_keys: Vec<(String, i64, String)> = reviews_new
-                .iter()
-                .map(|v| {
-                    (
-                        v["repo"].as_str().unwrap_or("").to_string(),
-                        v["number"].as_i64().unwrap_or(0),
-                        v["head_sha"].as_str().unwrap_or("").to_string(),
-                    )
-                })
-                .collect();
-            let resp = sync_client.push_body(updates, reviews_new).await?;
-            let Some(a) = lock_for_profile(app, for_profile) else {
-                return Ok(None);
-            };
-            pushed = sync::apply_push_result(&a.db, &resp)?;
-            for id in ids {
-                a.db.outbox_remove(id)?;
+    let mut first = true;
+    loop {
+        let (scope, cfg) = {
+            let mut a = app.lock_recover();
+            refresh_generation(&mut a);
+            if a.cfg.active_profile != for_profile {
+                return;
             }
-            a.db.mark_reviews_pushed(&review_keys)?;
+            (work_scope(&a), a.cfg.clone())
+        };
+        let request_id = {
+            let flights = SYNC_FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut flights = flights.lock_recover();
+            let key = (scope.profile.clone(), scope.endpoint.clone());
+            if let Some(running) = flights.get_mut(&key) {
+                running.again = true;
+                return;
+            }
+            let id = NEXT_SYNC_FLIGHT.fetch_add(1, Ordering::Relaxed);
+            flights.insert(key, SyncFlight { id, again: false });
+            id
+        };
+        let rebuilt;
+        let client = if first {
+            sync_client
+        } else {
+            rebuilt = sync::SyncClient::new(&cfg);
+            &rebuilt
+        };
+        first = false;
+        let result = do_sync_once(app, client, &scope).await;
+        match result {
+            Ok(Some((pulled, pushed, auto_review_keys))) => {
+                if !auto_review_keys.is_empty() {
+                    let _ = cmd_tx.send(Cmd::QueueAutoReviews {
+                        profile: scope.profile.clone(),
+                        generation: scope.generation,
+                        keys: auto_review_keys,
+                    });
+                }
+                if let Some(a) = lock_for_scope(app, &scope) {
+                    sync::mark_synced(&a.last_sync);
+                    let lang = a.cfg.language.clone();
+                    send(
+                        msg_tx,
+                        Msg::Status(trf(
+                            &lang,
+                            "sync_done",
+                            &[
+                                &pulled.pr_count.to_string(),
+                                &pulled.review_count.to_string(),
+                                &pulled.todo_count.to_string(),
+                                &pushed.applied.to_string(),
+                                &pushed.conflicts.to_string(),
+                            ],
+                        )),
+                    );
+                }
+                reload_rows_scoped(app, msg_tx, &scope);
+            }
+            Ok(None) => tracing::info!("do_sync: 在途结果因 profile/generation 切换被丢弃"),
+            Err(e) => {
+                let lang = lang_of(app);
+                send_scoped(
+                    msg_tx,
+                    app,
+                    &scope,
+                    Msg::Status(trf(&lang, "sync_failed", &[&e.to_string()])),
+                );
+            }
         }
-        Ok(Some((pulled, pushed)))
-    }
-    .await;
-    match result {
-        Ok(Some((pulled, push))) => {
-            // 记入「已同步 X 前」共享状态（状态栏组合读取）
-            let (last_sync, lang) = {
-                let a = app.lock_recover();
-                (a.last_sync.clone(), a.cfg.language.clone())
+        let again = {
+            let flights = SYNC_FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut flights = flights.lock_recover();
+            let key = (scope.profile.clone(), scope.endpoint.clone());
+            let Some(running) = flights.get_mut(&key) else {
+                return;
             };
-            sync::mark_synced(&last_sync);
-            send(
-                msg_tx,
-                Msg::Status(trf(
-                    &lang,
-                    "sync_done",
-                    &[
-                        &pulled.pr_count.to_string(),
-                        &pulled.review_count.to_string(),
-                        &pulled.todo_count.to_string(),
-                        &push.applied.to_string(),
-                        &push.conflicts.to_string(),
-                    ],
-                )),
-            );
-            reload_rows(app, msg_tx);
-        }
-        Ok(None) => {
-            // 档案中途切换：在途结果已丢弃（未写任何库），状态栏不用打扰用户
-            tracing::info!("do_sync: 档案已从 {for_profile} 切走，在途结果丢弃");
-        }
-        Err(e) => {
-            let lang = lang_of(app);
-            send(
-                msg_tx,
-                Msg::Status(trf(&lang, "sync_failed", &[&e.to_string()])),
-            );
+            if running.id != request_id {
+                return;
+            }
+            let again = running.again;
+            flights.remove(&key);
+            again
+        };
+        if !again {
+            return;
         }
     }
 }
@@ -1471,21 +2035,26 @@ fn open_drawer_work(
     if !convo_authors.is_empty() {
         let app2 = app.clone();
         let msg_tx2 = msg_tx.clone();
-        let (repo2, number2) = (repo.clone(), number);
+        let identity = task_identity(app, &repo, number);
+        let repo2 = repo.clone();
         tokio::spawn(async move {
             let (token, proxy) = {
-                let c = app2.lock_recover().cfg.clone();
-                (c.token(), c.proxy)
+                let Some(a) = lock_for_task(&app2, &identity) else {
+                    return;
+                };
+                (a.cfg.token(), a.cfg.proxy.clone())
             };
             let Ok(gh) = github::GitHub::new(token, &proxy) else {
                 return;
             };
             if avatars::prefetch(&gh, convo_authors).await > 0 {
-                send(
+                send_task(
                     &msg_tx2,
+                    &app2,
+                    &identity,
                     Msg::ConvoAvatars {
                         repo: repo2,
-                        number: number2,
+                        number,
                     },
                 );
             }
@@ -1570,16 +2139,19 @@ fn open_drawer_work(
             review: review_props(review.as_ref(), &lang),
             review_status: String::new(),
             review_progress: String::new(),
-            head_sha,
+            head_sha: head_sha.clone(),
         })),
     );
 
     // 普通预审阅进行中才更新原评审按钮。
-    let running = app
-        .lock_recover()
-        .review_slots
-        .lock_recover()
-        .is_standard_review_running(&repo, number);
+    let running = {
+        let a = app.lock_recover();
+        a.review_slots.lock_recover().is_standard_review_running(
+            &a.cfg.active_profile,
+            &repo,
+            number,
+        )
+    };
     if running {
         send(
             msg_tx,
@@ -1601,6 +2173,7 @@ fn open_drawer_work(
                 Msg::DiffParsed {
                     repo: repo.clone(),
                     number,
+                    head_sha,
                     files,
                 },
             );
@@ -1615,8 +2188,8 @@ fn open_drawer_work(
 
     // 行数据残缺（Inbox「+ 预评审」入库只带 title/url）：后台补齐 author/head_sha，
     // 成功后 worker 发 Msg::ReopenPanel 重新装载面板。
-    // 注意：只能看 author——head_sha 不在 list_prs 的返回列里，看它会造成「永远残缺」
-    // → FetchPrMeta → ReopenPanel → OpenDrawer 的死循环（烧穿 API 限额的教训）。
+    // 注意：元数据补齐入口只以 author 判定残缺，避免 FetchPrMeta → ReopenPanel →
+    // OpenDrawer 反复补拉；head_sha 的缓存代际由 FetchDiff/FetchPrLive 分别维护。
     let damaged = match &row {
         Some(r) => r["author"].as_str().unwrap_or("").is_empty(),
         None => false,
@@ -1649,6 +2222,7 @@ async fn worker(
     cfg_path: PathBuf,
 ) {
     let _ = MSG_TX.set(msg_tx.clone());
+    let mut active_cfg = app.lock_recover().cfg.clone();
 
     let (token, proxy) = {
         let cfg = app.lock_recover().cfg.clone();
@@ -1676,17 +2250,17 @@ async fn worker(
     // 实时刷新节流：同一 PR 同一部分（parts 位标志）的上次拉取时间（120s 内不重复拉）。
     // Arc<Mutex>：网络臂已 spawn 化，在飞任务的节流标记由 task 与命令循环共享
     //（spawn 时乐观标记防在飞重入，失败由 task 移除标记——失败不吃满惩罚窗口）
-    let live_fetched: Arc<Mutex<std::collections::HashMap<(String, i64, u8), std::time::Instant>>> =
+    let live_fetched: Arc<Mutex<HashMap<(String, u64, String, i64, u8), std::time::Instant>>> =
         Default::default();
-    // 元数据补齐节流：同一行 300s 内最多补一次（兜底防 open_drawer↔ReopenPanel 循环）
-    let meta_healed: Arc<Mutex<std::collections::HashMap<(String, i64), std::time::Instant>>> =
+    // 元数据补齐节流：profile + generation + 同一行 300s 内最多补一次
+    let meta_healed: Arc<Mutex<HashMap<(String, u64, String, i64), std::time::Instant>>> =
         Default::default();
     let mut auto_reviews = AutoReviewQueue::default();
 
     // unbounded channel + recv().await：不在 tokio 工作线程上做 std 阻塞 recv；
     // 所有发送端 drop（UI 退出）或收到 Shutdown 时循环退出——进程不再做僵尸
     while let Some(cmd) = rx.recv().await {
-        // 每条命令开始时取一次界面语言（设置页切换语言后下条命令即生效）
+        refresh_generation(&mut app.lock_recover());
         let lang = lang_of(&app);
         match cmd {
             Cmd::Shutdown => break,
@@ -1697,20 +2271,22 @@ async fn worker(
                 // 网络部分 spawn：直连 GitHub 不稳（30s 超时），内联 await 会把后面的
                 // OpenDrawer（行点击）堵在队列里秒级延迟。连点去重标志 gh_refreshing 在
                 // UI 回调置位、这里复位——在途期间重复命令在 UI 侧已被拒，spawn 不改变语义。
-                // 档案名随任务走：网络在途期间切档案时，在途结果不得写进切后的库
-                let for_profile = app.lock_recover().cfg.active_profile.clone();
-                let finish = |app: &Arc<Mutex<App>>, tx: &mpsc::Sender<Msg>| {
-                    let open_count = {
-                        let mut a = app.lock_recover();
-                        a.gh_refreshing = false;
-                        a.rows
-                            .iter()
-                            .filter(|r| {
-                                !matches!(r["status"].as_str(), Some("merged") | Some("closed"))
-                            })
-                            .count()
+                let scope = work_scope(&app.lock_recover());
+                let finish_scope = scope.clone();
+                let finish = move |app: &Arc<Mutex<App>>, tx: &mpsc::Sender<Msg>| {
+                    let Some(mut a) = lock_for_scope(app, &finish_scope) else {
+                        return;
                     };
-                    send(tx, Msg::RefreshDone(open_count));
+                    a.gh_refreshing = false;
+                    let open_count = a
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            !matches!(row["status"].as_str(), Some("merged") | Some("closed"))
+                        })
+                        .count();
+                    drop(a);
+                    send_scoped(tx, app, &finish_scope, Msg::RefreshDone(open_count));
                 };
                 if let Some(g) = gh.clone() {
                     let sc = sync_client.clone();
@@ -1721,14 +2297,13 @@ async fn worker(
                         if sc.enabled() {
                             // sync 模式：列表来自服务器插件数据库（sync_pull）+ 手动预评审，
                             // 不再把配置仓库的全部 open PR 灌进列表库；通知仍从 GitHub 拉
-                            fetch_inbox(&g, &app2, &tx).await;
-                            do_sync(&app2, &sc, &tx, &cmd2, &for_profile).await;
-                            refresh_importance(&g, &app2, &tx, &for_profile).await;
-                            refresh_pr_metadata(&g, &app2, &tx, &for_profile, false).await;
+                            fetch_inbox_scoped(&g, &app2, &tx, &scope).await;
+                            do_sync(&app2, &sc, &tx, &cmd2, &scope.profile).await;
+                            refresh_importance(&g, &app2, &tx, &scope).await;
+                            refresh_pr_metadata(&g, &app2, &tx, &scope, false).await;
                         } else {
-                            refresh_from_github(&g, &app2, &tx, &for_profile).await;
-                            // 顺便拉一次通知
-                            fetch_inbox(&g, &app2, &tx).await;
+                            refresh_from_github(&g, &app2, &tx, &scope).await;
+                            fetch_inbox_scoped(&g, &app2, &tx, &scope).await;
                         }
                         // 收尾：复位连点去重标志 + 停顶栏转圈 + 状态栏报结果（open PR 数）
                         finish(&app2, &tx);
@@ -1740,31 +2315,31 @@ async fn worker(
             Cmd::Sync => {
                 // 同 RefreshGithub：网络部分 spawn，去重标志 sync_inflight 在 UI 回调置位、
                 // task 尾复位。do_sync 不依赖 gh（同步服务器流量），gh 缺失也要跑。
-                let for_profile = app.lock_recover().cfg.active_profile.clone();
+                let scope = work_scope(&app.lock_recover());
                 let g = gh.clone();
                 let sc = sync_client.clone();
                 let app2 = app.clone();
                 let tx = msg_tx.clone();
                 let cmd2 = cmd_tx.clone();
                 tokio::spawn(async move {
-                    // 通知与同步服务器无关，先顺手拉一次
                     if let Some(g) = &g {
-                        fetch_inbox(g, &app2, &tx).await;
+                        fetch_inbox_scoped(g, &app2, &tx, &scope).await;
                     }
-                    do_sync(&app2, &sc, &tx, &cmd2, &for_profile).await;
+                    do_sync(&app2, &sc, &tx, &cmd2, &scope.profile).await;
                     if let Some(g) = &g {
-                        refresh_importance(g, &app2, &tx, &for_profile).await;
+                        refresh_importance(g, &app2, &tx, &scope).await;
                     }
-                    // 收尾：复位去重标志 + 停顶栏转圈（结果文案由 do_sync 自己的 Status 负责；
-                    // 本地模式 sync 未启用时 do_sync 静默跳过，这里也不打扰状态栏）
-                    app2.lock_recover().sync_inflight = false;
-                    send(&tx, Msg::SyncFinished);
+                    if let Some(mut a) = lock_for_scope(&app2, &scope) {
+                        a.sync_inflight = false;
+                        drop(a);
+                        send_scoped(&tx, &app2, &scope, Msg::SyncFinished);
+                    }
                 });
             }
             Cmd::SyncAssigned => {
-                let (for_profile, has_token) = {
+                let (scope, has_token) = {
                     let a = app.lock_recover();
-                    (a.cfg.active_profile.clone(), a.cfg.token().is_some())
+                    (work_scope(&a), a.cfg.token().is_some())
                 };
                 if !has_token {
                     app.lock_recover().assigned_sync_inflight = false;
@@ -1787,42 +2362,81 @@ async fn worker(
                 let tx = msg_tx.clone();
                 let cmd2 = cmd_tx.clone();
                 tokio::spawn(async move {
-                    sync_assigned_prs(&g, &app2, &tx, &cmd2, &for_profile).await;
-                    app2.lock_recover().assigned_sync_inflight = false;
-                    send(&tx, Msg::StatusBarRefresh);
+                    sync_assigned_prs(&g, &app2, &tx, &cmd2, &scope).await;
+                    if let Some(mut a) = lock_for_scope(&app2, &scope) {
+                        a.assigned_sync_inflight = false;
+                        drop(a);
+                        send_scoped(&tx, &app2, &scope, Msg::StatusBarRefresh);
+                    }
                 });
             }
             Cmd::FetchDiff { repo, number } => {
-                // spawn：diff 拉取是纯网络活；DiffParsed 带身份守卫（面板已切走 apply 丢弃）
+                let identity = task_identity(&app, &repo, number);
+                let (head_sha, cached) = {
+                    let Some(a) = lock_for_task(&app, &identity) else {
+                        continue;
+                    };
+                    let head =
+                        a.db.pr_head_sha(&repo, number)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                    let cached = a.db.get_diff_for_head(&repo, number, &head).ok().flatten();
+                    (head, cached)
+                };
+                if head_sha.is_empty() {
+                    let _ = cmd_tx.send(Cmd::FetchPrMeta { repo, number });
+                    continue;
+                }
+                if let Some(diff) = cached {
+                    send_task(
+                        &msg_tx,
+                        &app,
+                        &identity,
+                        Msg::DiffParsed {
+                            repo,
+                            number,
+                            head_sha,
+                            files: parse_diff(&diff),
+                        },
+                    );
+                    continue;
+                }
                 if let Some(g) = gh.clone() {
                     let app2 = app.clone();
                     let tx = msg_tx.clone();
                     tokio::spawn(async move {
                         match g.fetch_diff(&repo, number).await {
                             Ok(diff) => {
-                                {
-                                    let a = app2.lock_recover();
-                                    if let Err(e) = a.db.put_diff(&repo, number, &diff) {
+                                if let Some(a) = lock_for_task(&app2, &identity) {
+                                    if let Err(e) =
+                                        a.db.put_diff_for_head(&repo, number, &head_sha, &diff)
+                                    {
                                         tracing::warn!("diff 缓存写入失败 {repo} #{number}: {e}");
                                     }
+                                } else {
+                                    return;
                                 }
-                                // 解析在 task 内完成；消息带身份，面板已切走时 apply 丢弃上屏
                                 let files = parse_diff(&diff);
-                                send(
+                                send_task(
                                     &tx,
+                                    &app2,
+                                    &identity,
                                     Msg::DiffParsed {
                                         repo,
                                         number,
+                                        head_sha,
                                         files,
                                     },
                                 );
-                                // diff 响应也带配额头，状态栏重组刷新配额
-                                send(&tx, Msg::StatusBarRefresh);
+                                send_task(&tx, &app2, &identity, Msg::StatusBarRefresh);
                             }
                             Err(e) => {
                                 let lang = lang_of(&app2);
-                                send(
+                                send_task(
                                     &tx,
+                                    &app2,
+                                    &identity,
                                     Msg::Status(trf(&lang, "diff_fetch_failed", &[&e.to_string()])),
                                 );
                             }
@@ -1874,18 +2488,17 @@ async fn worker(
                 }
             }
             Cmd::FetchNotifDetail { repo, number, kind } => {
-                // spawn：3 个串行网络请求是会阻塞命令循环的重头。消息带身份守卫，
-                // 快速连点两条通知时旧结果不上屏（NotifDetail/NotifDetailFailed apply 比对）。
+                let identity = task_identity(&app, &repo, number);
                 let g = gh.clone();
                 let app2 = app.clone();
                 let tx = msg_tx.clone();
                 tokio::spawn(async move {
-                    // 每个出口都必须回送消息：失败也要把预览面板的 loading 置 false，
-                    // 否则面板永远停在「加载中」。
                     let Some(g) = &g else {
                         let lang = lang_of(&app2);
-                        send(
+                        send_task(
                             &tx,
+                            &app2,
+                            &identity,
                             Msg::NotifDetailFailed {
                                 repo,
                                 number,
@@ -1894,13 +2507,14 @@ async fn worker(
                         );
                         return;
                     };
-                    // 会话对 PR/Issue 都有；Files/Diff 仅 PullRequest
                     let convo = match g.fetch_pr_convo(&repo, number).await {
                         Ok(c) => c,
                         Err(e) => {
                             let lang = lang_of(&app2);
-                            send(
+                            send_task(
                                 &tx,
+                                &app2,
+                                &identity,
                                 Msg::Status(trf(&lang, "convo_fetch_failed", &[&e.to_string()])),
                             );
                             Vec::new()
@@ -1911,8 +2525,10 @@ async fn worker(
                             Ok(f) => f,
                             Err(e) => {
                                 let lang = lang_of(&app2);
-                                send(
+                                send_task(
                                     &tx,
+                                    &app2,
+                                    &identity,
                                     Msg::Status(trf(
                                         &lang,
                                         "files_fetch_failed",
@@ -1926,8 +2542,10 @@ async fn worker(
                             Ok(d) => d,
                             Err(e) => {
                                 let lang = lang_of(&app2);
-                                send(
+                                send_task(
                                     &tx,
+                                    &app2,
+                                    &identity,
                                     Msg::Status(trf(&lang, "diff_fetch_failed", &[&e.to_string()])),
                                 );
                                 String::new()
@@ -1938,8 +2556,6 @@ async fn worker(
                         (Vec::new(), String::new())
                     };
                     let convo_entries = plain_convo_entries(&convo);
-                    // 会话作者头像：UI 装盒读缓存（miss → 字母降级），随后用现成的标准客户端
-                    // 预取补齐（本 task 已在后台，inline await 不堵命令循环）；有新图发回填消息
                     let mut authors: Vec<String> = convo_entries
                         .iter()
                         .map(|e| e.author.clone())
@@ -1947,8 +2563,10 @@ async fn worker(
                         .collect();
                     authors.sort();
                     authors.dedup();
-                    send(
+                    send_task(
                         &tx,
+                        &app2,
+                        &identity,
                         Msg::NotifDetail {
                             repo: repo.clone(),
                             number,
@@ -1958,9 +2576,9 @@ async fn worker(
                             diff_files: parse_diff(&diff),
                         },
                     );
-                    send(&tx, Msg::StatusBarRefresh);
+                    send_task(&tx, &app2, &identity, Msg::StatusBarRefresh);
                     if !authors.is_empty() && avatars::prefetch(g, authors).await > 0 {
-                        send(&tx, Msg::ConvoAvatars { repo, number });
+                        send_task(&tx, &app2, &identity, Msg::ConvoAvatars { repo, number });
                     }
                 });
             }
@@ -2006,21 +2624,23 @@ async fn worker(
             Cmd::CopyToProfile { target, keys } => {
                 // 跨档案复制：目标库文件本进程未持有，外部占用由 busy_timeout(3s) 兜底。
                 // 本地 SQLite 微秒级；源档案列表无需刷新（复制不改源）。
-                let result = {
-                    let a = app.lock_recover();
-                    if target == a.cfg.active_profile {
-                        None // UI 名单已排除当前档案，双保险
-                    } else {
-                        let dst_path = profile_db_path(&pr_desk_rs::data_dir(), &target);
-                        // 与 SwitchProfile 换库同款：profiles/ 子目录可能尚不存在
-                        if let Some(parent) = dst_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                let result =
+                    {
+                        let a = app.lock_recover();
+                        if target == a.cfg.active_profile {
+                            None // UI 名单已排除当前档案，双保险
+                        } else {
+                            let dst_path = profile_db_path(&pr_desk_rs::data_dir(), &target);
+                            // 与 SwitchProfile 换库同款：profiles/ 子目录可能尚不存在
+                            if let Some(parent) = dst_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let endpoint = endpoint_for_profile(&a.cfg, &target);
+                            Some(Db::open(&dst_path).and_then(|dst| {
+                                Db::copy_prs_to_scoped(&a.db, &dst, &endpoint, &keys)
+                            }))
                         }
-                        Some(
-                            Db::open(&dst_path).and_then(|dst| Db::copy_prs_to(&a.db, &dst, &keys)),
-                        )
-                    }
-                };
+                    };
                 if let Some(r) = result {
                     match r {
                         Ok((inserted, skipped, n_reviews)) => {
@@ -2111,7 +2731,7 @@ async fn worker(
                 title,
                 url,
             } => {
-                let (outcome, profile) = {
+                let (outcome, scope) = {
                     let a = app.lock_recover();
                     let outcome = a.db.insert_pr_from_inbox(&serde_json::json!({
                         "repo": repo, "number": number, "title": title,
@@ -2119,7 +2739,7 @@ async fn worker(
                         "status": "pending", "updated_at": db::now(),
                         "source": "inbox",
                     }));
-                    (outcome, a.cfg.active_profile.clone())
+                    (outcome, work_scope(&a))
                 };
                 match outcome {
                     Ok(db::InsertPrOutcome::Inserted) => {
@@ -2134,7 +2754,8 @@ async fn worker(
                             number,
                         });
                         let _ = cmd_tx.send(Cmd::QueueAutoReviews {
-                            profile,
+                            profile: scope.profile,
+                            generation: scope.generation,
                             keys: vec![(repo.clone(), number)],
                         });
                     }
@@ -2174,9 +2795,13 @@ async fn worker(
                 let rows = app.lock_recover().inbox.clone();
                 send(&msg_tx, Msg::InboxRows(rows));
             }
-            Cmd::QueueAutoReviews { profile, keys } => {
+            Cmd::QueueAutoReviews {
+                profile,
+                generation,
+                keys,
+            } => {
                 if app.lock_recover().cfg.auto_review_on_insert {
-                    auto_reviews.enqueue(profile, keys);
+                    auto_reviews.enqueue(profile, generation, keys);
                 }
             }
             Cmd::AutoReviewSettled { job, success } => {
@@ -2187,6 +2812,7 @@ async fn worker(
             }
             Cmd::ReviewSlotReleased => {}
             Cmd::RunReview { repo, number } => {
+                let identity = task_identity(&app, &repo, number);
                 let (cfg, slots, profile) = {
                     let a = app.lock_recover();
                     (
@@ -2202,7 +2828,7 @@ async fn worker(
                 };
                 // 并发槽：同一 PR 重入 / 超额都立即拒绝（槽位由任务内 SlotGuard 释放）
                 // 注意：try_acquire 的锁守卫随 let 语句结束即释放，match 臂内可再次加锁
-                let acquired = slots.lock_recover().try_acquire(&repo, number);
+                let acquired = slots.lock_recover().try_acquire(&profile, &repo, number);
                 match acquired {
                     Ok(()) => {}
                     Err(SlotError::AlreadyRunning) => {
@@ -2222,26 +2848,26 @@ async fn worker(
                     }
                 }
                 // 并行评审：spawn 后立即返回，worker 循环继续处理后续命令。
-                // 每个任务自建 GitHub 客户端，结束后把配额合并回 app.rate_limit。
+                // 独立客户端的配额由自身跟踪，不回写共享 GitHub 客户端的序号化配额。
                 let app2 = app.clone();
                 let tx = msg_tx.clone();
                 let cmd2 = cmd_tx.clone();
                 tokio::spawn(async move {
                     let guard = SlotGuard {
                         slots,
+                        profile,
                         repo: repo.clone(),
                         number,
                     };
-                    let rl = match github::GitHub::new(cfg.token(), &cfg.proxy) {
+                    match github::GitHub::new(cfg.token(), &cfg.proxy) {
                         Ok(g) => {
-                            let h = g.rate_limit_handle();
-                            run_review_task(&cfg, &llm, &g, &app2, &tx, &profile, &repo, number)
-                                .await;
-                            Some(h)
+                            run_review_task(&cfg, &llm, &g, &app2, &tx, &identity).await;
                         }
                         Err(e) => {
-                            send(
+                            send_task(
                                 &tx,
+                                &app2,
+                                &identity,
                                 Msg::ReviewFailed {
                                     repo: repo.clone(),
                                     number,
@@ -2252,12 +2878,6 @@ async fn worker(
                                     ),
                                 },
                             );
-                            None
-                        }
-                    };
-                    if let Some(h) = rl {
-                        if let Some(n) = *h.lock_recover() {
-                            *app2.lock_recover().rate_limit.lock_recover() = Some(n);
                         }
                     }
                     drop(guard);
@@ -2265,12 +2885,28 @@ async fn worker(
                 });
             }
             Cmd::PrepareKimiContext { key } => {
+                let identity = task_identity(&app, &key.repo, key.number);
                 let cfg = app.lock_recover().cfg.clone();
+                if key.profile != identity.scope.profile
+                    || key.workspace_root
+                        != crate::kimi_terminal::KimiKey::new(
+                            key.profile.clone(),
+                            key.repo.clone(),
+                            key.number,
+                            key.request_id,
+                            &cfg.kimi_workspace_root_path(),
+                        )
+                        .workspace_root
+                {
+                    continue;
+                }
                 let g = match github::GitHub::new(cfg.token(), &cfg.proxy) {
                     Ok(g) => g,
                     Err(error) => {
-                        send(
+                        send_task(
                             &msg_tx,
+                            &app,
+                            &identity,
                             Msg::KimiContextFailed {
                                 key,
                                 error: error.to_string(),
@@ -2280,60 +2916,66 @@ async fn worker(
                     }
                 };
                 let tx = msg_tx.clone();
+                let app2 = app.clone();
                 tokio::spawn(async move {
+                    let cancel = register_cancel(&app2, &identity.scope);
                     let result = async {
-                        let (meta, diff) = tokio::try_join!(
-                            g.fetch_pr_meta(&key.repo, key.number),
-                            g.fetch_diff(&key.repo, key.number),
-                        )?;
-                        let context = crate::kimi_terminal::PrContext {
-                            repo: key.repo.clone(),
-                            number: key.number,
-                            base_sha: meta["base"]["sha"].as_str().unwrap_or("").to_string(),
-                            head_sha: meta["head"]["sha"].as_str().unwrap_or("").to_string(),
-                            title: meta["title"].as_str().unwrap_or("").to_string(),
-                            body: meta["body"].as_str().unwrap_or("").to_string(),
-                            diff,
-                        };
-                        ocr::build_ocr_git_snapshot(
+                        let stable = fetch_stable_pr_snapshot(
                             &g,
                             &key.repo,
-                            &meta,
-                            &context.diff,
+                            key.number,
+                            Some(&cancel),
+                            &cfg.language,
+                        )
+                        .await?;
+                        let snapshot = ocr::build_ocr_git_snapshot(
+                            &cfg,
+                            &g,
+                            &key.repo,
+                            &stable.meta,
+                            &stable.diff,
                             &cfg.kimi_workspace_root_path(),
                             &mut |_| {},
                             &cfg.language,
-                            None,
+                            Some(cancel),
                         )
                         .await?;
-                        Ok::<_, anyhow::Error>(context)
+                        Ok::<_, anyhow::Error>(crate::kimi_terminal::PrContext::from_snapshot(
+                            &snapshot,
+                            &stable.meta,
+                            stable.diff,
+                        ))
                     }
                     .await;
                     match result {
-                        Ok(context) => send(
-                            &tx,
-                            Msg::KimiContextReady {
-                                key,
-                                context: Box::new(context),
-                            },
-                        ),
-                        Err(error) => send(
-                            &tx,
-                            Msg::KimiContextFailed {
-                                key,
-                                error: error.to_string(),
-                            },
-                        ),
+                        Ok(context) => {
+                            send_task(
+                                &tx,
+                                &app2,
+                                &identity,
+                                Msg::KimiContextReady {
+                                    key,
+                                    context: Box::new(context),
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            send_task(
+                                &tx,
+                                &app2,
+                                &identity,
+                                Msg::KimiContextFailed {
+                                    key,
+                                    error: error.to_string(),
+                                },
+                            );
+                        }
                     }
                 });
             }
             Cmd::FetchModels { base, key } => {
                 // 设置页「获取」：拉 OpenAI 兼容端点的模型列表（base/key 是弹窗里正在编辑的值）
-                let base = if base.trim().is_empty() {
-                    app.lock_recover().cfg.llm_base_url.clone()
-                } else {
-                    base.trim().trim_end_matches('/').to_string()
-                };
+                let base = pr_desk_rs::config::normalize_llm_base_url(&base);
                 let key = if key.trim().is_empty() {
                     app.lock_recover().cfg.llm_key().unwrap_or_default()
                 } else {
@@ -2390,27 +3032,27 @@ async fn worker(
                 });
             }
             Cmd::FetchPrMeta { repo, number } => {
-                // 补齐残缺行（Inbox 入库的 PR 缺 author/head_sha）：拉 GitHub PR meta，
-                // 只填空缺字段，成功后刷新列表；面板正开着该 PR 则重新装载。
-                // 节流：同一行 300s 内最多一次（兜底防死循环烧穿 API 限额）。
-                // spawn 化后改为乐观标记：循环内先记账（防在飞重入），task 失败时移除
-                //（拉取失败不该吃满 300s 惩罚窗口）。
+                let identity = task_identity(&app, &repo, number);
+                let throttle_key = (
+                    identity.scope.profile.clone(),
+                    identity.scope.generation,
+                    repo.clone(),
+                    number,
+                );
                 {
                     let mut healed = meta_healed.lock_recover();
-                    let recently = healed
-                        .get(&(repo.clone(), number))
-                        .map(|t| t.elapsed().as_secs() < 300)
-                        .unwrap_or(false);
-                    if recently {
+                    if healed
+                        .get(&throttle_key)
+                        .is_some_and(|time| time.elapsed().as_secs() < 300)
+                    {
                         continue;
                     }
-                    healed.insert((repo.clone(), number), std::time::Instant::now());
+                    healed.insert(throttle_key.clone(), std::time::Instant::now());
                 }
                 if let Some(g) = gh.clone() {
                     let app2 = app.clone();
                     let tx = msg_tx.clone();
                     let healed = meta_healed.clone();
-                    let for_profile = app.lock_recover().cfg.active_profile.clone();
                     tokio::spawn(async move {
                         match g.fetch_pr_meta(&repo, number).await {
                             Ok(meta) => {
@@ -2422,7 +3064,9 @@ async fn worker(
                                 let title = meta["title"].as_str().unwrap_or("").to_string();
                                 let assignees = github::assignee_logins(&meta);
                                 let filled = {
-                                    let a = app2.lock_recover();
+                                    let Some(a) = lock_for_task(&app2, &identity) else {
+                                        return;
+                                    };
                                     let filled = match a.db.fill_pr_meta_if_empty(
                                         &repo, number, &author, &url, &head_sha, &title,
                                     ) {
@@ -2445,26 +3089,35 @@ async fn worker(
                                     }
                                 };
                                 if filled {
-                                    reload_rows(&app2, &tx);
-                                    if panel_matches(&app2, &repo, number) {
-                                        send(&tx, Msg::ReopenPanel);
+                                    reload_rows_scoped(&app2, &tx, &identity.scope);
+                                    let reopen = {
+                                        let Some(a) = lock_for_task(&app2, &identity) else {
+                                            return;
+                                        };
+                                        a.selected
+                                            .as_ref()
+                                            .is_some_and(|(r, n)| r == &repo && *n == number)
+                                    };
+                                    if reopen {
+                                        send_task(&tx, &app2, &identity, Msg::ReopenPanel);
                                     }
                                 }
                                 refresh_importance_for_keys(
                                     &g,
                                     &app2,
                                     &tx,
-                                    &for_profile,
+                                    &identity.scope,
                                     vec![(repo.clone(), number)],
                                 )
                                 .await;
                             }
                             Err(e) => {
-                                // 失败：移除节流标记（下次可立即重试）+ 状态栏报错
-                                healed.lock_recover().remove(&(repo.clone(), number));
+                                healed.lock_recover().remove(&throttle_key);
                                 let lang = lang_of(&app2);
-                                send(
+                                send_task(
                                     &tx,
+                                    &app2,
+                                    &identity,
                                     Msg::Status(trf(
                                         &lang,
                                         "meta_fill_failed",
@@ -2475,8 +3128,7 @@ async fn worker(
                         }
                     });
                 } else {
-                    // 无 gh 客户端不会发起拉取：刚记的节流标记撤掉
-                    meta_healed.lock_recover().remove(&(repo, number));
+                    meta_healed.lock_recover().remove(&throttle_key);
                 }
             }
             Cmd::FetchPrLive {
@@ -2484,16 +3136,31 @@ async fn worker(
                 number,
                 parts,
             } => {
-                // 面板实时刷新：按位标志惰性拉取——打开面板只带 Checks（2 个请求），
-                // 会话/Files 切到对应 tab 才拉。每部分独立 120s 节流；配额 <50 跳过。
-                // spawn 化：节流检查 + 乐观记账在循环内做（防在飞重入），网络主体进 task
+                let identity = task_identity(&app, &repo, number);
+                let requested_head = app
+                    .lock_recover()
+                    .db
+                    .pr_head_sha(&repo, number)
+                    .ok()
+                    .flatten();
+                let key_profile = identity.scope.profile.clone();
+                let key_generation = identity.scope.generation;
+                let key_repo = repo.clone();
+                let live_key = move |bit: u8| {
+                    (
+                        key_profile.clone(),
+                        key_generation,
+                        key_repo.clone(),
+                        number,
+                        bit,
+                    )
+                };
                 let (want_convo, want_files, want_checks) = {
                     let fetched = live_fetched.lock_recover();
                     let fresh = |bit: u8| {
                         fetched
-                            .get(&(repo.clone(), number, bit))
-                            .map(|t| t.elapsed().as_secs() < 120)
-                            .unwrap_or(false)
+                            .get(&live_key(bit))
+                            .is_some_and(|time| time.elapsed().as_secs() < 120)
                     };
                     (
                         parts & PART_CONVO != 0 && !fresh(PART_CONVO),
@@ -2520,13 +3187,13 @@ async fn worker(
                         let mut fetched = live_fetched.lock_recover();
                         let now = std::time::Instant::now();
                         if want_convo {
-                            fetched.insert((repo.clone(), number, PART_CONVO), now);
+                            fetched.insert(live_key(PART_CONVO), now);
                         }
                         if want_files {
-                            fetched.insert((repo.clone(), number, PART_FILES), now);
+                            fetched.insert(live_key(PART_FILES), now);
                         }
                         if want_checks {
-                            fetched.insert((repo.clone(), number, PART_CHECKS), now);
+                            fetched.insert(live_key(PART_CHECKS), now);
                         }
                     }
                     let app = app.clone();
@@ -2538,21 +3205,17 @@ async fn worker(
                             match g.fetch_pr_meta(&repo, number).await {
                                 Ok(m) => Some(m),
                                 Err(e) => {
-                                    send(
+                                    send_task(
                                         &msg_tx,
+                                        &app,
+                                        &identity,
                                         Msg::Status(trf(
                                             &lang,
                                             "live_refresh_failed",
                                             &[&repo, &number.to_string(), &e.to_string()],
                                         )),
                                     );
-                                    // meta 失败整轮放弃（原语义）：撤掉本次记的所有节流标记，
-                                    // 下次操作可立即重试（失败不吃满 120s 惩罚窗口）
-                                    let mut f = live_fetched.lock_recover();
-                                    f.remove(&(repo.clone(), number, PART_CONVO));
-                                    f.remove(&(repo.clone(), number, PART_FILES));
-                                    f.remove(&(repo.clone(), number, PART_CHECKS));
-                                    return;
+                                    None
                                 }
                             }
                         } else {
@@ -2564,7 +3227,7 @@ async fn worker(
                                     // 评论失败 → None（整块不碰面板缓存）；评审失败只少评审条目
                                     match g.fetch_pr_convo(&repo, number).await {
                                         Ok(c) => {
-                                            let r = g
+                                            let reviews = g
                                                 .fetch_pr_reviews(&repo, number)
                                                 .await
                                                 .map_err(|e| {
@@ -2572,8 +3235,8 @@ async fn worker(
                                                         "实时评审拉取失败 {repo} #{number}: {e}"
                                                     )
                                                 })
-                                                .unwrap_or_default();
-                                            Some((c, r))
+                                                .ok();
+                                            Some((c, reviews))
                                         }
                                         Err(e) => {
                                             tracing::debug!(
@@ -2621,18 +3284,16 @@ async fn worker(
                             },
                         );
 
-                        // 撤掉失败部分的乐观节流标记（下次可立即重试）；
-                        // checks 部分的代价在 meta 请求上，meta 成功即算 checks 已拉
                         {
-                            let mut f = live_fetched.lock_recover();
-                            if convo_pair.is_none() {
-                                f.remove(&(repo.clone(), number, PART_CONVO));
+                            let mut fetched = live_fetched.lock_recover();
+                            if want_convo && convo_pair.is_none() {
+                                fetched.remove(&live_key(PART_CONVO));
                             }
-                            if files.is_none() {
-                                f.remove(&(repo.clone(), number, PART_FILES));
+                            if want_files && files.is_none() {
+                                fetched.remove(&live_key(PART_FILES));
                             }
-                            if meta.is_none() {
-                                f.remove(&(repo.clone(), number, PART_CHECKS));
+                            if want_checks && (meta.is_none() || checks.is_none()) {
+                                fetched.remove(&live_key(PART_CHECKS));
                             }
                         }
 
@@ -2663,7 +3324,29 @@ async fn worker(
                                 "merged".to_string()
                             };
                             {
-                                let a = app.lock_recover();
+                                let Some(a) = lock_for_task(&app, &identity) else {
+                                    return;
+                                };
+                                let previous_sha = a.db.pr_head_sha(&repo, number).ok().flatten();
+                                if !live_response_head_matches(
+                                    requested_head.as_deref(),
+                                    previous_sha.as_deref(),
+                                    &sha,
+                                ) {
+                                    drop(a);
+                                    let mut fetched = live_fetched.lock_recover();
+                                    if want_convo {
+                                        fetched.remove(&live_key(PART_CONVO));
+                                    }
+                                    if want_files {
+                                        fetched.remove(&live_key(PART_FILES));
+                                    }
+                                    fetched.remove(&live_key(PART_CHECKS));
+                                    tracing::info!(
+                                        "丢弃陈旧实时响应 {repo} #{number}: 响应 head 与当前 DB 不一致"
+                                    );
+                                    return;
+                                }
                                 let _ = a.db.fill_pr_meta_if_empty(
                                     &repo, number, &author, &url, &sha, &title,
                                 );
@@ -2683,27 +3366,34 @@ async fn worker(
                                     rusqlite::params![gh_state, repo, number],
                                 );
                                 }
+                                let updated =
+                                    (!meta_updated.is_empty()).then_some(meta_updated.as_str());
                                 match &checks {
                                     Some((ci, _)) => {
-                                        let _ = a.db.conn.execute(
-                                        "UPDATE prs SET ci_status=?1, updated_at=?2 WHERE repo=?3 AND number=?4",
-                                        rusqlite::params![ci, meta_updated, repo, number],
-                                    );
+                                        let _ = a.db.set_pr_ci_status(
+                                            &repo,
+                                            number,
+                                            &sha,
+                                            Some(ci),
+                                            updated,
+                                        );
                                         ci_out = Some(ci.clone());
                                     }
+                                    None if !sha.is_empty()
+                                        && previous_sha.as_deref() != Some(sha.as_str()) =>
+                                    {
+                                        let _ = a
+                                            .db
+                                            .set_pr_ci_status(&repo, number, &sha, None, updated);
+                                        ci_out = Some(String::new());
+                                    }
                                     None => {
-                                        // Checks 拉取失败：不覆盖 ci_status，面板回退库内现值（不清空指示）
-                                        if !meta_updated.is_empty() {
+                                        if let Some(updated) = updated {
                                             let _ = a.db.conn.execute(
-                                            "UPDATE prs SET updated_at=?1 WHERE repo=?2 AND number=?3",
-                                            rusqlite::params![meta_updated, repo, number],
-                                        );
+                                                "UPDATE prs SET updated_at=?1 WHERE repo=?2 AND number=?3",
+                                                rusqlite::params![updated, repo, number],
+                                            );
                                         }
-                                        ci_out = a.db.conn.query_row(
-                                        "SELECT ci_status FROM prs WHERE repo=?1 AND number=?2",
-                                        rusqlite::params![repo, number],
-                                        |r| r.get::<_, Option<String>>(0),
-                                    ).ok().flatten();
                                     }
                                 }
                             }
@@ -2715,14 +3405,16 @@ async fn worker(
                             dirty = true;
                         }
                         if let Some((convo, reviews)) = convo_pair {
-                            if let Some(rd) = derive_review_decision(&reviews) {
-                                let a = app.lock_recover();
+                            if let Some(reviews) = &reviews {
+                                let Some(a) = lock_for_task(&app, &identity) else {
+                                    return;
+                                };
+                                let decision = derive_review_decision(reviews);
                                 let _ = a.db.conn.execute(
                                     "UPDATE prs SET review_decision=?1 WHERE repo=?2 AND number=?3",
-                                    rusqlite::params![rd, repo, number],
+                                    rusqlite::params![decision, repo, number],
                                 );
                             }
-                            // 会话 = 评论 + 评审（按时间升序）
                             let mut convo_items: Vec<Value> = convo
                                 .into_iter()
                                 .map(|mut c| {
@@ -2730,10 +3422,12 @@ async fn worker(
                                     c
                                 })
                                 .collect();
-                            convo_items.extend(reviews.into_iter().map(|mut r| {
-                                r["kind"] = serde_json::json!("review");
-                                r
-                            }));
+                            convo_items.extend(reviews.unwrap_or_default().into_iter().map(
+                                |mut r| {
+                                    r["kind"] = serde_json::json!("review");
+                                    r
+                                },
+                            ));
                             convo_items.sort_by(|x, y| {
                                 x["time"]
                                     .as_str()
@@ -2758,7 +3452,9 @@ async fn worker(
                                 )
                             });
                             {
-                                let a = app.lock_recover();
+                                let Some(a) = lock_for_task(&app, &identity) else {
+                                    return;
+                                };
                                 let _ = a.db.conn.execute(
                                 "UPDATE prs SET additions=?1, deletions=?2 WHERE repo=?3 AND number=?4",
                                 rusqlite::params![adds, dels, repo, number],
@@ -2769,9 +3465,11 @@ async fn worker(
                             dirty = true;
                         }
                         if dirty {
-                            reload_rows(&app, &msg_tx);
-                            send(
+                            reload_rows_scoped(&app, &msg_tx, &identity.scope);
+                            send_task(
                                 &msg_tx,
+                                &app,
+                                &identity,
                                 Msg::PanelLive {
                                     repo: repo.clone(),
                                     number,
@@ -2784,7 +3482,7 @@ async fn worker(
                                     files_json: files_json_out,
                                 },
                             );
-                            send(&msg_tx, Msg::StatusBarRefresh);
+                            send_task(&msg_tx, &app, &identity, Msg::StatusBarRefresh);
                         }
                         // 会话作者头像预取回填（与 open_drawer / NotifDetail 同款）：
                         // 首屏会话可能来自面板缓存（extras_detail 滞后），新条目由本路径带进来——
@@ -2794,7 +3492,12 @@ async fn worker(
                             convo_authors.sort();
                             convo_authors.dedup();
                             if avatars::prefetch(&g, convo_authors).await > 0 {
-                                send(&msg_tx, Msg::ConvoAvatars { repo, number });
+                                send_task(
+                                    &msg_tx,
+                                    &app,
+                                    &identity,
+                                    Msg::ConvoAvatars { repo, number },
+                                );
                             }
                         }
                     });
@@ -2936,11 +3639,17 @@ async fn worker(
                     a.selection.clear();
                     a.anchor = None;
                     a.inbox_detail = None;
+                    a.inbox.clear();
+                    a.inbox_view.clear();
+                    a.inbox_page = 1;
+                    a.inbox_has_more = false;
                     a.rows.clear();
                     a.flat.clear();
                     a.view_visible.clear();
                     a.total = 0;
-                    *a.last_sync.lock_recover() = None; // 「已同步 X 前」不跨档案沿用
+                    *a.last_sync.lock_recover() = None;
+                    active_cfg = a.cfg.clone();
+                    bump_generation(&mut a);
                 }
                 // SyncClient 按新档案重建（local → enabled()=false）
                 sync_client = {
@@ -2974,44 +3683,62 @@ async fn worker(
                     let app2 = app.clone();
                     let msg_tx2 = msg_tx.clone();
                     let cmd2 = cmd_tx.clone();
-                    let prof = name.clone(); // 任务归属档案：在途结果只许写回该档案的库
+                    let scope = work_scope(&app.lock_recover());
                     tokio::spawn(async move {
                         if sc.enabled() {
-                            fetch_inbox(&g, &app2, &msg_tx2).await;
-                            do_sync(&app2, &sc, &msg_tx2, &cmd2, &prof).await;
-                            refresh_importance(&g, &app2, &msg_tx2, &prof).await;
+                            fetch_inbox_scoped(&g, &app2, &msg_tx2, &scope).await;
+                            do_sync(&app2, &sc, &msg_tx2, &cmd2, &scope.profile).await;
+                            refresh_importance(&g, &app2, &msg_tx2, &scope).await;
                         } else {
-                            refresh_from_github(&g, &app2, &msg_tx2, &prof).await;
-                            fetch_inbox(&g, &app2, &msg_tx2).await;
+                            refresh_from_github(&g, &app2, &msg_tx2, &scope).await;
+                            fetch_inbox_scoped(&g, &app2, &msg_tx2, &scope).await;
                         }
                     });
                 }
             }
             Cmd::ReloadConfig => {
-                // 设置保存后热生效：按新配置重建客户端，随后立即刷新 + 同步
                 let cfg = app.lock_recover().cfg.clone();
+                let previous_endpoint = endpoint_of(&active_cfg);
+                if previous_endpoint != endpoint_of(&cfg) {
+                    let a = app.lock_recover();
+                    if let Err(error) = a.db.migrate_unscoped_pending(&previous_endpoint) {
+                        tracing::warn!("迁移旧 endpoint 的待同步改动失败: {error}");
+                    }
+                }
+                bump_generation(&mut app.lock_recover());
                 if !cfg.auto_review_on_insert {
                     auto_reviews.clear();
                 }
-                match github::GitHub::new(cfg.token(), &cfg.proxy) {
-                    Ok(g) => {
-                        // 重建客户端后替换配额共享句柄
-                        app.lock_recover().rate_limit = g.rate_limit_handle();
-                        gh = Some(g);
-                    }
+                let g = match github::GitHub::new(cfg.token(), &cfg.proxy) {
+                    Ok(g) => g,
                     Err(e) => {
                         send(
                             &msg_tx,
                             Msg::Status(trf(&lang, "gh_client_rebuild_failed", &[&e.to_string()])),
                         );
+                        let rollback = active_cfg.clone();
+                        if let Err(save_error) = rollback.save(&cfg_path) {
+                            send(
+                                &msg_tx,
+                                Msg::Status(trf(
+                                    &lang,
+                                    "cfg_save_failed",
+                                    &[&save_error.to_string()],
+                                )),
+                            );
+                        }
+                        let mut a = app.lock_recover();
+                        a.cfg = rollback;
+                        active_cfg = a.cfg.clone();
+                        continue;
                     }
-                }
+                };
+                active_cfg = cfg.clone();
+                app.lock_recover().rate_limit = g.rate_limit_handle();
+                gh = Some(g);
                 sync_client = sync::SyncClient::new(&cfg);
                 send(&msg_tx, Msg::Status(tr(&lang, "cfg_reloaded").into()));
-                // 复用现有流程：sync 模式同步服务器列表；本地模式刷新在库行状态。
-                // 网络部分 spawn 到后台（同 SwitchProfile 先例）：否则 ReloadConfig 期间
-                // 命令队列整体阻塞几十秒，其后的 SwitchProfile/DeletePrs 等全部排队超时
-                let for_profile = cfg.active_profile.clone();
+                let scope = work_scope(&app.lock_recover());
                 if let Some(g) = &gh {
                     let g = g.clone();
                     let sc = sync_client.clone();
@@ -3020,12 +3747,12 @@ async fn worker(
                     let cmd2 = cmd_tx.clone();
                     tokio::spawn(async move {
                         if sc.enabled() {
-                            fetch_inbox(&g, &app2, &msg_tx2).await;
-                            do_sync(&app2, &sc, &msg_tx2, &cmd2, &for_profile).await;
-                            refresh_importance(&g, &app2, &msg_tx2, &for_profile).await;
+                            fetch_inbox_scoped(&g, &app2, &msg_tx2, &scope).await;
+                            do_sync(&app2, &sc, &msg_tx2, &cmd2, &scope.profile).await;
+                            refresh_importance(&g, &app2, &msg_tx2, &scope).await;
                         } else {
-                            refresh_from_github(&g, &app2, &msg_tx2, &for_profile).await;
-                            fetch_inbox(&g, &app2, &msg_tx2).await;
+                            refresh_from_github(&g, &app2, &msg_tx2, &scope).await;
+                            fetch_inbox_scoped(&g, &app2, &msg_tx2, &scope).await;
                         }
                     });
                 }
@@ -3114,6 +3841,7 @@ mod tests {
         let mut queue = AutoReviewQueue::default();
         queue.enqueue(
             "local".into(),
+            1,
             vec![("o/r".into(), 1), ("o/r".into(), 1), ("o/r".into(), 2)],
         );
         assert_eq!(queue.pending.len(), 2);
@@ -3138,7 +3866,11 @@ mod tests {
     #[test]
     fn auto_review_queue_disable_discards_waiting_but_not_running() {
         let mut queue = AutoReviewQueue::default();
-        queue.enqueue("local".into(), vec![("o/r".into(), 1), ("o/r".into(), 2)]);
+        queue.enqueue(
+            "local".into(),
+            1,
+            vec![("o/r".into(), 1), ("o/r".into(), 2)],
+        );
         let running = queue.pending.pop_front().unwrap();
         queue.running.insert(AutoReviewQueue::key(&running));
         queue.clear();
@@ -3161,10 +3893,13 @@ mod tests {
             a.cfg.llm_api_key = Some("test".into());
             a.cfg.llm_model = "test".into();
             a.review_slots = Arc::new(Mutex::new(ReviewSlots::new(1)));
-            a.review_slots.lock_recover().try_acquire("o/r", 1).unwrap();
+            a.review_slots
+                .lock_recover()
+                .try_acquire("local", "o/r", 1)
+                .unwrap();
         }
         let mut queue = AutoReviewQueue::default();
-        queue.enqueue("local".into(), vec![("o/r".into(), 1)]);
+        queue.enqueue("local".into(), 1, vec![("o/r".into(), 1)]);
         let (msg_tx, _msg_rx) = mpsc::channel();
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         pump_auto_reviews(&app, &msg_tx, &cmd_tx, &mut queue);
@@ -3373,6 +4108,478 @@ mod tests {
         assert!(
             a.db.get_cursor().unwrap().is_none(),
             "sync 游标泄漏进了 local 库"
+        );
+    }
+
+    #[test]
+    fn task_identity_rejects_aba_and_cancels_registered_work() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        let identity = task_identity(&app, "o/r", 1);
+        let cancel = register_cancel(&app, &identity.scope);
+        {
+            let mut a = app.lock_recover();
+            a.cfg.active_profile = "other".into();
+            bump_generation(&mut a);
+            a.cfg.active_profile = "local".into();
+            bump_generation(&mut a);
+        }
+        assert_ne!(
+            identity.scope.generation,
+            app.lock_recover().profile_generation
+        );
+        assert!(lock_for_task(&app, &identity).is_none());
+        assert!(cancel.load(Ordering::Relaxed));
+        let (tx, rx) = mpsc::channel();
+        assert!(!send_task(&tx, &app, &identity, Msg::StatusBarRefresh));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn auto_review_pump_discards_stale_generation_completely() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        app.lock_recover().cfg.auto_review_on_insert = true;
+        let mut queue = AutoReviewQueue::default();
+        queue.enqueue("local".into(), 0, vec![("o/r".into(), 1)]);
+        let (msg_tx, _msg_rx) = mpsc::channel();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        pump_auto_reviews(&app, &msg_tx, &cmd_tx, &mut queue);
+        assert!(queue.pending.is_empty());
+        assert!(queue.enrolled.is_empty());
+    }
+
+    #[test]
+    fn local_pending_survives_profile_aba_in_stable_endpoint_scope() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        {
+            let mut a = app.lock_recover();
+            a.cfg.active_profile = "default".into();
+            a.cfg.sync_token = "token".into();
+            a.cfg.server_url = "https://a.example".into();
+        }
+        local_update(&app, "o/r", 1, "pinned", 1);
+        {
+            let mut a = app.lock_recover();
+            a.cfg.active_profile = "local".into();
+            bump_generation(&mut a);
+            a.cfg.active_profile = "default".into();
+            bump_generation(&mut a);
+        }
+        local_update(&app, "o/r", 1, "priority", 3);
+
+        let a = app.lock_recover();
+        assert_eq!(
+            a.db.outbox_drain_for_sync("https://a.example")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            a.db.outbox_drain_for_sync("https://b.example")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            a.db.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE generation<>0",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn auto_review_identity_comes_from_job_not_later_app_scope() {
+        let mut cfg = Config::default();
+        cfg.active_profile = "default".into();
+        cfg.sync_token = "token".into();
+        cfg.server_url = "https://a.example/".into();
+        let job = AutoReviewJob {
+            profile: "default".into(),
+            generation: 9,
+            repo: "o/r".into(),
+            number: 1,
+        };
+        let identity = auto_review_identity(&cfg, &job);
+        assert_eq!(identity.scope.profile, "default");
+        assert_eq!(identity.scope.generation, 9);
+        assert_eq!(identity.scope.endpoint, "https://a.example");
+    }
+
+    #[test]
+    fn live_response_head_guard_allows_progress_but_not_rollback() {
+        assert!(live_response_head_matches(Some("h1"), Some("h1"), "h2"));
+        assert!(live_response_head_matches(Some("h1"), Some("h2"), "h2"));
+        assert!(!live_response_head_matches(Some("h1"), Some("h3"), "h2"));
+        assert!(!live_response_head_matches(None, Some("h2"), "h1"));
+        assert!(!live_response_head_matches(Some("h1"), Some("h1"), ""));
+    }
+
+    #[test]
+    fn stale_inbox_more_releases_only_its_own_loading_flag() {
+        let app = App::new(Config::default(), Db::open_memory().unwrap());
+        let scope = work_scope(&app);
+        let mut app = app;
+        let all = app.inbox_all;
+        app.inbox_more_id = 4;
+        app.inbox_epoch = 2;
+        app.inbox_loading_more = true;
+        assert!(!inbox_more_request_current(&mut app, &scope, 4, 1, all));
+        assert!(!app.inbox_loading_more);
+
+        app.inbox_more_id = 5;
+        app.inbox_loading_more = true;
+        assert!(!inbox_more_request_current(&mut app, &scope, 4, 2, all));
+        assert!(app.inbox_loading_more);
+    }
+
+    #[test]
+    fn ocr_snapshot_must_have_the_scored_head() {
+        let snapshot = StablePrSnapshot {
+            meta: Value::Null,
+            diff: String::new(),
+            head_sha: "h2".into(),
+        };
+        assert!(snapshot_matches_review(
+            &snapshot,
+            &serde_json::json!({"head_sha": "h2"})
+        ));
+        assert!(!snapshot_matches_review(
+            &snapshot,
+            &serde_json::json!({"head_sha": "h1"})
+        ));
+    }
+
+    #[test]
+    fn wait_cancellable_drops_pending_network_future() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let setter = {
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    cancel.store(true, Ordering::Relaxed);
+                })
+            };
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                wait_cancellable(
+                    std::future::pending::<anyhow::Result<()>>(),
+                    Some(&cancel),
+                    "zh",
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_err());
+            setter.await.unwrap();
+
+            cancel.store(true, Ordering::Relaxed);
+            assert!(
+                wait_cancellable(async { Ok(()) }, Some(&cancel), "zh")
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn sync_single_flight_coalesces_and_reuses_latest_cursor() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests2 = requests.clone();
+        let server = std::thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                requests2
+                    .lock_recover()
+                    .push(request.lines().next().unwrap().to_string());
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let body = serde_json::json!({
+                    "prs": [], "reviews": [], "todos": [],
+                    "server_time": format!("cursor-{}", index + 1)
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        {
+            let mut a = app.lock_recover();
+            a.cfg.server_url = url;
+            a.cfg.sync_token = "tok".into();
+            a.cfg.active_profile = "default".into();
+        }
+        let sc = sync::SyncClient::new(&app.lock_recover().cfg);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (msg_tx, _msg_rx) = mpsc::channel();
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let app2 = app.clone();
+            let sc2 = sc.clone();
+            let tx2 = msg_tx.clone();
+            let cmd2 = cmd_tx.clone();
+            let running = tokio::spawn(async move {
+                do_sync(&app2, &sc2, &tx2, &cmd2, "default").await;
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            do_sync(&app, &sc, &msg_tx, &cmd_tx, "default").await;
+            running.await.unwrap();
+        });
+        server.join().unwrap();
+        let requests = requests.lock_recover();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].contains("since="));
+        assert!(requests[1].contains("since=cursor-1"));
+    }
+
+    #[test]
+    fn push_acknowledgements_split_applied_conflict_and_pending_fields() {
+        let outbox = vec![(
+            1,
+            serde_json::json!({
+                "repo": "o/r", "number": 1, "priority": 7, "pinned": 1,
+                "status": "local", "client_updated_at": "t"
+            }),
+        )];
+        let response = serde_json::json!({
+            "applied": [{"repo": "o/r", "number": 1, "fields": ["priority"]}],
+            "conflicts": [{
+                "repo": "o/r", "number": 1, "server_values": {"status": "reviewed"}
+            }]
+        });
+        let accepted = accepted_push_snapshot(&outbox, &response);
+        assert!(accepted.remove.is_empty());
+        assert_eq!(accepted.replay.len(), 1);
+        assert_eq!(accepted.replay[0].1["priority"], 7);
+        assert!(accepted.replay[0].1.get("status").is_none());
+        assert!(accepted.replay[0].1.get("pinned").is_none());
+        assert_eq!(accepted.rewrite.len(), 1);
+        assert_eq!(accepted.rewrite[0].1["pinned"], 1);
+        assert_eq!(accepted.rewrite[0].1["client_updated_at"], "t");
+        assert!(accepted.rewrite[0].1.get("priority").is_none());
+        assert!(accepted.rewrite[0].1.get("status").is_none());
+    }
+
+    #[test]
+    fn sync_pushes_first_and_pull_preserves_pending_scoped_changes() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let requests2 = requests.clone();
+        let server = std::thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let (header_end, content_length) = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map(|position| position + 4)
+                    {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (end, length);
+                    }
+                };
+                while request.len() < header_end + content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                requests2
+                    .lock_recover()
+                    .push((head.lines().next().unwrap().to_string(), body.to_string()));
+                let response = if index == 0 {
+                    serde_json::json!({
+                        "applied": [{"repo": "o/r", "number": 1, "fields": ["priority"]}],
+                        "conflicts": [{
+                            "repo": "o/r", "number": 1,
+                            "server_values": {"status": "reviewed"}
+                        }]
+                    })
+                } else {
+                    serde_json::json!({
+                        "prs": [{
+                            "repo": "o/r", "number": 1, "title": "server",
+                            "head_sha": "h1", "priority": 9, "pinned": 9, "status": "pending"
+                        }],
+                        "reviews": [],
+                        "todos": [],
+                        "server_time": "cursor-new"
+                    })
+                };
+                let body = response.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        let scope = {
+            let mut a = app.lock_recover();
+            a.cfg.server_url = url;
+            a.cfg.sync_token = "tok".into();
+            a.cfg.active_profile = "default".into();
+            refresh_generation(&mut a);
+            let scope = work_scope(&a);
+            a.db.upsert_pr(&serde_json::json!({
+                "repo": "o/r", "number": 1, "title": "local", "head_sha": "h1",
+                "priority": 1, "status": "pending"
+            }))
+            .unwrap();
+            a.db.local_pr_update_scoped(
+                &scope.endpoint,
+                scope.generation as i64,
+                "o/r",
+                1,
+                "priority",
+                &serde_json::json!(1),
+            )
+            .unwrap();
+            a.db.local_pr_update_scoped(
+                &scope.endpoint,
+                scope.generation as i64 + 100,
+                "o/r",
+                1,
+                "priority",
+                &serde_json::json!(7),
+            )
+            .unwrap();
+            a.db.local_pr_update_scoped(
+                &scope.endpoint,
+                scope.generation as i64,
+                "o/r",
+                1,
+                "pinned",
+                &serde_json::json!(1),
+            )
+            .unwrap();
+            a.db.local_pr_update_scoped(
+                &scope.endpoint,
+                scope.generation as i64,
+                "o/r",
+                1,
+                "status",
+                &serde_json::json!("local"),
+            )
+            .unwrap();
+            a.db.upsert_local_review_scoped(
+                &scope.endpoint,
+                scope.generation as i64,
+                &serde_json::json!({
+                    "repo": "o/r", "number": 1, "head_sha": "local-head",
+                    "summary": "local review", "reviewed_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+            .unwrap();
+            a.db.upsert_remote_review(&serde_json::json!({
+                "repo": "o/r", "number": 1, "head_sha": "remote-head",
+                "summary": "remote review", "reviewed_at": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap();
+            scope
+        };
+        let sc = sync::SyncClient::new(&app.lock_recover().cfg);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (msg_tx, _msg_rx) = mpsc::channel();
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            do_sync(&app, &sc, &msg_tx, &cmd_tx, "default").await;
+        });
+        server.join().unwrap();
+
+        let requests = requests.lock_recover();
+        assert!(requests[0].0.starts_with("POST "));
+        assert!(requests[0].0.contains("/sync_push"));
+        assert!(requests[1].0.starts_with("GET "));
+        assert!(requests[1].0.contains("/sync_pull"));
+        let pushed: Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(pushed["prs_updates"][0]["priority"], 7);
+        let reviews = pushed["reviews_new"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["head_sha"], "local-head");
+        drop(requests);
+
+        let a = app.lock_recover();
+        let row = &a.db.list_prs(&[]).unwrap()[0];
+        assert_eq!(row["priority"], 7);
+        assert_eq!(row["pinned"], 1);
+        assert_eq!(row["status"], "pending");
+        assert_eq!(
+            a.db.get_cursor_scoped(&scope.endpoint, SYNC_GENERATION)
+                .unwrap()
+                .as_deref(),
+            Some("cursor-new")
+        );
+        let pending = a.db.outbox_drain_for_sync(&scope.endpoint).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1["pinned"], 1);
+        assert!(pending[0].1.get("priority").is_none());
+        assert!(pending[0].1.get("status").is_none());
+        assert!(
+            a.db.unpushed_reviews_for_sync(&scope.endpoint)
+                .unwrap()
+                .is_empty()
         );
     }
 }

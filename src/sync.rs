@@ -179,7 +179,11 @@ impl SyncClient {
 
     /// POST sync_push。先序列化为字节，对这份字节签名后原样发送，
     /// 保证签名覆盖线上真实字节（不让 reqwest 再序列化一次）。
-    pub async fn push_body(&self, prs_updates: Vec<Value>, reviews_new: Vec<Value>) -> Result<Value> {
+    pub async fn push_body(
+        &self,
+        prs_updates: Vec<Value>,
+        reviews_new: Vec<Value>,
+    ) -> Result<Value> {
         let path = format!("{API_PATH}/sync_push");
         let body = serde_json::json!({
             "prs_updates": prs_updates,
@@ -211,7 +215,11 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response> {
     }
     let body = resp.text().await.unwrap_or_default();
     let body = body.trim().chars().take(200).collect::<String>();
-    let detail = if body.is_empty() { "服务器无详细说明".to_string() } else { body };
+    let detail = if body.is_empty() {
+        "服务器无详细说明".to_string()
+    } else {
+        body
+    };
     if status == reqwest::StatusCode::UNAUTHORIZED {
         anyhow::bail!("同步认证失败（401）：{detail}");
     }
@@ -225,23 +233,7 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response> {
 ///   （假设：插件服务器与本机时区一致或本就是 UTC；旧插件写本地时间无时区，偏差由该假设承担）；
 /// - 其它形态原样返回。
 pub fn normalize_server_ts(s: &str) -> String {
-    let s = s.trim();
-    if s.is_empty() {
-        return s.to_string();
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return dt
-            .with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(t) = NaiveDateTime::parse_from_str(s, fmt) {
-            return t
-                .and_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        }
-    }
-    s.to_string()
+    crate::db::normalize_timestamp(s)
 }
 
 /// 就地归一化一行 JSON 里的指定时间戳字段。
@@ -267,6 +259,15 @@ pub struct PullSummary {
 /// 整批 upsert 包在一个事务里：否则每行一次隐式提交（WAL fsync），首次全量拉时
 /// 调用方持有的全局锁会被占住几十秒乃至分钟级，UI 全程无响应（曾表现为卡死）。
 pub fn apply_pull(db: &Db, body: &Value) -> Result<PullSummary> {
+    apply_pull_scoped(db, "", 0, body)
+}
+
+pub fn apply_pull_scoped(
+    db: &Db,
+    endpoint: &str,
+    generation: i64,
+    body: &Value,
+) -> Result<PullSummary> {
     let prs = body["prs"].as_array().cloned().unwrap_or_default();
     let reviews = body["reviews"].as_array().cloned().unwrap_or_default();
     let todos = body["todos"].as_array().cloned().unwrap_or_default();
@@ -297,7 +298,7 @@ pub fn apply_pull(db: &Db, body: &Value) -> Result<PullSummary> {
         for r in &reviews {
             let mut r = r.clone();
             normalize_row_ts(&mut r, &["reviewed_at"]);
-            db.upsert_review(&r)?;
+            db.upsert_remote_review(&r)?;
         }
         for t in &todos {
             let mut t = t.clone();
@@ -307,7 +308,7 @@ pub fn apply_pull(db: &Db, body: &Value) -> Result<PullSummary> {
         // server_time 原样存游标：它会在下次 sync_pull 时作为 since 原样回传服务器，
         // 服务器按自家格式比较，本地不做归一化以免破坏服务器侧语义。
         if let Some(ts) = body["server_time"].as_str() {
-            db.set_cursor(ts)?;
+            db.set_cursor_scoped(endpoint, generation, ts)?;
         }
         Ok(new_pr_keys)
     })();
@@ -338,9 +339,9 @@ pub fn merge_outbox(outbox: &[(i64, Value)]) -> (Vec<Value>, Vec<i64>) {
             payload["repo"].as_str().unwrap_or("").to_string(),
             payload["number"].as_i64().unwrap_or(0),
         );
-        let entry = merged.entry(key).or_insert_with(|| {
-            serde_json::json!({"repo": payload["repo"], "number": payload["number"]})
-        });
+        let entry = merged.entry(key).or_insert_with(
+            || serde_json::json!({"repo": payload["repo"], "number": payload["number"]}),
+        );
         if let Some(obj) = payload.as_object() {
             for (k, v) in obj {
                 if k != "repo" && k != "number" {
@@ -361,10 +362,13 @@ pub struct PushSummary {
 /// 处理 sync_push 响应：冲突项把服务器值写回本地（服务器赢，不再入队）。
 /// 纯逻辑（入参为响应 JSON），便于单测。
 pub fn apply_push_result(db: &Db, result: &Value) -> Result<PushSummary> {
-    let applied = result["applied"].as_array().map(|a| a.len()).unwrap_or(0);
-    let mut conflicts = 0;
-    for c in result["conflicts"].as_array().cloned().unwrap_or_default() {
-        conflicts += 1;
+    let applied = result["applied"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("sync_push 响应缺少 applied 数组"))?;
+    let conflicts = result["conflicts"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("sync_push 响应缺少 conflicts 数组"))?;
+    for c in conflicts {
         let repo = c["repo"].as_str().unwrap_or("").to_string();
         let number = c["number"].as_i64().unwrap_or(0);
         if repo.is_empty() || number == 0 {
@@ -376,7 +380,10 @@ pub fn apply_push_result(db: &Db, result: &Value) -> Result<PushSummary> {
             }
         }
     }
-    Ok(PushSummary { applied, conflicts })
+    Ok(PushSummary {
+        applied: applied.len(),
+        conflicts: conflicts.len(),
+    })
 }
 
 /// 把服务器字段值写回本地（不入队——这是冲突解决，不是新改动）。
@@ -448,8 +455,27 @@ mod tests {
     fn nonce_unique() {
         let nonces: std::collections::HashSet<String> = (0..1000).map(|_| gen_nonce()).collect();
         assert_eq!(nonces.len(), 1000);
-        assert!(nonces.iter().all(|n| n.len() == 16
-            && n.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())));
+        assert!(nonces.iter().all(|n| {
+            n.len() == 16
+                && n.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        }));
+    }
+
+    #[test]
+    fn push_result_requires_acknowledgement_arrays() {
+        let db = Db::open_memory().unwrap();
+        setup_pr(&db);
+        for response in [
+            serde_json::json!({}),
+            serde_json::json!({"applied": []}),
+            serde_json::json!({"conflicts": []}),
+            serde_json::json!({"applied": {}, "conflicts": []}),
+            serde_json::json!({"applied": [], "conflicts": null}),
+        ] {
+            assert!(apply_push_result(&db, &response).is_err(), "{response}");
+            assert_eq!(db.outbox_drain().unwrap().len(), 1);
+        }
     }
 
     #[test]
@@ -488,7 +514,8 @@ mod tests {
     fn merge_outbox_same_pr() {
         let db = Db::open_memory().unwrap();
         setup_pr(&db);
-        db.local_pr_update("o/r", 1, "pinned", &serde_json::json!(1)).unwrap();
+        db.local_pr_update("o/r", 1, "pinned", &serde_json::json!(1))
+            .unwrap();
         let outbox = db.outbox_drain().unwrap();
         let (updates, ids) = merge_outbox(&outbox);
         assert_eq!(updates.len(), 1); // priority + pinned 合并为一条
@@ -507,9 +534,15 @@ mod tests {
             "server_time": "2026-01-01T00:00:00",
         });
         let summary = apply_pull(&db, &body).unwrap();
-        assert_eq!((summary.pr_count, summary.review_count, summary.todo_count), (1, 1, 1));
+        assert_eq!(
+            (summary.pr_count, summary.review_count, summary.todo_count),
+            (1, 1, 1)
+        );
         assert_eq!(summary.new_pr_keys, vec![("o/r".to_string(), 1)]);
-        assert_eq!(db.get_cursor().unwrap().as_deref(), Some("2026-01-01T00:00:00"));
+        assert_eq!(
+            db.get_cursor().unwrap().as_deref(),
+            Some("2026-01-01T00:00:00")
+        );
         let rows = db.list_prs(&[]).unwrap();
         assert_eq!(rows.len(), 1);
         // pull 下来的行标记为 server 来源（sync 模式列表过滤依据）
@@ -517,6 +550,43 @@ mod tests {
         assert!(apply_pull(&db, &body).unwrap().new_pr_keys.is_empty());
         body["prs"][0]["head_sha"] = Value::from("new-head");
         assert!(apply_pull(&db, &body).unwrap().new_pr_keys.is_empty());
+    }
+
+    #[test]
+    fn apply_pull_scoped_marks_reviews_remote_and_canonicalizes_scores() {
+        let db = Db::open_memory().unwrap();
+        let body = serde_json::json!({
+            "reviews": [{
+                "repo": "o/r", "number": 1, "head_sha": "h1",
+                "score": 0, "high_value": 0,
+                "dimensions": {
+                    "readability": 10,
+                    "correctness_risk": 10,
+                    "test_coverage": 10,
+                    "security": 10
+                },
+                "reviewed_at": "2026-01-01T20:00:00+08:00"
+            }],
+            "server_time": "cursor-a2"
+        });
+        apply_pull_scoped(&db, "https://a.example", 2, &body).unwrap();
+        assert!(db.unpushed_reviews().unwrap().is_empty());
+        assert!(db.get_cursor().unwrap().is_none());
+        assert_eq!(
+            db.get_cursor_scoped("https://a.example", 2)
+                .unwrap()
+                .as_deref(),
+            Some("cursor-a2")
+        );
+        let review = db.get_review("o/r", 1).unwrap().unwrap();
+        assert_eq!(review["score"], 10.0);
+        assert_eq!(review["scoring_version"], crate::db::REVIEW_SCORING_VERSION);
+        assert_eq!(review["reviewed_at"], "2026-01-01T12:00:00Z");
+        let high_value: i64 = db
+            .conn
+            .query_row("SELECT high_value FROM reviews", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(high_value, 1);
     }
 
     #[test]
@@ -575,7 +645,10 @@ mod tests {
 
     #[test]
     fn url_encode_percent_encodes_non_unreserved() {
-        assert_eq!(url_encode("2026-01-01T00:00:00Z"), "2026-01-01T00%3A00%3A00Z");
+        assert_eq!(
+            url_encode("2026-01-01T00:00:00Z"),
+            "2026-01-01T00%3A00%3A00Z"
+        );
         assert_eq!(url_encode("abc-DEF_019.~"), "abc-DEF_019.~");
         assert_eq!(url_encode(""), "");
         assert_eq!(url_encode("a b+c"), "a%20b%2Bc");
@@ -584,14 +657,29 @@ mod tests {
     #[test]
     fn normalize_server_ts_variants() {
         // 裸本地时间 → 按 UTC 补 Z
-        assert_eq!(normalize_server_ts("2026-01-01T12:00:00"), "2026-01-01T12:00:00Z");
+        assert_eq!(
+            normalize_server_ts("2026-01-01T12:00:00"),
+            "2026-01-01T12:00:00Z"
+        );
         // 带小数秒 / 空格分隔
-        assert_eq!(normalize_server_ts("2026-01-01T12:00:00.123"), "2026-01-01T12:00:00Z");
-        assert_eq!(normalize_server_ts("2026-01-01 12:00:00"), "2026-01-01T12:00:00Z");
+        assert_eq!(
+            normalize_server_ts("2026-01-01T12:00:00.123"),
+            "2026-01-01T12:00:00Z"
+        );
+        assert_eq!(
+            normalize_server_ts("2026-01-01 12:00:00"),
+            "2026-01-01T12:00:00Z"
+        );
         // 带时区 → 转 UTC
-        assert_eq!(normalize_server_ts("2026-01-01T20:00:00+08:00"), "2026-01-01T12:00:00Z");
+        assert_eq!(
+            normalize_server_ts("2026-01-01T20:00:00+08:00"),
+            "2026-01-01T12:00:00Z"
+        );
         // 已是 UTC Z → 原样（秒精度）
-        assert_eq!(normalize_server_ts("2026-01-01T12:00:00Z"), "2026-01-01T12:00:00Z");
+        assert_eq!(
+            normalize_server_ts("2026-01-01T12:00:00Z"),
+            "2026-01-01T12:00:00Z"
+        );
         // 垃圾输入原样返回
         assert_eq!(normalize_server_ts("not-a-time"), "not-a-time");
         assert_eq!(normalize_server_ts(""), "");
@@ -614,6 +702,9 @@ mod tests {
         let r = db.get_review("o/r", 1).unwrap().unwrap();
         assert_eq!(r["reviewed_at"], "2026-01-01T12:00:00Z");
         // 游标原样保存（回传服务器用，不做归一化）
-        assert_eq!(db.get_cursor().unwrap().as_deref(), Some("2026-01-01T12:00:00"));
+        assert_eq!(
+            db.get_cursor().unwrap().as_deref(),
+            Some("2026-01-01T12:00:00")
+        );
     }
 }
