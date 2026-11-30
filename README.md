@@ -70,8 +70,18 @@ npm --prefix webui ci
 npm --prefix webui run build
 ```
 
-On the office Mac mini, install and sign in to Tailscale, then generate a random
-access token and save it in your password manager:
+The easiest way to start the Web UI is in the native desktop: open **Settings >
+Web UI**, keep the default loopback address or enter your Tailscale IP, and click
+**Start**. It is stopped by default and never auto-starts. A blank access token is
+replaced with a securely generated 32-byte random token; use **Copy** and save it
+in your password manager. Bind, port, token and the Web Kimi choice are saved in
+`config.toml` when Start is clicked. The running URL is shown in the tab; Stop
+shuts it down before connection settings can be changed. This embedded server
+uses the desktop's existing data and background worker, not a second process.
+
+For a headless office Mac mini, install and sign in to Tailscale, then generate a
+random access token and save it in your password manager. The CLI remains
+available as an alternative to the desktop controls:
 
 ```sh
 openssl rand -hex 32

@@ -40,6 +40,10 @@ pub fn open_settings(app: &mut EguiApp) {
     app.s_auto_review_on_insert = cfg.auto_review_on_insert;
     app.s_kimi_cli_path = cfg.kimi_cli_path.clone();
     app.s_kimi_workspace_root = cfg.kimi_workspace_root.clone();
+    app.s_web_bind = cfg.web_bind.clone();
+    app.s_web_port = cfg.web_port;
+    app.s_web_token = cfg.web_token.clone();
+    app.s_web_kimi = cfg.web_kimi_enabled;
     // 弹窗内联错误行清空（上一次失败的残留不带进本次会话）
     app.dialog_error.clear();
     // 自定义评审模板每次打开重读（可能被外部编辑过）：
@@ -184,6 +188,10 @@ fn save_settings(app: &mut EguiApp) -> bool {
             }
         },
         kimi_workspace_root: app.s_kimi_workspace_root.trim().to_string(),
+        web_bind: app.s_web_bind.trim().to_string(),
+        web_port: app.s_web_port,
+        web_token: app.s_web_token.trim().to_string(),
+        web_kimi_enabled: app.s_web_kimi,
         profiles,
         active_profile,
         window_width,
@@ -320,6 +328,80 @@ fn settings_profile_focus(app: &mut EguiApp) {
     app.s_ak = ak;
 }
 
+fn start_web(app: &mut EguiApp) {
+    let lang = app.lang();
+    app.dialog_error.clear();
+    let bind_text = app.s_web_bind.trim().to_string();
+    let bind = match bind_text.parse::<std::net::IpAddr>() {
+        Ok(bind) if crate::web::valid_bind(bind) => bind,
+        _ => {
+            dialog_err(app, tr(&lang, "web_invalid_bind").into());
+            return;
+        }
+    };
+    let port = app.s_web_port;
+    if port == 0 {
+        dialog_err(app, tr(&lang, "web_invalid_port").into());
+        return;
+    }
+    let mut token = app.s_web_token.trim().to_string();
+    if token.is_empty() {
+        match crate::web::generate_token() {
+            Ok(generated) => token = generated,
+            Err(error) => {
+                dialog_err(app, trf(&lang, "web_error", &[&error.to_string()]));
+                return;
+            }
+        }
+    }
+    if crate::web::validate_token(&token).is_err() {
+        dialog_err(app, tr(&lang, "web_token_short").into());
+        return;
+    }
+    if let Some(server) = app.web_server.take() {
+        let _ = server.stop();
+    }
+    let server = match crate::web::start_embedded(
+        app.app.clone(),
+        app.cmd_tx.clone(),
+        bind,
+        port,
+        token.clone(),
+        app.s_web_kimi,
+    ) {
+        Ok(server) => server,
+        Err(error) => {
+            dialog_err(app, trf(&lang, "web_error", &[&error.to_string()]));
+            return;
+        }
+    };
+    let mut cfg = app.app.lock_recover().cfg.clone();
+    cfg.web_bind = bind_text.clone();
+    cfg.web_port = port;
+    cfg.web_token = token.clone();
+    cfg.web_kimi_enabled = app.s_web_kimi;
+    if let Err(error) = cfg.save(&app.cfg_path) {
+        let _ = server.stop();
+        dialog_err(app, trf(&lang, "cfg_save_failed", &[&error.to_string()]));
+        return;
+    }
+    app.app.lock_recover().cfg = cfg;
+    app.s_web_bind = bind_text;
+    app.s_web_token = token;
+    app.web_server = Some(server);
+    app.dialog_error.clear();
+}
+
+fn stop_web(app: &mut EguiApp) {
+    let lang = app.lang();
+    app.dialog_error.clear();
+    if let Some(server) = app.web_server.take()
+        && let Err(error) = server.stop()
+    {
+        dialog_err(app, trf(&lang, "web_stop_failed", &[&error.to_string()]));
+    }
+}
+
 pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
     if !app.settings_open {
         return;
@@ -343,12 +425,13 @@ pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
             .max_size(default_size);
     }
     window.show(ctx, |ui| {
-        // 功能分 tab：数据源 / 通用 / LLM 预评审
+        // 功能分 tab：数据源 / 通用 / LLM 预评审 / Web UI
         ui.horizontal(|ui| {
             for (i, t) in [
                 tr(&lang, "settings_tab_source"),
                 tr(&lang, "settings_tab_general"),
                 tr(&lang, "settings_tab_llm"),
+                tr(&lang, "settings_tab_web"),
             ]
             .iter()
             .enumerate()
@@ -365,7 +448,8 @@ pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
             .show(ui, |ui| match app.settings_tab {
                 0 => tab_source(app, ui, &lang),
                 1 => tab_general(app, ui, &lang),
-                _ => tab_llm(app, ui, &lang),
+                2 => tab_llm(app, ui, &lang),
+                _ => tab_web(app, ui, &lang),
             });
         // 弹窗内联错误行
         if !app.dialog_error.is_empty() {
@@ -805,6 +889,85 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
                 .desired_width(f32::INFINITY),
         );
     });
+}
+
+fn tab_web(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
+    let running = app
+        .web_server
+        .as_ref()
+        .is_some_and(|server| server.is_running());
+    let url = app.web_server.as_ref().map(|server| server.url());
+    let runtime_error = app.web_server.as_ref().and_then(|server| server.error());
+    ui.weak(tr(lang, "web_hint"));
+    ui.horizontal(|ui| {
+        ui.strong(tr(
+            lang,
+            if running {
+                "web_running"
+            } else {
+                "web_stopped"
+            },
+        ));
+        if running && let Some(url) = url {
+            ui.hyperlink(url);
+        }
+    });
+    if let Some(error) = runtime_error {
+        ui.colored_label(egui::Color32::from_rgb(209, 36, 47), error);
+    }
+    ui.add_enabled_ui(!running, |ui| {
+        field(ui, tr(lang, "web_bind"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.s_web_bind)
+                    .hint_text("127.0.0.1")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        field(ui, tr(lang, "web_port"), |ui| {
+            ui.add(egui::DragValue::new(&mut app.s_web_port).range(1..=65535));
+        });
+    });
+    field(ui, tr(lang, "web_token"), |ui| {
+        let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(
+            row_size,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui
+                    .add_enabled(
+                        !app.s_web_token.is_empty(),
+                        egui::Button::new(tr(lang, "web_copy")),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(app.s_web_token.clone());
+                }
+                ui.add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut app.s_web_token)
+                        .password(true)
+                        .hint_text(tr(lang, "web_token_placeholder"))
+                        .desired_width(f32::INFINITY),
+                );
+            },
+        );
+    });
+    ui.weak(tr(lang, "web_token_hint"));
+    ui.add_enabled_ui(!running, |ui| {
+        ui.checkbox(&mut app.s_web_kimi, tr(lang, "web_enable_kimi"));
+    });
+    ui.weak(tr(lang, "web_kimi_warning"));
+    ui.add_space(6.0);
+    if ui
+        .button(tr(lang, if running { "web_stop" } else { "web_start" }))
+        .clicked()
+    {
+        if running {
+            stop_web(app);
+        } else {
+            start_web(app);
+        }
+    }
 }
 
 fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {

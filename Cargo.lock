@@ -3178,6 +3178,7 @@ dependencies = [
  "egui_xterm",
  "egui_xterm_pty",
  "fontique",
+ "getrandom 0.3.4",
  "hex",
  "hmac",
  "image",

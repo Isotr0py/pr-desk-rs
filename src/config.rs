@@ -65,6 +65,13 @@ auto_review_on_insert = false
 kimi_cli_path = "kimi"
 # Kimi CLI 工作区根目录（空 = data/kimi-workspaces；相对路径也锚定 data 目录）
 kimi_workspace_root = ""
+# 桌面内嵌 Web UI（默认不自动启动；在 设置 > Web UI 中显式启动/停止）
+web_bind = "127.0.0.1"
+web_port = 8787
+# Web 访问令牌（明文本地存储；留空时启动界面会安全生成 32 字节随机令牌）
+web_token = ""
+# 浏览器 Kimi 终端（等同远程命令执行，仅建议在 Tailscale 内按需开启）
+web_kimi_enabled = false
 # 多数据源：active_profile 选择当前数据源（"local" = 本地库 / "default" = 顶层键 / 自定义档案名）
 # 自定义远程档案三段式（name 仅允许 a-z0-9_-）：
 # profile.<name>.server_url / profile.<name>.sync_token / profile.<name>.api_key
@@ -133,6 +140,12 @@ pub struct Config {
     pub kimi_cli_path: String,
     /// Kimi CLI 工作区根目录（空/相对路径均锚定 data_dir）
     pub kimi_workspace_root: String,
+    /// 桌面内嵌 Web UI 监听地址与端口；不存在自动启动开关
+    pub web_bind: String,
+    pub web_port: u16,
+    /// Web 访问令牌（明文本地存储；空值由启动界面安全生成）
+    pub web_token: String,
+    pub web_kimi_enabled: bool,
     /// 远程数据源档案列表（仅自定义档；"default" 档始终由顶层键派生，不存入此列表）
     pub profiles: Vec<Profile>,
     /// 当前数据源："local" = 本地模式；"default" = 顶层 server_url/sync_token；其它 = profiles 里的档案名
@@ -165,6 +178,10 @@ impl Default for Config {
             auto_review_on_insert: false,
             kimi_cli_path: "kimi".into(),
             kimi_workspace_root: String::new(),
+            web_bind: "127.0.0.1".into(),
+            web_port: 8787,
+            web_token: String::new(),
+            web_kimi_enabled: false,
             profiles: Vec::new(),
             active_profile: "local".into(),
             window_width: None,
@@ -460,6 +477,19 @@ impl Config {
                 }
             } else if let Some(v) = parse_value(line, "kimi_workspace_root") {
                 cfg.kimi_workspace_root = unquote(v);
+            } else if let Some(v) = parse_value(line, "web_bind") {
+                cfg.web_bind = unquote(v);
+            } else if let Some(v) = parse_value(line, "web_port") {
+                cfg.web_port = v
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .unwrap_or(8787);
+            } else if let Some(v) = parse_value(line, "web_token") {
+                cfg.web_token = unquote(v);
+            } else if let Some(v) = parse_value(line, "web_kimi_enabled") {
+                cfg.web_kimi_enabled = matches!(v.trim(), "true");
             } else if let Some(v) = parse_value(line, "active_profile") {
                 active = Some(unquote(v)).filter(|s| !s.is_empty());
             } else if let Some(v) = parse_value(line, "window_width") {
@@ -529,6 +559,10 @@ impl Config {
             ),
             ("kimi_cli_path", quote(&self.kimi_cli_path)),
             ("kimi_workspace_root", quote(&self.kimi_workspace_root)),
+            ("web_bind", quote(&self.web_bind)),
+            ("web_port", self.web_port.to_string()),
+            ("web_token", quote(&self.web_token)),
+            ("web_kimi_enabled", self.web_kimi_enabled.to_string()),
             ("active_profile", quote(&self.active_profile)),
         ];
         // 几何记忆：仅在记录过时写（None 不往配置里添键）
@@ -632,6 +666,25 @@ mod tests {
         assert_eq!(cfg2.renderer, ""); // 模板默认渲染器
         assert_eq!(cfg2.proxy, ""); // 模板默认直连
         assert!(!cfg2.auto_review_on_insert);
+        assert_eq!(cfg2.web_bind, "127.0.0.1");
+        assert_eq!(cfg2.web_port, 8787);
+        assert!(cfg2.web_token.is_empty());
+        assert!(!cfg2.web_kimi_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_port_zero_and_invalid_values_use_the_default_without_autostart() {
+        let dir = std::env::temp_dir().join(format!("prdesk-cfg-web-port-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        for value in ["0", "-1", "65536", "invalid"] {
+            std::fs::write(&path, format!("web_port = {value}\n")).unwrap();
+            let cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.web_port, 8787);
+            assert!(cfg.web_token.is_empty());
+            assert!(!cfg.web_kimi_enabled);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -760,6 +813,10 @@ mod tests {
             auto_review_on_insert: true,
             kimi_cli_path: "/opt/kimi/bin/kimi".into(),
             kimi_workspace_root: r#"D:\Kimi\工作 区"#.into(),
+            web_bind: "100.100.100.100".into(),
+            web_port: 9876,
+            web_token: "0123456789abcdef0123456789abcdef".into(),
+            web_kimi_enabled: true,
             profiles: Vec::new(),
             active_profile: "local".into(),
             window_width: Some(1440.0),
@@ -788,6 +845,11 @@ mod tests {
         assert!(loaded.auto_review_on_insert);
         assert_eq!(loaded.kimi_cli_path, "/opt/kimi/bin/kimi");
         assert_eq!(loaded.kimi_workspace_root, r#"D:\Kimi\工作 区"#);
+        assert_eq!(loaded.web_bind, "100.100.100.100");
+        assert_eq!(loaded.web_port, 9876);
+        assert_eq!(loaded.web_token, "0123456789abcdef0123456789abcdef");
+        assert!(loaded.web_kimi_enabled);
+        assert!(!text.contains("web_autostart"));
         assert_eq!(loaded.window_width, Some(1440.0));
         assert_eq!(loaded.window_height, Some(810.0));
         assert_eq!(loaded.panel_width, Some(460.0));

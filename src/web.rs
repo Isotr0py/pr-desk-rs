@@ -432,13 +432,19 @@ fn current_head(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> Option<String
         .filter(|head| !head.is_empty())
 }
 
-fn validate_token(token: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_token(token: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         token.len() >= 32,
-        "PR_DESK_WEB_TOKEN must contain at least 32 bytes"
+        "web token must contain at least 32 bytes"
     );
     anyhow::ensure!(token.len() <= 4096, "web token is unreasonably large");
     Ok(())
+}
+
+pub(crate) fn generate_token() -> anyhow::Result<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    Ok(hex::encode(bytes))
 }
 
 fn load_token() -> anyhow::Result<String> {
@@ -459,7 +465,7 @@ fn load_token() -> anyhow::Result<String> {
     Ok(token)
 }
 
-fn valid_bind(ip: IpAddr) -> bool {
+pub(crate) fn valid_bind(ip: IpAddr) -> bool {
     if ip.is_loopback() {
         return true;
     }
@@ -1915,6 +1921,152 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+async fn embedded_shutdown(mut shutdown: watch::Receiver<bool>) -> std::io::Result<()> {
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        if shutdown.changed().await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+async fn serve_with_shutdown<F>(
+    state: WebState,
+    dist: Option<PathBuf>,
+    listener: tokio::net::TcpListener,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let result = {
+        let server = axum::serve(
+            listener,
+            router(state.clone(), dist).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future();
+        tokio::pin!(server);
+        tokio::select! {
+            result = &mut server => result,
+            result = shutdown => result,
+        }
+    };
+    let _ = state.shutdown_tx.send(true);
+    state.kimi.shutdown();
+    result
+}
+
+pub(crate) struct EmbeddedServer {
+    state: WebState,
+    address: SocketAddr,
+    error: Arc<Mutex<Option<String>>>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl EmbeddedServer {
+    pub(crate) fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
+    pub(crate) fn error(&self) -> Option<String> {
+        self.error.lock_recover().clone()
+    }
+
+    pub(crate) fn forward(&self, msg: Msg) {
+        process_worker_message(&self.state, msg);
+    }
+
+    pub(crate) fn stop(mut self) -> anyhow::Result<()> {
+        self.stop_inner()
+    }
+
+    fn stop_inner(&mut self) -> anyhow::Result<()> {
+        let _ = self.state.shutdown_tx.send(true);
+        self.state.kimi.shutdown();
+        if let Some(thread) = self.thread.take() {
+            match thread.join() {
+                Ok(result) => result?,
+                Err(_) => anyhow::bail!("embedded web server thread panicked"),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EmbeddedServer {
+    fn drop(&mut self) {
+        let _ = self.stop_inner();
+    }
+}
+
+pub(crate) fn start_embedded(
+    app: Arc<Mutex<App>>,
+    cmd_tx: UnboundedSender<Cmd>,
+    bind: IpAddr,
+    port: u16,
+    token: String,
+    enable_kimi: bool,
+) -> anyhow::Result<EmbeddedServer> {
+    let dist = webui_dist()?;
+    start_embedded_with_dist(app, cmd_tx, bind, port, token, enable_kimi, Some(dist))
+}
+
+fn start_embedded_with_dist(
+    app: Arc<Mutex<App>>,
+    cmd_tx: UnboundedSender<Cmd>,
+    bind: IpAddr,
+    port: u16,
+    token: String,
+    enable_kimi: bool,
+    dist: Option<PathBuf>,
+) -> anyhow::Result<EmbeddedServer> {
+    anyhow::ensure!(
+        valid_bind(bind),
+        "bind address must be loopback or Tailscale"
+    );
+    validate_token(&token)?;
+    let std_listener = std::net::TcpListener::bind(SocketAddr::new(bind, port))?;
+    let address = std_listener.local_addr()?;
+    std_listener.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let listener = {
+        let _runtime = runtime.enter();
+        tokio::net::TcpListener::from_std(std_listener)?
+    };
+    let state = WebState::new(app, cmd_tx, token, enable_kimi);
+    let error = Arc::new(Mutex::new(None));
+    let server_state = state.clone();
+    let server_error = error.clone();
+    let thread = std::thread::Builder::new()
+        .name("pr-desk-embedded-web".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                let shutdown = embedded_shutdown(server_state.shutdown_tx.subscribe());
+                let result = serve_with_shutdown(server_state, dist, listener, shutdown).await;
+                if let Err(error) = &result {
+                    *server_error.lock_recover() = Some(error.to_string());
+                }
+                result
+            })
+        })?;
+    Ok(EmbeddedServer {
+        state,
+        address,
+        error,
+        thread: Some(thread),
+    })
+}
+
 pub(crate) fn run(
     cfg: Config,
     db: Db,
@@ -1977,21 +2129,8 @@ pub(crate) fn run(
                 let _ = begin_operation(&auto_state, Operation::Sync);
             }
         });
-        let result = {
-            let server = axum::serve(
-                listener,
-                router(state.clone(), Some(dist))
-                    .into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .into_future();
-            tokio::pin!(server);
-            tokio::select! {
-                result = &mut server => result,
-                result = shutdown_signal() => result,
-            }
-        };
-        let _ = state.shutdown_tx.send(true);
-        state.kimi.shutdown();
+        let result =
+            serve_with_shutdown(state.clone(), Some(dist), listener, shutdown_signal()).await;
         auto.abort();
         let _ = auto.await;
         stop.store(true, Ordering::Release);
@@ -2808,6 +2947,92 @@ mod tests {
         assert_eq!(kimi_terminal::kimi_launch_args(true), vec!["--yolo"]);
         assert_eq!(MAX_KIMI_INPUT, 16 * 1024);
         assert_eq!(MAX_KIMI_SESSIONS, 4);
+    }
+
+    fn embedded_json(server: &EmbeddedServer, path: &str) -> Value {
+        use std::io::{Read, Write};
+
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&server.address, Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cookie = format!("{COOKIE_NAME}={}", server.state.cookie_value);
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+            server.address
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn generated_web_tokens_contain_32_secure_random_bytes() {
+        let first = generate_token().unwrap();
+        let second = generate_token().unwrap();
+        assert_eq!(hex::decode(&first).unwrap().len(), 32);
+        assert_eq!(hex::decode(&second).unwrap().len(), 32);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn embedded_server_reuses_app_forwards_messages_and_stops_twice() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        for number in [41, 42] {
+            app.lock_recover()
+                .db
+                .upsert_pr(&json!({
+                    "repo": "o/r", "number": number, "title": format!("embedded-{number}"),
+                    "author": "octocat", "head_sha": "head-1", "status": "pending",
+                    "source": "inbox"
+                }))
+                .unwrap();
+            let server = start_embedded_with_dist(
+                app.clone(),
+                cmd_tx.clone(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                TEST_TOKEN.into(),
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(Arc::ptr_eq(&server.state.app, &app));
+            assert!(server.is_running());
+            assert!(server.error().is_none());
+            assert!(cmd_rx.try_recv().is_err());
+            let rows = embedded_json(&server, "/api/v1/prs");
+            assert!(rows.as_array().unwrap().iter().any(|row| {
+                row["number"].as_i64() == Some(number)
+                    && row["title"].as_str() == Some(format!("embedded-{number}").as_str())
+            }));
+
+            let mut events = server.state.events.tx.subscribe();
+            server.forward(Msg::InboxRows(vec![json!({
+                "id": format!("thread-{number}"), "repo": "o/r", "kind": "PullRequest"
+            })]));
+            assert_eq!(events.try_recv().unwrap().kind, "inbox_changed");
+            assert_eq!(
+                app.lock_recover().inbox[0]["id"].as_str(),
+                Some(format!("thread-{number}").as_str())
+            );
+            let kimi = server.state.kimi.clone();
+            kimi.sessions
+                .lock_recover()
+                .insert(test_kimi_key(number), inert_kimi_session(false));
+            server.stop().unwrap();
+            assert!(kimi.sessions.lock_recover().is_empty());
+            assert!(cmd_rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

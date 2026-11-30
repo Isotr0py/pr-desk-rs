@@ -247,6 +247,11 @@ pub struct EguiApp {
     pub s_auto_review_on_insert: bool,
     pub s_kimi_cli_path: String,
     pub s_kimi_workspace_root: String,
+    pub s_web_bind: String,
+    pub s_web_port: u16,
+    pub s_web_token: String,
+    pub s_web_kimi: bool,
+    pub(crate) web_server: Option<web::EmbeddedServer>,
     pub s_review_prompt: String,
     pub s_prompt_loading: bool,
     pub dialog_error: String,
@@ -1947,6 +1952,13 @@ impl EguiApp {
             "import_url_open": self.import_url_open,
             "import_url_buf": self.import_url_buf,
             "dialog_error": self.dialog_error,
+            "settings_tab": self.settings_tab,
+            "web_bind": self.s_web_bind,
+            "web_port": self.s_web_port,
+            "web_kimi": self.s_web_kimi,
+            "web_running": self.web_server.as_ref().is_some_and(|server| server.is_running()),
+            "web_url": self.web_server.as_ref().map(|server| server.url()),
+            "web_error": self.web_server.as_ref().and_then(|server| server.error()),
             "profile_names": self.profile_names,
             "active_profile": a.cfg.active_profile,
             "copy_picker_open": self.copy_picker_open,
@@ -2151,6 +2163,9 @@ impl eframe::App for EguiApp {
         }
         // ── 消息落地 ──
         while let Ok(msg) = self.msg_rx.try_recv() {
+            if let Some(server) = self.web_server.as_ref() {
+                server.forward(msg.clone());
+            }
             self.apply_msg(ctx, msg);
         }
         // F12 = 视口截图存 %TEMP%/prdesk-shot.png（自动化验证读屏用：
@@ -2222,6 +2237,9 @@ impl eframe::App for EguiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(server) = self.web_server.take() {
+            let _ = server.stop();
+        }
         let _ = self.cmd_tx.send(Cmd::Shutdown);
         #[cfg(windows)]
         if let Some(t) = self.tray.as_mut() {
@@ -2538,6 +2556,11 @@ fn main() -> anyhow::Result<()> {
                 s_auto_review_on_insert: Default::default(),
                 s_kimi_cli_path: String::new(),
                 s_kimi_workspace_root: String::new(),
+                s_web_bind: cfg.web_bind.clone(),
+                s_web_port: cfg.web_port,
+                s_web_token: cfg.web_token.clone(),
+                s_web_kimi: cfg.web_kimi_enabled,
+                web_server: None,
                 s_review_prompt: String::new(),
                 s_prompt_loading: false,
                 dialog_error: String::new(),
