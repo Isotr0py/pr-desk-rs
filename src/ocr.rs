@@ -157,6 +157,11 @@ const PROXY_VALUE_ENV_NAMES: [&str; 6] = [
     "all_proxy",
 ];
 
+fn github_basic_credentials(token: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
+}
+
 #[derive(Clone, Default)]
 struct GitNetwork {
     token: Option<String>,
@@ -185,7 +190,7 @@ impl GitNetwork {
         if let Some(token) = self.token.as_deref().filter(|token| !token.is_empty()) {
             values.push((
                 "http.https://github.com/.extraHeader".to_string(),
-                format!("Authorization: Bearer {token}"),
+                format!("Authorization: Basic {}", github_basic_credentials(token)),
             ));
         }
         environment.push(("GIT_TERMINAL_PROMPT".into(), Some("0".into())));
@@ -230,6 +235,9 @@ impl GitNetwork {
                 .flatten()
                 .map(str::to_string),
         );
+        if let Some(token) = self.token.as_deref().filter(|token| !token.is_empty()) {
+            secrets.push(github_basic_credentials(token));
+        }
         secrets.retain(|secret| !secret.is_empty());
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         secrets.dedup();
@@ -1657,7 +1665,10 @@ mod tests {
             .and_then(|value| value.as_deref())
             .unwrap()
             .to_string_lossy();
-        assert!(header.contains(token));
+        let credentials = github_basic_credentials(token);
+        assert_eq!(credentials, "eC1hY2Nlc3MtdG9rZW46dGVzdC1naXRodWItdG9rZW4=");
+        assert_eq!(header, format!("Authorization: Basic {credentials}"));
+        assert!(!header.contains(token));
         assert_eq!(
             env.get(std::ffi::OsStr::new("GIT_CONFIG_KEY_2"))
                 .and_then(|value| value.as_deref()),
@@ -1665,10 +1676,17 @@ mod tests {
         );
         assert_eq!(env.get(std::ffi::OsStr::new("HTTP_PROXY")), Some(&None));
         for output in [
-            network.redact(&format!("{token} {llm_token} {proxy}")),
+            network.redact(&format!("{token} {llm_token} {proxy} {credentials}")),
             network.redact("proxy-user proxy-password"),
         ] {
-            for secret in [token, llm_token, proxy, "proxy-user", "proxy-password"] {
+            for secret in [
+                token,
+                llm_token,
+                proxy,
+                "proxy-user",
+                "proxy-password",
+                credentials.as_str(),
+            ] {
                 assert!(!output.contains(secret), "{output}");
             }
         }

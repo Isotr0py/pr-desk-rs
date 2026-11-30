@@ -147,6 +147,21 @@ pub struct KimiTerminal {
     key: KimiKey,
     runtime: TerminalRuntime<PtyBackend>,
     last_response: Option<TerminalResponse>,
+    swarm_startup_pending: bool,
+}
+
+const KIMI_SWARM_STARTUP_INPUT: &[u8] = b"\x1b[200~/swarm on\x1b[201~\r";
+
+fn kimi_cli_is_ready(text: &str) -> bool {
+    text.contains("Welcome to Kimi Code!") || text.contains("MCP server ")
+}
+
+fn kimi_launch_args(fresh: bool) -> Vec<String> {
+    let mut args = vec!["--yolo".into()];
+    if !fresh {
+        args.push("--continue".into());
+    }
+    args
 }
 
 impl KimiTerminal {
@@ -162,11 +177,7 @@ impl KimiTerminal {
             .to_string_lossy()
             .into_owned();
         let cwd = prepare_context_dir(context, &key.workspace_root)?;
-        let args = if fresh {
-            Vec::new()
-        } else {
-            vec!["--continue".into()]
-        };
+        let args = kimi_launch_args(fresh);
         let repaint = ctx.clone();
         let backend = PtyBackend::spawn_with_repaint(
             PtyConfig {
@@ -186,6 +197,7 @@ impl KimiTerminal {
             key,
             runtime: TerminalRuntime::with_config(backend, config),
             last_response: None,
+            swarm_startup_pending: true,
         })
     }
 
@@ -202,6 +214,12 @@ impl KimiTerminal {
         config.theme = crate::theme::terminal_theme(theme);
         config.background_opacity = crate::theme::terminal_background_opacity(theme);
         self.last_response = Some(self.runtime.show(ui));
+        if self.swarm_startup_pending && kimi_cli_is_ready(&self.runtime.terminal().full_text()) {
+            self.swarm_startup_pending = false;
+            if let Err(error) = self.send_bytes(KIMI_SWARM_STARTUP_INPUT) {
+                tracing::warn!("Kimi CLI swarm 初始化失败：{error}");
+            }
+        }
     }
 
     pub fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -216,11 +234,43 @@ impl KimiTerminal {
             .as_ref()
             .map(|response| (response.cols, response.rows))
     }
+
+    pub fn has_focus(&self) -> bool {
+        self.last_response
+            .as_ref()
+            .is_some_and(|response| response.response.has_focus())
+    }
+
+    pub fn request_focus(&self) {
+        if let Some(response) = self.last_response.as_ref() {
+            response.response.request_focus();
+        }
+    }
+
+    pub fn surrender_focus(&self) {
+        if let Some(response) = self.last_response.as_ref() {
+            response.response.surrender_focus();
+        }
+    }
+
+    pub fn swarm_initialized(&self) -> bool {
+        !self.swarm_startup_pending
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_defaults_enable_swarm_and_yolo_for_new_and_resumed_sessions() {
+        assert_eq!(kimi_launch_args(true), vec!["--yolo"]);
+        assert_eq!(kimi_launch_args(false), vec!["--yolo", "--continue"]);
+        assert_eq!(KIMI_SWARM_STARTUP_INPUT, b"\x1b[200~/swarm on\x1b[201~\r");
+        assert!(!kimi_cli_is_ready("Kimi is starting"));
+        assert!(kimi_cli_is_ready("Welcome to Kimi Code!"));
+        assert!(kimi_cli_is_ready("MCP server \"plugin\" connected"));
+    }
 
     fn prepare_published_context(context: &PrContext, root: &Path) -> Result<PathBuf> {
         let path = pr_desk_rs::ocr::context_dir_for(
@@ -398,7 +448,7 @@ mod tests {
         );
         assert!(
             env.get("GIT_CONFIG_VALUE_2")
-                .is_some_and(|value| value.starts_with("Authorization: Bearer "))
+                .is_some_and(|value| value.starts_with("Authorization: Basic "))
         );
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
             assert_eq!(env.get(name).map(String::as_str), Some(""));

@@ -488,6 +488,9 @@ impl EguiApp {
             self.ensure_kimi_terminal(ctx);
             return;
         }
+        if let Some(terminal) = self.kimi_terminal.as_ref() {
+            terminal.surrender_focus();
+        }
         let parts = match t {
             2 => PART_CONVO,
             3 => PART_CHECKS,
@@ -1414,6 +1417,9 @@ impl EguiApp {
     }
 
     fn close_pr_panel(&mut self) {
+        if let Some(terminal) = self.kimi_terminal.as_ref() {
+            terminal.surrender_focus();
+        }
         self.app.lock_recover().selected = None;
         self.panel = None;
         self.diff_files.clear();
@@ -1427,6 +1433,14 @@ impl EguiApp {
         }
         if self.view_mode == 1 && self.nd_open {
             self.close_inbox_preview();
+            return;
+        }
+        if self.panel_tab == 5
+            && self
+                .kimi_terminal
+                .as_ref()
+                .is_some_and(kimi_terminal::KimiTerminal::has_focus)
+        {
             return;
         }
         if !self.app.lock_recover().selection.is_empty() {
@@ -1621,6 +1635,11 @@ impl EguiApp {
                     && let Err(error) = terminal.send_bytes(b"\r")
                 {
                     self.kimi_terminal_error = error.to_string();
+                }
+            }
+            "kimifocus" => {
+                if let Some(terminal) = self.kimi_terminal.as_ref() {
+                    terminal.request_focus();
                 }
             }
             "kimikey" => {
@@ -1892,6 +1911,8 @@ impl EguiApp {
             "kimi_terminal_preparing": self.kimi_terminal_preparing,
             "kimi_terminal_closed": self.kimi_terminal.as_ref().map(|terminal| terminal.is_closed()),
             "kimi_terminal_dimensions": self.kimi_terminal.as_ref().and_then(|terminal| terminal.dimensions()),
+            "kimi_terminal_focused": self.kimi_terminal.as_ref().is_some_and(|terminal| terminal.has_focus()),
+            "kimi_swarm_initialized": self.kimi_terminal.as_ref().is_some_and(|terminal| terminal.swarm_initialized()),
             "kimi_terminal_error": self.kimi_terminal_error,
             "kimi_cached_sessions": self.kimi_terminal_cache.len(),
             "kimi_cache_limit": MAX_PARKED_KIMI_TERMINALS,

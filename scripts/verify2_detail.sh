@@ -6,7 +6,7 @@ source /d/Code/pr-desk-rs/scripts/verify.sh "键盘+详情面板"
 echo "trayshow" > "$CMD"
 sleep 1
 
-# 真键盘：J/K 移动（PostMessage WM_KEYDOWN → winit → egui → hotkeys）
+# 真键盘：方向键移动（PostMessage WM_KEYDOWN → winit → egui → hotkeys）
 pmkey() { powershell -ExecutionPolicy Bypass -File /d/Code/pr-desk-rs/scripts/pmclick.ps1 -key "$1" >/dev/null; sleep 1.2; }
 # 轮询等待状态条件（powershell 启动 ~2s + 处理延迟，固定 sleep 不可靠）
 wait_state() {  # wait_state <python-expr>
@@ -18,14 +18,14 @@ wait_state() {  # wait_state <python-expr>
   done
   return 1
 }
-pmkey J
+pmkey DOWN
 wait_state "d['selected'] is not None" || true
-assert "真键盘 j → 选中行" "d['selected'] is not None"
+assert "真键盘 ↓ → 选中行" "d['selected'] is not None"
 S1=$(state | python -c "import json,sys; print(json.load(sys.stdin)['selected'][1])")
-pmkey J
+pmkey DOWN
 wait_state "d['selected'] is not None and d['selected'][1] != $S1" || true
 S2=$(state | python -c "import json,sys; print(json.load(sys.stdin)['selected'][1])")
-[ "$S1" != "$S2" ] && echo "  PASS: 真键盘 j 移动（$S1 → $S2）" && PASS=$((PASS+1)) || { echo "  FAIL: 真键盘 j 未移动"; FAIL=$((FAIL+1)); }
+[ "$S1" != "$S2" ] && echo "  PASS: 真键盘 ↓ 移动（$S1 → $S2）" && PASS=$((PASS+1)) || { echo "  FAIL: 真键盘 ↓ 未移动"; FAIL=$((FAIL+1)); }
 
 # Enter 开详情（真键盘）
 pmkey ENTER
@@ -70,7 +70,8 @@ SM=$(state | python -c "import json,sys; print(json.load(sys.stdin)['status_msg'
 echo "  [status] $SM"
 echo "$SM" | grep -qE "LLM|未配置|拉取|Fetching" && { echo "  PASS: 评审触发有状态反馈"; PASS=$((PASS+1)); } || { echo "  FAIL: 评审触发无反馈: $SM"; FAIL=$((FAIL+1)); }
 
-# Esc 关面板
+# 切离 Kimi 终端后，Esc 仍关闭面板；聚焦终端时的让行由 verify4 覆盖
+cmd "tab 4"
 pmkey ESC
 assert "Esc → 关面板+清选中" "d['panel_open']==False and d['selected'] is None"
 

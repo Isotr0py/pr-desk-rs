@@ -33,7 +33,7 @@ $myTid = [PM]::GetCurrentThreadId()
 Start-Sleep -Milliseconds 150
 
 if ($key -ne "") {
-    $vkMap = @{ 'F12'=0x7B; 'J'=0x4A; 'K'=0x4B; 'ENTER'=0x0D; 'ESC'=0x1B; 'O'=0x4F; 'P'=0x50; '1'=0x31; '2'=0x32; '3'=0x33; 'SLASH'=0xBF; '0'=0x30 }
+    $vkMap = @{ 'F12'=0x7B; 'J'=0x4A; 'K'=0x4B; 'DOWN'=0x28; 'UP'=0x26; 'ENTER'=0x0D; 'ESC'=0x1B; 'O'=0x4F; 'P'=0x50; '1'=0x31; '2'=0x32; '3'=0x33; 'SLASH'=0xBF; '0'=0x30 }
     $vk = $vkMap[$key.ToUpper()]
     [PM]::PostMessageW($h, 0x0100, [IntPtr]$vk, [IntPtr]0) | Out-Null  # WM_KEYDOWN
     Start-Sleep -Milliseconds 40
