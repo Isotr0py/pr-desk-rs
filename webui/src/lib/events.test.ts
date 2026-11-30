@@ -48,6 +48,32 @@ describe('EventsClient', () => {
     client.close();
   });
 
+  it('accepts sequence 1 and resyncs after a server restart resets the stream', () => {
+    vi.useFakeTimers();
+    MockSocket.instances = [];
+    vi.stubGlobal('WebSocket', MockSocket);
+    const onEvent = vi.fn();
+    const client = new EventsClient({ url: 'ws://localhost/events', onEvent, onStatus: vi.fn() });
+    client.connect();
+    const first = MockSocket.instances[0]!;
+    first.open();
+    first.message({ seq: 50, type: 'rows_changed' });
+
+    first.onclose?.(new CloseEvent('close'));
+    vi.advanceTimersByTime(750);
+    const replacement = MockSocket.instances[1]!;
+    replacement.open();
+    replacement.message({ seq: 1, type: 'inbox_changed' });
+
+    expect(onEvent.mock.calls.map(([event]) => event)).toEqual([
+      { type: 'resync' },
+      { seq: 50, type: 'rows_changed' },
+      { type: 'resync' },
+      { seq: 1, type: 'inbox_changed' },
+    ]);
+    client.close();
+  });
+
   it('reconnects with backoff and resynchronizes the replacement stream', () => {
     vi.useFakeTimers();
     MockSocket.instances = [];

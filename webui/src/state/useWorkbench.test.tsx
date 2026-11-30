@@ -171,5 +171,41 @@ describe('workbench selection consistency', () => {
     expect(result.current.selected).toBeNull();
     expect(result.current.detail).toBeNull();
     expect(result.current.detailLoading).toBe(false);
+    expect(result.current.profileRevision).toBe(1);
+  });
+
+  it('detects a missed profile change during resync and rejects pending old-profile detail', async () => {
+    const pendingDetail = deferred<ReturnType<typeof makeDetail>>();
+    const client = clientWithRows([makeRow({ title: 'Old profile row' })]);
+    const detailSpy = vi.spyOn(client, 'pr').mockReturnValue(pendingDetail.promise);
+    const { result } = renderHook(() => useWorkbench(client));
+    await waitFor(() => expect(result.current.rows[0]?.title).toBe('Old profile row'));
+    act(() => result.current.selectPr({ repo: 'acme/orbit', number: 42 }));
+    expect(result.current.detailLoading).toBe(true);
+
+    const nextBootstrap = deferred<ReturnType<typeof makeBootstrap>>();
+    vi.spyOn(client, 'bootstrap').mockReturnValue(nextBootstrap.promise);
+    vi.spyOn(client, 'prs').mockResolvedValue([makeRow({ title: 'Restarted profile row', head_sha: 'restart-head' })]);
+    vi.spyOn(client, 'inbox').mockResolvedValue(makeInbox({ page: 6 }));
+    const socket = MockEventsSocket.instances[0]!;
+    act(() => socket.message({ type: 'resync', seq: 1 }));
+    expect(result.current.profileRevision).toBe(0);
+
+    await act(async () => nextBootstrap.resolve(makeBootstrap({ active_profile: 'restart-profile' })));
+    await waitFor(() => expect(result.current.bootstrap?.active_profile).toBe('restart-profile'));
+    await waitFor(() => expect(result.current.rows[0]?.title).toBe('Restarted profile row'));
+
+    expect(result.current.profileRevision).toBe(1);
+    expect(result.current.selected).toBeNull();
+    expect(result.current.detail).toBeNull();
+    expect(result.current.detailError).toBeNull();
+    expect(result.current.detailLoading).toBe(false);
+    expect(result.current.inbox?.page).toBe(6);
+    expect(detailSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => pendingDetail.resolve(makeDetail({ title: 'Stale old-profile detail', head_sha: 'head-1' })));
+    expect(result.current.detail).toBeNull();
+    expect(result.current.selected).toBeNull();
+    expect(result.current.profileRevision).toBe(1);
   });
 });

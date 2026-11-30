@@ -30,6 +30,7 @@ export class EventsClient {
     socket.onopen = () => {
       if (socket !== this.socket) return;
       this.retry = 0;
+      this.lastSeq = null;
       this.options.onStatus('connected');
       this.options.onEvent({ type: 'resync' });
     };

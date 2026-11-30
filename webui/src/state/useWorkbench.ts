@@ -55,6 +55,8 @@ export function useWorkbench(client: ApiClient = api) {
   const toastId = useRef(0);
   const toastTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const reconcileRequest = useRef<string | null>(null);
+  const committedProfile = useRef<string | null>(null);
+  const profileReset = useRef<{ from: string | null } | null>(null);
 
   const dismissToast = useCallback((id: number) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
@@ -94,11 +96,27 @@ export function useWorkbench(client: ApiClient = api) {
     inboxRequest.current += 1;
   }, []);
 
+  const resetProfileState = useCallback((incrementRevision = true) => {
+    invalidateRequests();
+    expectedHeads.current.clear();
+    reconcileRequest.current = null;
+    selectedRef.current = null;
+    setSelected(null);
+    setDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+    setRowsLoading(false);
+    setInboxLoading(false);
+    if (incrementRevision) setProfileRevision((current) => current + 1);
+  }, [invalidateRequests]);
+
   const loadBootstrap = useCallback(async () => {
     const request = ++bootstrapRequest.current;
     try {
       const value = await client.bootstrap();
-      if (request === bootstrapRequest.current) setBootstrap(value);
+      if (request !== bootstrapRequest.current) return null;
+      committedProfile.current = value.active_profile;
+      setBootstrap(value);
       return value;
     } catch (error) {
       if (request === bootstrapRequest.current && !(error instanceof ApiError && error.status === 401)) {
@@ -202,15 +220,25 @@ export function useWorkbench(client: ApiClient = api) {
   }, []);
 
   const reloadAll = useCallback(async () => {
+    const previousProfile = committedProfile.current;
+    const [bootstrapResult] = await Promise.allSettled([loadBootstrap()]);
+    if (bootstrapResult.status === 'rejected' || !bootstrapResult.value) return [bootstrapResult];
+
+    const profileChanged = previousProfile !== null && bootstrapResult.value.active_profile !== previousProfile;
+    if (profileChanged) {
+      const alreadyReset = profileReset.current?.from === previousProfile;
+      resetProfileState(!alreadyReset);
+      profileReset.current = null;
+    }
+
     const key = selectedRef.current;
     const results = await Promise.allSettled([
-      loadBootstrap(),
       loadRows(),
       loadInbox(),
       ...(key ? [loadDetail(key)] : []),
     ]);
-    return results;
-  }, [loadBootstrap, loadDetail, loadInbox, loadRows]);
+    return [bootstrapResult, ...results];
+  }, [loadBootstrap, loadDetail, loadInbox, loadRows, resetProfileState]);
 
   useEffect(() => {
     const unauthorized = () => {
@@ -225,6 +253,8 @@ export function useWorkbench(client: ApiClient = api) {
       setDetailLoading(false);
       setRowsLoading(false);
       setInboxLoading(false);
+      committedProfile.current = null;
+      profileReset.current = null;
       setBootstrap(null);
       setLoginError('Your session expired. Enter the server token to reconnect.');
     };
@@ -237,6 +267,7 @@ export function useWorkbench(client: ApiClient = api) {
     setSession('loading');
     void client.bootstrap().then((value) => {
       if (!active) return;
+      committedProfile.current = value.active_profile;
       setBootstrap(value);
       setLoginError(null);
       setSession('authenticated');
@@ -279,15 +310,8 @@ export function useWorkbench(client: ApiClient = api) {
             void loadBootstrap().catch(() => undefined);
             break;
           case 'profile_changed':
-            invalidateRequests();
-            expectedHeads.current.clear();
-            reconcileRequest.current = null;
-            selectedRef.current = null;
-            setSelected(null);
-            setDetail(null);
-            setDetailError(null);
-            setDetailLoading(false);
-            setProfileRevision((current) => current + 1);
+            profileReset.current = { from: committedProfile.current };
+            resetProfileState();
             void reloadAll();
             break;
           case 'review_progress':
@@ -320,7 +344,7 @@ export function useWorkbench(client: ApiClient = api) {
       events.close();
       setConnection('closed');
     };
-  }, [addToast, invalidateRequests, loadBootstrap, loadDetail, loadInbox, loadRows, reloadAll, session]);
+  }, [addToast, loadBootstrap, loadDetail, loadInbox, loadRows, reloadAll, resetProfileState, session]);
 
   useEffect(() => {
     if (!selected || !detail || detailLoading || !samePr(selected, detail.key)) return;
@@ -355,6 +379,7 @@ export function useWorkbench(client: ApiClient = api) {
     try {
       await client.login(token);
       const value = await client.bootstrap();
+      committedProfile.current = value.active_profile;
       setBootstrap(value);
       setSession('authenticated');
       void Promise.allSettled([loadRows(), loadInbox()]);
@@ -379,6 +404,8 @@ export function useWorkbench(client: ApiClient = api) {
       selectedRef.current = null;
       setSession('unauthenticated');
       setLoginError(null);
+      committedProfile.current = null;
+      profileReset.current = null;
       setBootstrap(null);
       setSelected(null);
       setDetail(null);
