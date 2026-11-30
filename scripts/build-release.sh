@@ -4,4 +4,6 @@
 # -j2 + 关增量是内存与速度的折中；还爆就 -j1。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+npm --prefix webui ci
+npm --prefix webui run build
 CARGO_INCREMENTAL=0 cargo build --release -j2 "$@"

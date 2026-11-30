@@ -201,7 +201,26 @@ pub fn spawn(
     ctx: egui::Context,
     cfg_path: PathBuf,
 ) -> (UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
-    let _ = CTX.set(ctx);
+    spawn_inner(app, msg_tx, Some(ctx), cfg_path)
+}
+
+pub(crate) fn spawn_headless(
+    app: Arc<Mutex<App>>,
+    msg_tx: mpsc::Sender<Msg>,
+    cfg_path: PathBuf,
+) -> (UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
+    spawn_inner(app, msg_tx, None, cfg_path)
+}
+
+fn spawn_inner(
+    app: Arc<Mutex<App>>,
+    msg_tx: mpsc::Sender<Msg>,
+    ctx: Option<egui::Context>,
+    cfg_path: PathBuf,
+) -> (UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
+    if let Some(ctx) = ctx {
+        let _ = CTX.set(ctx);
+    }
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     let tx2 = cmd_tx.clone();
     let handle = std::thread::spawn(move || {
@@ -1964,6 +1983,106 @@ pub async fn do_sync(
 
 // ── 详情面板装配（worker 侧）──
 
+pub(crate) struct DetailSnapshot {
+    pub panel: PanelData,
+    pub row: Value,
+    pub diff: Option<String>,
+}
+
+pub(crate) fn assemble_detail(
+    app: &Arc<Mutex<App>>,
+    repo: &str,
+    number: i64,
+) -> anyhow::Result<Option<DetailSnapshot>> {
+    let (row, review, diff, running, lang) = {
+        let a = app.lock_recover();
+        let row =
+            a.db.get_pr_full(repo, number)?
+                .or_else(|| find_row(&a, repo, number).map(|index| a.rows[index].clone()))
+                .unwrap_or(Value::Null);
+        let review = a.db.get_review(repo, number)?;
+        let diff = a.db.get_diff(repo, number)?;
+        let running = a.review_slots.lock_recover().is_standard_review_running(
+            &a.cfg.active_profile,
+            repo,
+            number,
+        );
+        (row, review, diff, running, a.cfg.language.clone())
+    };
+    let head_sha = row["head_sha"].as_str().unwrap_or("").to_string();
+    let (convo_json, checks_json) = drawer_extras_json(&row);
+    let convo =
+        plain_convo_entries(&serde_json::from_str::<Vec<Value>>(&convo_json).unwrap_or_default());
+    let files_json = match &diff {
+        Some(d) => {
+            let json = files_json_from_diff(d);
+            if let Ok(files) = serde_json::from_str::<Vec<Value>>(&json) {
+                let (adds, dels) = files.iter().fold((0i64, 0i64), |(a, dd), f| {
+                    (
+                        a + f["adds"].as_i64().unwrap_or(0),
+                        dd + f["dels"].as_i64().unwrap_or(0),
+                    )
+                });
+                app.lock_recover().db.conn.execute(
+                    "UPDATE prs SET additions=?1, deletions=?2 WHERE repo=?3 AND number=?4",
+                    rusqlite::params![adds, dels, repo, number],
+                )?;
+            }
+            json
+        }
+        None => "[]".into(),
+    };
+    let status = row["status"].as_str().unwrap_or("pending");
+    let state = if matches!(status, "merged" | "closed") {
+        status
+    } else {
+        "open"
+    };
+    let ci_current = row["ci_head_sha"]
+        .as_str()
+        .is_some_and(|sha| !sha.is_empty() && Some(sha) == row["head_sha"].as_str());
+    let review_progress = if running {
+        tr(&lang, "review_running").into()
+    } else {
+        String::new()
+    };
+    Ok(Some(DetailSnapshot {
+        panel: PanelData {
+            repo: repo.to_string(),
+            number,
+            title: match row["title"].as_str().filter(|title| !title.is_empty()) {
+                Some(title) => title.to_string(),
+                None => format!("{repo} #{number}"),
+            },
+            author: row["author"].as_str().unwrap_or("").to_string(),
+            state: state.to_string(),
+            ci: if ci_current {
+                row["ci_status"].as_str().unwrap_or("").to_string()
+            } else {
+                String::new()
+            },
+            updated: rel_time(row["updated_at"].as_str().unwrap_or("")),
+            priority: row["priority"].as_i64().unwrap_or(0) as i32,
+            pinned: row["pinned"].as_i64() == Some(1),
+            on_board: row["on_board"].as_i64() == Some(1),
+            convo,
+            checks_json,
+            files_json,
+            importance: importance_props(Some(&row), &lang),
+            review: review_props(review.as_ref(), &lang),
+            review_status: if running {
+                "running".into()
+            } else {
+                String::new()
+            },
+            review_progress,
+            head_sha,
+        },
+        row,
+        diff,
+    }))
+}
+
 /// 打开详情面板（worker 侧，Cmd::OpenDrawer 的处理体）：
 /// 全部 DB 读写 + diff 解析在这里完成，UI 线程只负责把回送的 Msg 落地。
 /// 选中态（a.selected）由调用方先行设置（UI 点行时立即落地，
@@ -1976,54 +2095,27 @@ fn open_drawer_work(
     number: i64,
     refetch: bool,
 ) {
-    let lang = lang_of(app);
-    // 行数据是快照（row 允许为 None：行被刷新滤掉时面板也保持打开，数据来自 DB）
-    let (priority, row) = {
-        let a = app.lock_recover();
-        let idx = find_row(&a, &repo, number);
-        let priority = idx
-            .and_then(|i| a.rows[i]["priority"].as_i64())
-            .unwrap_or(0) as i32;
-        (priority, idx.and_then(|i| a.rows.get(i).cloned()))
+    let snapshot = match assemble_detail(app, &repo, number) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!("装配 PR 详情失败 {repo} #{number}: {error}");
+            send(&msg_tx, Msg::Status(error.to_string()));
+            return;
+        }
     };
-
-    let (review, diff_cached, head_sha) = {
-        let a = app.lock_recover();
-        let review = match a.db.get_review(&repo, number) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("读取评审失败 {repo} #{number}: {e}");
-                None
-            }
-        };
-        let diff = match a.db.get_diff(&repo, number) {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!("读取 diff 缓存失败 {repo} #{number}: {e}");
-                None
-            }
-        };
-        let head_sha =
-            a.db.pr_head_sha(&repo, number)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-        (review, diff, head_sha)
-    };
-
-    // 会话条目在 worker 装配（纯数据过界）；Checks/Files 保持 JSON，UI 线程解析
-    let (convo_json, checks_json) = row
-        .as_ref()
-        .map(|r| drawer_extras_json(r))
-        .unwrap_or_default();
-    let convo =
-        plain_convo_entries(&serde_json::from_str::<Vec<Value>>(&convo_json).unwrap_or_default());
+    let DetailSnapshot { panel, row, diff } = snapshot;
+    let head_sha = panel.head_sha.clone();
+    let running = panel.review_status == "running";
+    let review_progress = panel.review_progress.clone();
+    let diff_cached = diff;
     // 会话作者头像预取：UI 装盒时读的是磁盘缓存（miss → 字母降级），这里后台补齐；
     // 有实际新拉取才发 ConvoAvatars 让 UI 原地回填（模式照抄 reload_rows 尾部的头像预取：
     // 必须 GitHub::new 标准客户端——自建裸 reqwest 在 worker 会挂死）。spawn 而非 inline
     // await：open_drawer_work 跑在命令循环里，网络 await 会堵住后续命令（延迟事故的教训）
     let convo_authors: Vec<String> = {
-        let mut v: Vec<String> = convo
+        let mut v: Vec<String> = panel
+            .convo
             .iter()
             .map(|e| e.author.clone())
             .filter(|a| !a.is_empty())
@@ -2060,105 +2152,15 @@ fn open_drawer_work(
             }
         });
     }
-    let files_json = match &diff_cached {
-        Some(d) => {
-            let j = files_json_from_diff(d);
-            // diff 缓存的增删行数顺手落库（列表 +/- 列的兜底数据源，GitHub files API 的
-            // 真值拉到时会覆盖，见 FetchPrLive 的文件分支）
-            if let Ok(files) = serde_json::from_str::<Vec<Value>>(&j) {
-                let (adds, dels) = files.iter().fold((0i64, 0i64), |(a, dd), f| {
-                    (
-                        a + f["adds"].as_i64().unwrap_or(0),
-                        dd + f["dels"].as_i64().unwrap_or(0),
-                    )
-                });
-                let a = app.lock_recover();
-                if let Err(e) = a.db.conn.execute(
-                    "UPDATE prs SET additions=?1, deletions=?2 WHERE repo=?3 AND number=?4",
-                    rusqlite::params![adds, dels, repo, number],
-                ) {
-                    tracing::warn!("diff 增删行数落库失败 {repo} #{number}: {e}");
-                }
-            }
-            j
-        }
-        None => "[]".into(),
-    };
-    let state = row
-        .as_ref()
-        .and_then(|r| r["status"].as_str().map(|s| s.to_string()))
-        .map(|s| {
-            if s == "merged" || s == "closed" {
-                s
-            } else {
-                "open".into()
-            }
-        })
-        .unwrap_or_else(|| "open".into());
-    let ci = row
-        .as_ref()
-        .and_then(|r| r["ci_status"].as_str().map(|s| s.to_string()))
-        .unwrap_or_default();
-    let age = row
-        .as_ref()
-        .map(|r| rel_time(r["updated_at"].as_str().unwrap_or("")))
-        .unwrap_or_default();
-    let pinned = row
-        .as_ref()
-        .map(|r| r["pinned"].as_i64() == Some(1))
-        .unwrap_or(false);
-    let on_board = row
-        .as_ref()
-        .map(|r| r["on_board"].as_i64() == Some(1))
-        .unwrap_or(false);
+    send(msg_tx, Msg::Panel(Box::new(panel)));
 
-    send(
-        msg_tx,
-        Msg::Panel(Box::new(PanelData {
-            repo: repo.clone(),
-            number,
-            title: row
-                .as_ref()
-                .and_then(|r| r["title"].as_str().map(|s| s.to_string()))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{repo} #{number}")),
-            author: row
-                .as_ref()
-                .and_then(|r| r["author"].as_str().map(|s| s.to_string()))
-                .unwrap_or_default(),
-            state,
-            ci,
-            updated: age,
-            priority,
-            pinned,
-            on_board,
-            convo,
-            checks_json,
-            files_json,
-            importance: importance_props(row.as_ref(), &lang),
-            review: review_props(review.as_ref(), &lang),
-            review_status: String::new(),
-            review_progress: String::new(),
-            head_sha: head_sha.clone(),
-        })),
-    );
-
-    // 普通预审阅进行中才更新原评审按钮。
-    let running = {
-        let a = app.lock_recover();
-        a.review_slots.lock_recover().is_standard_review_running(
-            &a.cfg.active_profile,
-            &repo,
-            number,
-        )
-    };
     if running {
         send(
             msg_tx,
             Msg::ReviewProgress {
                 repo: repo.clone(),
                 number,
-                text: tr(&lang, "review_running").into(),
+                text: review_progress,
             },
         );
     }
@@ -2190,10 +2192,7 @@ fn open_drawer_work(
     // 成功后 worker 发 Msg::ReopenPanel 重新装载面板。
     // 注意：元数据补齐入口只以 author 判定残缺，避免 FetchPrMeta → ReopenPanel →
     // OpenDrawer 反复补拉；head_sha 的缓存代际由 FetchDiff/FetchPrLive 分别维护。
-    let damaged = match &row {
-        Some(r) => r["author"].as_str().unwrap_or("").is_empty(),
-        None => false,
-    };
+    let damaged = row["author"].as_str().unwrap_or("").is_empty();
     if refetch && damaged {
         let _ = cmd_tx.send(Cmd::FetchPrMeta {
             repo: repo.clone(),
@@ -2210,6 +2209,55 @@ fn open_drawer_work(
             parts: PART_CHECKS,
         });
     }
+}
+
+pub(crate) async fn prepare_kimi_context(
+    app: &Arc<Mutex<App>>,
+    key: crate::kimi_terminal::KimiKey,
+) -> anyhow::Result<crate::kimi_terminal::PrContext> {
+    let identity = task_identity(app, &key.repo, key.number);
+    let cfg = app.lock_recover().cfg.clone();
+    anyhow::ensure!(
+        key.profile == identity.scope.profile,
+        "Kimi profile is no longer active"
+    );
+    let expected_root = crate::kimi_terminal::KimiKey::new(
+        key.profile.clone(),
+        key.repo.clone(),
+        key.number,
+        key.request_id,
+        &cfg.kimi_workspace_root_path(),
+    )
+    .workspace_root;
+    anyhow::ensure!(
+        key.workspace_root == expected_root,
+        "Kimi workspace is no longer active"
+    );
+    let gh = github::GitHub::new(cfg.token(), &cfg.proxy)?;
+    let cancel = register_cancel(app, &identity.scope);
+    let stable =
+        fetch_stable_pr_snapshot(&gh, &key.repo, key.number, Some(&cancel), &cfg.language).await?;
+    let snapshot = ocr::build_ocr_git_snapshot(
+        &cfg,
+        &gh,
+        &key.repo,
+        &stable.meta,
+        &stable.diff,
+        &cfg.kimi_workspace_root_path(),
+        &mut |_| {},
+        &cfg.language,
+        Some(cancel.clone()),
+    )
+    .await?;
+    anyhow::ensure!(
+        lock_for_task(app, &identity).is_some(),
+        "Kimi context became stale"
+    );
+    Ok(crate::kimi_terminal::PrContext::from_snapshot(
+        &snapshot,
+        &stable.meta,
+        stable.diff,
+    ))
 }
 
 // ── worker 命令循环 ──
@@ -2886,68 +2934,10 @@ async fn worker(
             }
             Cmd::PrepareKimiContext { key } => {
                 let identity = task_identity(&app, &key.repo, key.number);
-                let cfg = app.lock_recover().cfg.clone();
-                if key.profile != identity.scope.profile
-                    || key.workspace_root
-                        != crate::kimi_terminal::KimiKey::new(
-                            key.profile.clone(),
-                            key.repo.clone(),
-                            key.number,
-                            key.request_id,
-                            &cfg.kimi_workspace_root_path(),
-                        )
-                        .workspace_root
-                {
-                    continue;
-                }
-                let g = match github::GitHub::new(cfg.token(), &cfg.proxy) {
-                    Ok(g) => g,
-                    Err(error) => {
-                        send_task(
-                            &msg_tx,
-                            &app,
-                            &identity,
-                            Msg::KimiContextFailed {
-                                key,
-                                error: error.to_string(),
-                            },
-                        );
-                        continue;
-                    }
-                };
                 let tx = msg_tx.clone();
                 let app2 = app.clone();
                 tokio::spawn(async move {
-                    let cancel = register_cancel(&app2, &identity.scope);
-                    let result = async {
-                        let stable = fetch_stable_pr_snapshot(
-                            &g,
-                            &key.repo,
-                            key.number,
-                            Some(&cancel),
-                            &cfg.language,
-                        )
-                        .await?;
-                        let snapshot = ocr::build_ocr_git_snapshot(
-                            &cfg,
-                            &g,
-                            &key.repo,
-                            &stable.meta,
-                            &stable.diff,
-                            &cfg.kimi_workspace_root_path(),
-                            &mut |_| {},
-                            &cfg.language,
-                            Some(cancel),
-                        )
-                        .await?;
-                        Ok::<_, anyhow::Error>(crate::kimi_terminal::PrContext::from_snapshot(
-                            &snapshot,
-                            &stable.meta,
-                            stable.diff,
-                        ))
-                    }
-                    .await;
-                    match result {
+                    match prepare_kimi_context(&app2, key.clone()).await {
                         Ok(context) => {
                             send_task(
                                 &tx,
@@ -4581,5 +4571,18 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn detail_snapshot_survives_row_removal() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        let snapshot = assemble_detail(&app, "o/r", 7).unwrap().unwrap();
+        assert_eq!(snapshot.panel.repo, "o/r");
+        assert_eq!(snapshot.panel.number, 7);
+        assert_eq!(snapshot.panel.title, "o/r #7");
+        assert_eq!(snapshot.panel.state, "open");
     }
 }

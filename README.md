@@ -31,28 +31,76 @@ embedded Kimi CLI.
 
 ## Building
 
-Needs a Rust toolchain with 2024 edition support and `git` on PATH.
+The desktop app needs a Rust toolchain with 2024 edition support and `git` on
+PATH. Building the Web UI also needs Node.js 22+ and npm; Node is not needed at
+runtime.
 
 ```sh
 cargo run --release
 
-# Lower-memory release build (CARGO_INCREMENTAL=0, -j2; requires Bash)
+# Build the browser client and a lower-memory desktop/server release
+# (CARGO_INCREMENTAL=0, -j2; requires Bash)
 scripts/build-release.sh
 ```
 
-Windows is the primary development target. CI also tests and packages Linux
-x86_64 and macOS ARM64. A `v*` tag publishes all three platform packages in one
-GitHub Release.
+Windows is the primary desktop development target. CI tests and packages
+Windows x86_64 and macOS ARM64. A `v*` tag publishes both platform packages in
+one GitHub Release.
 
 Optional runtime tools:
 
 - An installed, signed-in `kimi` CLI for embedded sessions.
-- `bin/ocr.exe` for OCR line-level comments. Run `python scripts/fetch_ocr.py`
-  to download it, or set `ocr_path`. Scored LLM reviews work without OCR.
+- `bin/ocr.exe` (Windows) or `bin/ocr` (Unix) for OCR line-level comments. Run
+  `python scripts/fetch_ocr.py` to download it, or set `ocr_path`. Scored LLM
+  reviews work without OCR.
 - An OpenAI-compatible endpoint for conventional pre-review. Kimi CLI uses its
   own account and configuration.
 
-The UI uses eframe's glow renderer; wgpu/naga is intentionally not compiled.
+The desktop UI uses eframe's glow renderer; wgpu/naga is intentionally not
+compiled. The independent React client lives in `webui/`; the Rust server only
+provides its JSON/WebSocket API and serves the production bundle.
+
+## Web UI over Tailscale
+
+Build the browser client first. Release archives already contain the equivalent
+`webui/` directory beside the executable.
+
+```sh
+npm --prefix webui ci
+npm --prefix webui run build
+```
+
+On the office Mac mini, install and sign in to Tailscale, then generate a random
+access token and save it in your password manager:
+
+```sh
+openssl rand -hex 32
+export PR_DESK_WEB_TOKEN='<the-generated-token>'
+export TAILSCALE_IP="$(tailscale ip -4 | head -n 1)"
+cargo run --release -- serve \
+  --config /absolute/path/to/config.toml \
+  --bind "$TAILSCALE_IP" --port 8787
+```
+
+At home, join the same tailnet and open `http://<mac-mini-tailscale-ip>:8787`.
+The server accepts only loopback or Tailscale bind addresses; it deliberately
+rejects wildcard and public addresses. API requests require the token. The
+login cookie is HTTP-only and same-site, and Tailscale encrypts the connection.
+
+Add `--enable-web-kimi` to enable the browser terminal. This runs the signed-in
+Kimi CLI on the Mac mini with the same permissions as the native terminal,
+including `--yolo`; it is **remote command execution**, not a restricted chat.
+Keep it disabled unless needed and never expose it outside your tailnet.
+
+For `launchd`, use the same absolute `--config` and `serve` arguments, set the
+working directory to the checkout or unpacked release, and provide
+`PR_DESK_WEB_TOKEN_FILE` as an absolute path to a `chmod 600` token file instead
+of putting the token in the plist. Run only one desktop or server process per
+data directory. Remote secret settings, database file management and arbitrary
+shell access are not part of the Web API.
+
+For frontend development, run the Rust server and then
+`npm --prefix webui run dev`; Vite proxies `/api`, including WebSockets.
 
 ## Configuration
 
@@ -82,13 +130,17 @@ confirming they contain no uncommitted changes.
 ```sh
 cargo test --all-targets
 cargo check --all-targets
+npm --prefix webui ci
+npm --prefix webui test
+npm --prefix webui run typecheck
+npm --prefix webui run build
 ```
 
 Tests cover review and sync logic, configuration, database migration and backup,
 deep Git history, shared mirror reuse, offline bare-context rebuilding,
-concurrent context creation, temporary OCR checkout cleanup and real terminal
-I/O. Windows desktop verification scripts
-are in `scripts/`.
+concurrent context creation, temporary OCR checkout cleanup, real terminal
+I/O, the authenticated Web API and React client behavior. Windows desktop
+verification scripts are in `scripts/`.
 
 ## Third-party
 
@@ -97,6 +149,8 @@ are in `scripts/`.
   optional OCR sidecar
 - [egui_xterm](https://crates.io/crates/egui_xterm), with a small vendored patch
   for Glass terminal backgrounds
+- [React](https://react.dev/), [Vite](https://vite.dev/) and
+  [xterm.js](https://xtermjs.org/) for the independent browser client
 - [rusqlite](https://github.com/rusqlite/rusqlite)
 
 ## License

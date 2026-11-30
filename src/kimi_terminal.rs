@@ -150,18 +150,38 @@ pub struct KimiTerminal {
     swarm_startup_pending: bool,
 }
 
-const KIMI_SWARM_STARTUP_INPUT: &[u8] = b"\x1b[200~/swarm on\x1b[201~\r";
+pub(crate) const KIMI_SWARM_STARTUP_INPUT: &[u8] = b"\x1b[200~/swarm on\x1b[201~\r";
 
-fn kimi_cli_is_ready(text: &str) -> bool {
+pub(crate) fn kimi_cli_is_ready(text: &str) -> bool {
     text.contains("Welcome to Kimi Code!") || text.contains("MCP server ")
 }
 
-fn kimi_launch_args(fresh: bool) -> Vec<String> {
+pub(crate) fn kimi_launch_args(fresh: bool) -> Vec<String> {
     let mut args = vec!["--yolo".into()];
     if !fresh {
         args.push("--continue".into());
     }
     args
+}
+
+pub(crate) fn kimi_pty_config(
+    cfg: &Config,
+    context: &PrContext,
+    workspace_root: &Path,
+    fresh: bool,
+    initial_size: TerminalSize,
+) -> Result<PtyConfig> {
+    let launch_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let shell = pr_desk_rs::ocr::resolve_cli_path_in(&cfg.kimi_cli_path, &launch_cwd)
+        .to_string_lossy()
+        .into_owned();
+    Ok(PtyConfig {
+        shell: Some(shell),
+        args: kimi_launch_args(fresh),
+        cwd: Some(prepare_context_dir(context, workspace_root)?),
+        env: pr_desk_rs::ocr::git_network_env(cfg),
+        initial_size,
+    })
 }
 
 impl KimiTerminal {
@@ -172,21 +192,15 @@ impl KimiTerminal {
         ctx: &egui::Context,
         fresh: bool,
     ) -> Result<Self> {
-        let launch_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let shell = pr_desk_rs::ocr::resolve_cli_path_in(&cfg.kimi_cli_path, &launch_cwd)
-            .to_string_lossy()
-            .into_owned();
-        let cwd = prepare_context_dir(context, &key.workspace_root)?;
-        let args = kimi_launch_args(fresh);
         let repaint = ctx.clone();
         let backend = PtyBackend::spawn_with_repaint(
-            PtyConfig {
-                shell: Some(shell),
-                args,
-                cwd: Some(cwd),
-                env: pr_desk_rs::ocr::git_network_env(cfg),
-                initial_size: TerminalSize::new(100, 32),
-            },
+            kimi_pty_config(
+                cfg,
+                context,
+                &key.workspace_root,
+                fresh,
+                TerminalSize::new(100, 32),
+            )?,
             Box::new(move || repaint.request_repaint()),
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
