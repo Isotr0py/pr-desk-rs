@@ -1,12 +1,12 @@
 //! 本地预评审引擎：open-code-review（ocr CLI）。
 //!
-//! 流程：按 PR base/head 准备可复用的完整 Git 工作树
-//! → `ocr review --from <base> --to <head> --format json` → 解析 JSON 拿行级评论。
+//! 流程：按 PR base/head 准备共享 bare mirror 和轻量上下文，OCR 使用独立临时工作树
+//! 与结果文件 → `ocr review --from <base> --to <head> --format json` → 解析行级评论。
 //! 评分仍由 reviewer.rs 的 LLM 调用负责，本模块只产出行级评论。
-//! LLM 配置不落 ocr 全局配置：在临时目录写 config.json，子进程用
-//! 环境变量 OCR_CONFIG_PATH 指向它（未配置 LLM 时不设，ocr 用自家全局配置）。
+//! LLM 配置只经 OCR_LLM_* 环境变量传给子进程，不写 ocr 全局配置。
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::config::Config;
@@ -34,36 +34,6 @@ pub struct OcrRunOutcome {
     pub comments: Vec<Value>,
     pub files_reviewed: usize,
     pub status: String,
-}
-
-struct StagingDir {
-    path: PathBuf,
-    publish: bool,
-}
-
-impl StagingDir {
-    fn new(root: &Path) -> Result<Self> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let uniq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!(".staging-{}-{nanos:x}-{uniq}", std::process::id()));
-        std::fs::create_dir_all(&path).context("创建评审工作区 staging 失败")?;
-        Ok(Self {
-            path,
-            publish: false,
-        })
-    }
-}
-
-impl Drop for StagingDir {
-    fn drop(&mut self) {
-        if !self.publish {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -125,10 +95,14 @@ pub fn context_manifest_matches(
         && value["head_sha"].as_str() == Some(head_sha)
 }
 
-/// 普通 OCR 与内嵌 Kimi CLI 共用的持久 Git 工作树。
+/// 普通 OCR 与内嵌 Kimi CLI 共用的轻量只读 Git 上下文。
 #[derive(Debug)]
 pub struct OcrGitSnapshot {
     path: PathBuf,
+    mirror_path: PathBuf,
+    repo: String,
+    number: i64,
+    base_repo: String,
     base_sha: String,
     head_sha: String,
 }
@@ -136,6 +110,18 @@ pub struct OcrGitSnapshot {
 impl OcrGitSnapshot {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    pub fn number(&self) -> i64 {
+        self.number
+    }
+
+    pub fn base_repo(&self) -> &str {
+        &self.base_repo
     }
 
     pub fn base_sha(&self) -> &str {
@@ -151,61 +137,205 @@ impl OcrGitSnapshot {
     }
 }
 
-async fn valid_context(path: &Path, identity: &ContextIdentity) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    let Ok(manifest) = std::fs::read_to_string(path.join("context.json")) else {
-        return false;
-    };
-    let Ok(actual) = serde_json::from_str::<Value>(&manifest) else {
-        return false;
-    };
-    if actual != identity.manifest() || !path.join("worktree/.git").exists() {
-        return false;
-    }
-    let worktree = path.join("worktree");
-    let Ok(head) = git_output(&worktree, &["rev-parse", "HEAD"]).await else {
-        return false;
-    };
-    if String::from_utf8_lossy(&head.stdout).trim() != identity.head_sha {
-        return false;
-    }
-    for (reference, expected) in [
-        ("refs/heads/base", &identity.base_sha),
-        ("refs/heads/head", &identity.head_sha),
-    ] {
-        let Ok(output) = git_output(&worktree, &["rev-parse", reference]).await else {
-            return false;
-        };
-        if String::from_utf8_lossy(&output.stdout).trim() != expected {
-            return false;
-        }
-    }
-    if git_output(&worktree, &["diff", "--quiet"]).await.is_err() {
-        return false;
-    }
-    git_output(
-        &worktree,
-        &["merge-base", "refs/heads/base", "refs/heads/head"],
-    )
-    .await
-    .is_ok_and(|output| !output.stdout.is_empty())
+const PROXY_ENV_NAMES: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+const PROXY_VALUE_ENV_NAMES: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+fn github_basic_credentials(token: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
 }
 
-/// 在临时仓库里跑 git（失败带 stderr 尾部报错）。
-async fn git_output(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .output()
+#[derive(Clone, Default)]
+struct GitNetwork {
+    token: Option<String>,
+    llm_token: Option<String>,
+    proxy: String,
+}
+
+impl GitNetwork {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            token: cfg.token(),
+            llm_token: cfg.llm_key(),
+            proxy: cfg.proxy.clone(),
+        }
+    }
+
+    fn environment(&self) -> Vec<(String, Option<String>)> {
+        let mut environment = PROXY_ENV_NAMES
+            .into_iter()
+            .map(|name| (name.to_string(), None))
+            .collect::<Vec<_>>();
+        let mut values = vec![
+            ("http.proxy".to_string(), self.proxy.trim().to_string()),
+            ("credential.helper".to_string(), String::new()),
+        ];
+        if let Some(token) = self.token.as_deref().filter(|token| !token.is_empty()) {
+            values.push((
+                "http.https://github.com/.extraHeader".to_string(),
+                format!("Authorization: Basic {}", github_basic_credentials(token)),
+            ));
+        }
+        environment.push(("GIT_TERMINAL_PROMPT".into(), Some("0".into())));
+        environment.push(("GIT_CONFIG_COUNT".into(), Some(values.len().to_string())));
+        for (index, (key, value)) in values.into_iter().enumerate() {
+            environment.push((format!("GIT_CONFIG_KEY_{index}"), Some(key)));
+            environment.push((format!("GIT_CONFIG_VALUE_{index}"), Some(value)));
+        }
+        environment
+    }
+
+    fn apply(&self, cmd: &mut Command) {
+        for (key, value) in self.environment() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let proxy = self.proxy.trim();
+        let mut secrets = vec![proxy.to_string()];
+        if let Some((_, authority)) = proxy.split_once("://")
+            && let Some((userinfo, _)) = authority
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .rsplit_once('@')
+        {
+            secrets.push(userinfo.to_string());
+            if let Some((username, password)) = userinfo.split_once(':') {
+                secrets.push(username.to_string());
+                secrets.push(password.to_string());
+            } else {
+                secrets.push(userinfo.to_string());
+            }
+        }
+        secrets.extend(
+            [self.token.as_deref(), self.llm_token.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::to_string),
+        );
+        if let Some(token) = self.token.as_deref().filter(|token| !token.is_empty()) {
+            secrets.push(github_basic_credentials(token));
+        }
+        secrets.retain(|secret| !secret.is_empty());
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.dedup();
+        let mut text = text.to_string();
+        for secret in secrets {
+            text = text.replace(&secret, "[redacted]");
+        }
+        text
+    }
+}
+
+/// 为 PTY 提供与 OCR Git 子进程一致的环境；空值显式覆盖继承代理，不拼接远程 URL。
+pub fn git_network_env(cfg: &Config) -> Vec<(String, String)> {
+    GitNetwork::from_config(cfg)
+        .environment()
+        .into_iter()
+        .map(|(key, value)| (key, value.unwrap_or_default()))
+        .collect()
+}
+
+fn apply_ocr_proxy_environment(cmd: &mut Command, proxy: &str) {
+    for name in PROXY_ENV_NAMES {
+        cmd.env_remove(name);
+    }
+    let proxy = proxy.trim();
+    if !proxy.is_empty() {
+        for name in PROXY_VALUE_ENV_NAMES {
+            cmd.env(name, proxy);
+        }
+    }
+}
+
+async fn run_git_process(
+    cmd: &mut Command,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+) -> Result<std::process::Output> {
+    check_cancel(cancel, lang)?;
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("启动 Git 子进程失败")?;
+    let mut stdout = child.stdout.take().context("Git stdout 不可用")?;
+    let mut stderr = child.stderr.take().context("Git stderr 不可用")?;
+    let stdout_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status.context("等待 Git 子进程失败")?,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                    anyhow::bail!("{}", crate::i18n::tr(lang, "err_ocr_cancelled"));
+                }
+            }
+        }
+    };
+    let stdout = stdout_task
         .await
-        .with_context(|| format!("启动 git {args:?} 失败（工作目录：{}）", repo.display()))?;
+        .context("收集 Git stdout 失败")?
+        .context("读取 Git stdout 失败")?;
+    let stderr = stderr_task
+        .await
+        .context("收集 Git stderr 失败")?
+        .context("读取 Git stderr 失败")?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// 在临时仓库里跑 git（失败带 stderr 尾部报错；鉴权只经环境传入且日志脱敏）。
+async fn git_output(
+    repo: &Path,
+    args: &[&str],
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(repo);
+    network.apply(&mut cmd);
+    let out = run_git_process(&mut cmd, cancel, lang)
+        .await
+        .with_context(|| format!("执行 git（工作目录：{}）失败", repo.display()))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = network.redact(&String::from_utf8_lossy(&out.stderr));
         let tail: String = stderr
             .chars()
             .rev()
@@ -219,23 +349,100 @@ async fn git_output(repo: &Path, args: &[&str]) -> Result<std::process::Output> 
     Ok(out)
 }
 
-async fn git(repo: &Path, args: &[&str]) -> Result<()> {
-    git_output(repo, args).await.map(|_| ())
+async fn git(
+    repo: &Path,
+    args: &[&str],
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> Result<()> {
+    git_output(repo, args, cancel, lang, network)
+        .await
+        .map(|_| ())
+}
+
+async fn check_context(
+    path: &Path,
+    identity: &ContextIdentity,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink());
+    let manifest = std::fs::read_to_string(path.join("context.json"))?;
+    let actual = serde_json::from_str::<Value>(&manifest)?;
+    anyhow::ensure!(actual == identity.manifest(), "context.json 身份不匹配");
+    let repository = path.join("repository");
+    let metadata = std::fs::symlink_metadata(&repository)?;
+    anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink());
+    let mirror_path = read_gitdir_pointer(&repository)?;
+    let Some(root) = path.parent() else {
+        anyhow::bail!("上下文缺少父目录");
+    };
+    let expected_mirror = git_mirror(root, &git_repository_url(&identity.base_repo));
+    anyhow::ensure!(
+        git_path(&mirror_path) == git_path(&expected_mirror.path),
+        "Git 指针与 mirror 不匹配：{} != {}",
+        git_path(&mirror_path),
+        git_path(&expected_mirror.path)
+    );
+    for sha in [&identity.base_sha, &identity.head_sha] {
+        let object = format!("{sha}^{{commit}}");
+        git_output(
+            &mirror_path,
+            &["cat-file", "-e", &object],
+            cancel,
+            lang,
+            network,
+        )
+        .await?;
+    }
+    let output = git_output(
+        &mirror_path,
+        &["merge-base", &identity.base_sha, &identity.head_sha],
+        cancel,
+        lang,
+        network,
+    )
+    .await?;
+    anyhow::ensure!(!output.stdout.is_empty(), "base/head 没有 merge-base");
+    Ok(())
+}
+
+async fn valid_context(
+    path: &Path,
+    identity: &ContextIdentity,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> bool {
+    check_context(path, identity, cancel, lang, network)
+        .await
+        .is_ok()
 }
 
 /// 解析 ocr 的 result.json：status=failed 报错；comments 原样收集；
 /// summary.files_reviewed 进 files_reviewed。lang：错误文案语言（"zh"/"en"）。
 pub fn parse_ocr_result(text: &str, lang: &str) -> Result<OcrRunOutcome> {
+    parse_ocr_result_with_network(text, lang, &GitNetwork::default())
+}
+
+fn parse_ocr_result_with_network(
+    text: &str,
+    lang: &str,
+    network: &GitNetwork,
+) -> Result<OcrRunOutcome> {
     let data: Value = serde_json::from_str(text.trim()).context("ocr result.json 不是合法 JSON")?;
     if !data.is_object() {
         anyhow::bail!("ocr result.json 顶层不是 JSON 对象");
     }
     let status = data["status"].as_str().unwrap_or("").to_string();
     if status == "failed" {
-        let msg = data["error"].as_str().unwrap_or("");
+        let msg = network.redact(data["error"].as_str().unwrap_or(""));
         anyhow::bail!(
             "{}",
-            crate::i18n::trf(lang, "err_ocr_failed_status", &[msg])
+            crate::i18n::trf(lang, "err_ocr_failed_status", &[&msg])
         );
     }
     // complete / partial / success（及未知非 failed 状态）都算可用
@@ -257,8 +464,16 @@ const OCR_BIN_NAMES: [&str; 2] = ["ocr.exe", "ocr"];
 /// c) <cwd>/bin/ocr[.exe]（开发布局：从仓库根跑 target/debug/…）
 /// d) 原样返回 ocr_path（含默认 "ocr"，走 PATH 解析）
 fn resolve_ocr_path_in(ocr_path: &str, exe_dir: Option<&Path>, cwd: &Path) -> PathBuf {
-    if !ocr_path.is_empty() && ocr_path != "ocr" && Path::new(ocr_path).is_file() {
-        return PathBuf::from(ocr_path);
+    if !ocr_path.is_empty() && ocr_path != "ocr" {
+        let configured = Path::new(ocr_path);
+        let candidate = if configured.is_absolute() {
+            configured.to_path_buf()
+        } else {
+            cwd.join(configured)
+        };
+        if candidate.is_file() {
+            return std::path::absolute(&candidate).unwrap_or(candidate);
+        }
     }
     for base in [exe_dir.map(Path::to_path_buf), Some(cwd.to_path_buf())]
         .into_iter()
@@ -267,11 +482,21 @@ fn resolve_ocr_path_in(ocr_path: &str, exe_dir: Option<&Path>, cwd: &Path) -> Pa
         for name in OCR_BIN_NAMES {
             let cand = base.join("bin").join(name);
             if cand.is_file() {
-                return cand;
+                return std::path::absolute(&cand).unwrap_or(cand);
             }
         }
     }
     PathBuf::from(ocr_path)
+}
+
+/// 含目录分隔符的相对 CLI 路径在启动前锚定父进程 cwd；裸命令名仍走 PATH。
+pub fn resolve_cli_path_in(cli_path: &str, cwd: &Path) -> PathBuf {
+    let path = Path::new(cli_path);
+    if path.is_absolute() || path.components().count() == 1 {
+        return path.to_path_buf();
+    }
+    let absolute = cwd.join(path);
+    std::path::absolute(&absolute).unwrap_or(absolute)
 }
 
 /// 解析 ocr CLI 路径：显式配置 > 随包 bin/（exe 旁）> 开发布局 bin/（cwd 下）> PATH。
@@ -290,6 +515,24 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>, lang: &str) -> Result<()> {
     Ok(())
 }
 
+async fn wait_cancellable<F, T>(
+    future: F,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    check_cancel(cancel, lang)?;
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => check_cancel(cancel, lang)?,
+        }
+    }
+}
+
 fn ocr_progress_text(line: &str) -> Option<String> {
     let text = line.trim();
     if text.is_empty() {
@@ -303,6 +546,7 @@ async fn run_streaming_process(
     lang: &str,
     progress: &mut (dyn FnMut(String) + Send),
     cancel: Option<Arc<AtomicBool>>,
+    network: &GitNetwork,
 ) -> Result<()> {
     use crate::i18n::{tr, trf};
     check_cancel(cancel.as_ref(), lang)?;
@@ -323,6 +567,7 @@ async fn run_streaming_process(
             line = lines.next_line() => {
                 match line {
                     Ok(Some(line)) => {
+                        let line = network.redact(&line);
                         if let Some(text) = ocr_progress_text(&line) {
                             if tail.len() == 12 {
                                 tail.pop_front();
@@ -347,7 +592,14 @@ async fn run_streaming_process(
             _ = tokio::time::sleep_until(deadline) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                anyhow::bail!("{}", tr(lang, "err_ocr_timeout"));
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::trf(
+                        lang,
+                        "err_ocr_timeout",
+                        &[&(OCR_TIMEOUT.as_secs() / 60).to_string()],
+                    )
+                );
             }
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
                 if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -368,6 +620,7 @@ async fn run_streaming_process(
             .chars()
             .rev()
             .collect::<String>();
+        let detail = network.redact(&detail);
         match status.code() {
             Some(code) => anyhow::bail!(
                 "{}",
@@ -390,10 +643,13 @@ pub async fn run_ocr_review(
     meta: &Value,
     progress: &mut (dyn FnMut(String) + Send),
     lang: &str,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<OcrRunOutcome> {
+    check_cancel(cancel.as_ref(), lang)?;
     progress(crate::i18n::tr(lang, "prog_fetch_pr_diff").into());
-    let diff = gh.fetch_diff(repo, number).await?;
-    run_ocr_review_with_diff(cfg, gh, repo, meta, &diff, progress, lang, None, None).await
+    let diff = wait_cancellable(gh.fetch_diff(repo, number), cancel.as_ref(), lang).await?;
+    check_cancel(cancel.as_ref(), lang)?;
+    run_ocr_review_with_diff(cfg, gh, repo, meta, &diff, progress, lang, cancel, None).await
 }
 
 fn git_repository_url(repository: &str) -> String {
@@ -428,17 +684,108 @@ fn git_path(path: &Path) -> String {
     text.replace('\\', "/")
 }
 
-fn git_mirror_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+pub fn repository_mirror_path(root: &Path, repository: &str) -> PathBuf {
+    git_mirror(root, &git_repository_url(repository)).path
+}
+
+pub fn write_context_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|current| current == contents) {
+        return Ok(());
+    }
+    let parent = path.parent().context("上下文文件缺少父目录")?;
+    std::fs::create_dir_all(parent)?;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = path.with_extension(format!("part-{}-{counter}-{nanos:x}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+pub fn write_repository_gitdir(repository: &Path, mirror: &Path) -> Result<()> {
+    std::fs::create_dir_all(repository).context("创建轻量 Git repository 失败")?;
+    write_context_file_atomic(
+        &repository.join(".git"),
+        format!("gitdir: {}\n", git_path(mirror)).as_bytes(),
+    )
+    .context("写入轻量 Git repository 指针失败")
+}
+
+fn read_gitdir_pointer(repository: &Path) -> Result<PathBuf> {
+    let pointer = repository.join(".git");
+    let metadata = std::fs::symlink_metadata(&pointer).context("读取 Git 指针元数据失败")?;
+    anyhow::ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "Git 指针必须是普通文本文件"
+    );
+    let text = std::fs::read_to_string(pointer).context("读取 Git 指针失败")?;
+    let path = text
+        .strip_prefix("gitdir: ")
+        .context("Git 指针格式无效")?
+        .trim();
+    anyhow::ensure!(
+        !path.is_empty() && Path::new(path).is_absolute(),
+        "Git 指针必须指向绝对路径"
+    );
+    Ok(PathBuf::from(path))
+}
+
+pub fn validate_repository_gitdir(repository: &Path, mirror: &Path) -> Result<()> {
+    let actual = read_gitdir_pointer(repository)?;
+    anyhow::ensure!(
+        git_path(&actual) == git_path(mirror),
+        "轻量 Git repository 指针与快照 mirror 不一致"
+    );
+    Ok(())
+}
+
+fn path_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
         OnceLock::new();
+    let path = PathBuf::from(git_path(path));
     let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut locks = locks.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+    if let Some(lock) = locks.get(&path).and_then(Weak::upgrade) {
         return lock;
     }
     let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    locks.insert(path, Arc::downgrade(&lock));
     lock
+}
+
+async fn lock_path(
+    path: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    let lock = path_lock(path);
+    check_cancel(cancel, lang)?;
+    let pending = lock.lock_owned();
+    tokio::pin!(pending);
+    loop {
+        tokio::select! {
+            guard = &mut pending => {
+                check_cancel(cancel, lang)?;
+                return Ok(guard);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => check_cancel(cancel, lang)?,
+        }
+    }
 }
 
 async fn lock_git_mirror(
@@ -446,20 +793,73 @@ async fn lock_git_mirror(
     cancel: Option<&Arc<AtomicBool>>,
     lang: &str,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-    let lock = git_mirror_lock(&mirror.path);
-    check_cancel(cancel, lang)?;
-    let guard = lock.lock_owned().await;
-    check_cancel(cancel, lang)?;
-    Ok(guard)
+    lock_path(&mirror.path, cancel, lang).await
 }
 
-async fn git_mirror_is_shallow(mirror: &GitMirror) -> Result<bool> {
+async fn git_mirror_is_shallow(
+    mirror: &GitMirror,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> Result<bool> {
     git_output(
         mirror.path.as_path(),
         &["rev-parse", "--is-shallow-repository"],
+        cancel,
+        lang,
+        network,
     )
     .await
     .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "true")
+}
+
+const SHALLOW_LOCK_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+fn shallow_lock_is_stale(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= SHALLOW_LOCK_STALE_AFTER)
+}
+
+fn recover_stale_shallow_lock(mirror: &Path) -> Result<()> {
+    let lock_path = mirror.join("shallow.lock");
+    let metadata = match std::fs::symlink_metadata(&lock_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("读取 Git shallow.lock 元数据失败: {}", lock_path.display())
+            });
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(());
+    }
+    let modified = metadata.modified().with_context(|| {
+        format!(
+            "读取 Git shallow.lock 修改时间失败: {}",
+            lock_path.display()
+        )
+    })?;
+    let now = SystemTime::now();
+    if !shallow_lock_is_stale(modified, now) {
+        return Ok(());
+    }
+    match std::fs::remove_file(&lock_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("删除过期 Git shallow.lock 失败: {}", lock_path.display())
+            });
+        }
+    }
+    tracing::warn!(
+        mirror = %mirror.display(),
+        lock = %lock_path.display(),
+        age_seconds = now.duration_since(modified).unwrap_or_default().as_secs(),
+        "删除过期 Git shallow.lock"
+    );
+    Ok(())
 }
 
 async fn prepare_git_mirror(
@@ -467,23 +867,47 @@ async fn prepare_git_mirror(
     shas: &[&str],
     cancel: Option<&Arc<AtomicBool>>,
     lang: &str,
+    network: &GitNetwork,
 ) -> Result<()> {
     let _guard = lock_git_mirror(mirror, cancel, lang).await?;
     let parent = mirror.path.parent().context("Git mirror 缺少父目录")?;
     std::fs::create_dir_all(parent)?;
     let is_new = !mirror.path.exists();
     let mirror_path = git_path(&mirror.path);
-    git(parent, &["init", "--quiet", "--bare", &mirror_path]).await?;
+    git(
+        parent,
+        &["init", "--quiet", "--bare", &mirror_path],
+        cancel,
+        lang,
+        network,
+    )
+    .await?;
 
     let mut missing = Vec::new();
     for sha in shas {
         check_cancel(cancel, lang)?;
         let object = format!("{sha}^{{commit}}");
-        if git_output(&mirror.path, &["cat-file", "-e", &object])
-            .await
-            .is_err()
+        if git_output(
+            &mirror.path,
+            &["cat-file", "-e", &object],
+            cancel,
+            lang,
+            network,
+        )
+        .await
+        .is_err()
         {
             missing.push(*sha);
+        } else {
+            let mirror_ref = format!("refs/pr-desk/{sha}");
+            git(
+                &mirror.path,
+                &["update-ref", &mirror_ref, sha],
+                cancel,
+                lang,
+                network,
+            )
+            .await?;
         }
     }
     if missing.is_empty() {
@@ -492,7 +916,7 @@ async fn prepare_git_mirror(
     }
 
     check_cancel(cancel, lang)?;
-    let shallow = is_new || git_mirror_is_shallow(mirror).await?;
+    let shallow = is_new || git_mirror_is_shallow(mirror, cancel, lang, network).await?;
     let mut args = vec!["fetch".to_string(), "--no-tags".to_string()];
     if shallow {
         args.push("--depth=64".to_string());
@@ -507,8 +931,9 @@ async fn prepare_git_mirror(
         mode = if shallow { "depth64" } else { "full" },
         "OCR Git mirror 下载缺失对象"
     );
+    recover_stale_shallow_lock(&mirror.path)?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    git(&mirror.path, &args).await
+    git(&mirror.path, &args, cancel, lang, network).await
 }
 
 async fn deepen_git_mirror(
@@ -516,9 +941,10 @@ async fn deepen_git_mirror(
     shas: &[&str],
     cancel: Option<&Arc<AtomicBool>>,
     lang: &str,
+    network: &GitNetwork,
 ) -> Result<()> {
     let _guard = lock_git_mirror(mirror, cancel, lang).await?;
-    if !git_mirror_is_shallow(mirror).await? {
+    if !git_mirror_is_shallow(mirror, cancel, lang, network).await? {
         return Ok(());
     }
     check_cancel(cancel, lang)?;
@@ -530,8 +956,9 @@ async fn deepen_git_mirror(
     ];
     args.extend(shas.iter().map(|sha| (*sha).to_string()));
     tracing::info!(mirror = %mirror.path.display(), "OCR Git mirror deepen256");
+    recover_stale_shallow_lock(&mirror.path)?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    git(&mirror.path, &args).await
+    git(&mirror.path, &args, cancel, lang, network).await
 }
 
 async fn unshallow_git_mirror(
@@ -539,9 +966,10 @@ async fn unshallow_git_mirror(
     shas: &[&str],
     cancel: Option<&Arc<AtomicBool>>,
     lang: &str,
+    network: &GitNetwork,
 ) -> Result<()> {
     let _guard = lock_git_mirror(mirror, cancel, lang).await?;
-    if !git_mirror_is_shallow(mirror).await? {
+    if !git_mirror_is_shallow(mirror, cancel, lang, network).await? {
         return Ok(());
     }
     check_cancel(cancel, lang)?;
@@ -553,38 +981,82 @@ async fn unshallow_git_mirror(
     ];
     args.extend(shas.iter().map(|sha| (*sha).to_string()));
     tracing::info!(mirror = %mirror.path.display(), "OCR Git mirror unshallow");
+    recover_stale_shallow_lock(&mirror.path)?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    git(&mirror.path, &args).await
+    git(&mirror.path, &args, cancel, lang, network).await
 }
 
-async fn update_worktree_refs(
-    worktree: &Path,
+async fn mirror_has_merge_base(
     mirror: &GitMirror,
-    refs: &[(&str, &str)],
-) -> Result<()> {
-    for (sha, reference) in refs {
-        let mirror_ref = format!("refs/pr-desk/{sha}");
-        let resolved = git_output(&mirror.path, &["rev-parse", &mirror_ref]).await?;
-        anyhow::ensure!(
-            String::from_utf8_lossy(&resolved.stdout).trim() == *sha,
-            "Git mirror 提交引用不一致"
-        );
-        let worktree_ref = format!("refs/heads/{reference}");
-        git(worktree, &["update-ref", &worktree_ref, sha]).await?;
-    }
-    Ok(())
-}
-
-async fn worktree_has_merge_base(worktree: &Path) -> bool {
+    base_sha: &str,
+    head_sha: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> bool {
     git_output(
-        worktree,
-        &["merge-base", "refs/heads/base", "refs/heads/head"],
+        &mirror.path,
+        &["merge-base", base_sha, head_sha],
+        cancel,
+        lang,
+        network,
     )
     .await
-    .is_ok()
+    .is_ok_and(|output| !output.stdout.is_empty())
+}
+
+async fn configure_git_mirror(
+    mirror: &GitMirror,
+    pr_repository: &str,
+    number: i64,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> Result<()> {
+    let _guard = lock_git_mirror(mirror, cancel, lang).await?;
+    let remote = format!("pr-desk-pr-{number}");
+    let pull_ref = format!("refs/pull/{number}/head");
+    let fetch_refspec = format!("+{pull_ref}:refs/remotes/{remote}/head");
+    let remote_url = git_repository_url(pr_repository);
+    let remote_url_key = format!("remote.{remote}.url");
+    let remote_fetch_key = format!("remote.{remote}.fetch");
+    let remote_tags_key = format!("remote.{remote}.tagOpt");
+    git(
+        &mirror.path,
+        &["config", "--replace-all", "remote.origin.url", &mirror.url],
+        cancel,
+        lang,
+        network,
+    )
+    .await?;
+    git(
+        &mirror.path,
+        &["config", "--replace-all", &remote_url_key, &remote_url],
+        cancel,
+        lang,
+        network,
+    )
+    .await?;
+    git(
+        &mirror.path,
+        &["config", "--replace-all", &remote_fetch_key, &fetch_refspec],
+        cancel,
+        lang,
+        network,
+    )
+    .await?;
+    git(
+        &mirror.path,
+        &["config", &remote_tags_key, "--no-tags"],
+        cancel,
+        lang,
+        network,
+    )
+    .await
 }
 
 pub async fn build_ocr_git_snapshot(
+    cfg: &Config,
     _gh: &GitHub,
     repo: &str,
     meta: &Value,
@@ -595,6 +1067,7 @@ pub async fn build_ocr_git_snapshot(
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<OcrGitSnapshot> {
     use crate::i18n::tr;
+    let network = GitNetwork::from_config(cfg);
     let base_sha = meta["base"]["sha"].as_str().unwrap_or("").to_string();
     let head_sha = meta["head"]["sha"].as_str().unwrap_or("").to_string();
     if base_sha.is_empty() || head_sha.is_empty() {
@@ -620,42 +1093,60 @@ pub async fn build_ocr_git_snapshot(
         head_repo,
     };
     let final_path = context_dir_for(repo, identity.number, &base_sha, &head_sha, root);
+    let _context_guard = lock_path(&final_path, cancel.as_ref(), lang).await?;
+    let base_mirror = git_mirror(root, &git_repository_url(&identity.base_repo));
     let snapshot = |path: PathBuf| OcrGitSnapshot {
-        path: path.join("worktree"),
+        path: path.join("repository"),
+        mirror_path: base_mirror.path.clone(),
+        repo: identity.repo.clone(),
+        number: identity.number,
+        base_repo: identity.base_repo.clone(),
         base_sha: base_sha.clone(),
         head_sha: head_sha.clone(),
     };
-    if valid_context(&final_path, &identity).await {
+    if valid_context(&final_path, &identity, cancel.as_ref(), lang, &network).await {
+        configure_git_mirror(
+            &base_mirror,
+            repo,
+            identity.number,
+            cancel.as_ref(),
+            lang,
+            &network,
+        )
+        .await?;
         return Ok(snapshot(final_path));
     }
     if std::fs::symlink_metadata(&final_path).is_ok() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let backup =
-            final_path.with_extension(format!("incomplete-{}-{nanos}", std::process::id()));
-        std::fs::rename(&final_path, &backup).context("备份未完成的评审工作区失败")?;
+        let metadata = std::fs::symlink_metadata(&final_path)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let backup =
+                final_path.with_extension(format!("incomplete-{}-{nanos}", std::process::id()));
+            std::fs::rename(&final_path, &backup).context("备份未完成的评审上下文失败")?;
+        }
     }
 
     check_cancel(cancel.as_ref(), lang)?;
-    std::fs::create_dir_all(root)?;
     progress(if lang == "en" {
-        "Preparing the full Git worktree…".into()
+        "Preparing the read-only Git context…".into()
     } else {
-        "正在准备完整 Git 工作区…".into()
+        "正在准备只读 Git 上下文…".into()
     });
-    let base_url = git_repository_url(&identity.base_repo);
-    let head_url = git_repository_url(&identity.head_repo);
-    let base_mirror = git_mirror(root, &base_url);
-    let head_mirror = git_mirror(root, &head_url);
-    let same_mirror = base_mirror.path == head_mirror.path;
+    let head_mirror = GitMirror {
+        path: base_mirror.path.clone(),
+        url: git_repository_url(&identity.head_repo),
+    };
+    let same_mirror = base_mirror.url == head_mirror.url;
     if same_mirror {
         prepare_git_mirror(
             &base_mirror,
             &[&identity.base_sha, &identity.head_sha],
             cancel.as_ref(),
             lang,
+            &network,
         )
         .await?;
     } else {
@@ -664,54 +1155,27 @@ pub async fn build_ocr_git_snapshot(
             (&head_mirror, identity.head_sha.as_str()),
         ] {
             check_cancel(cancel.as_ref(), lang)?;
-            prepare_git_mirror(mirror, &[sha], cancel.as_ref(), lang).await?;
+            prepare_git_mirror(mirror, &[sha], cancel.as_ref(), lang, &network).await?;
         }
     }
 
-    let mut staging = StagingDir::new(root)?;
-    let worktree = staging.path.join("worktree");
-    std::fs::create_dir_all(&worktree)?;
-    git(&worktree, &["init", "--quiet"]).await?;
-    git(&worktree, &["config", "core.longpaths", "true"]).await?;
-    git(&worktree, &["remote", "add", "origin", &base_url]).await?;
-    let alternates_dir = worktree.join(".git/objects/info");
-    std::fs::create_dir_all(&alternates_dir)?;
-    let mirrors = if same_mirror {
-        vec![&base_mirror]
-    } else {
-        vec![&base_mirror, &head_mirror]
-    };
-    let mut alternates = mirrors
-        .iter()
-        .map(|mirror| git_path(&mirror.path.join("objects")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    alternates.push('\n');
-    std::fs::write(alternates_dir.join("alternates"), alternates)?;
-    if same_mirror {
-        update_worktree_refs(
-            &worktree,
-            &base_mirror,
-            &[(&identity.base_sha, "base"), (&identity.head_sha, "head")],
-        )
-        .await?;
-    } else {
-        for (mirror, sha, reference) in [
-            (&base_mirror, identity.base_sha.as_str(), "base"),
-            (&head_mirror, identity.head_sha.as_str(), "head"),
-        ] {
-            check_cancel(cancel.as_ref(), lang)?;
-            update_worktree_refs(&worktree, mirror, &[(sha, reference)]).await?;
-        }
-    }
-
-    if !worktree_has_merge_base(&worktree).await {
+    if !mirror_has_merge_base(
+        &base_mirror,
+        &identity.base_sha,
+        &identity.head_sha,
+        cancel.as_ref(),
+        lang,
+        &network,
+    )
+    .await
+    {
         if same_mirror {
             deepen_git_mirror(
                 &base_mirror,
                 &[&identity.base_sha, &identity.head_sha],
                 cancel.as_ref(),
                 lang,
+                &network,
             )
             .await?;
         } else {
@@ -720,17 +1184,27 @@ pub async fn build_ocr_git_snapshot(
                 (&head_mirror, identity.head_sha.as_str()),
             ] {
                 check_cancel(cancel.as_ref(), lang)?;
-                deepen_git_mirror(mirror, &[sha], cancel.as_ref(), lang).await?;
+                deepen_git_mirror(mirror, &[sha], cancel.as_ref(), lang, &network).await?;
             }
         }
     }
-    if !worktree_has_merge_base(&worktree).await {
+    if !mirror_has_merge_base(
+        &base_mirror,
+        &identity.base_sha,
+        &identity.head_sha,
+        cancel.as_ref(),
+        lang,
+        &network,
+    )
+    .await
+    {
         if same_mirror {
             unshallow_git_mirror(
                 &base_mirror,
                 &[&identity.base_sha, &identity.head_sha],
                 cancel.as_ref(),
                 lang,
+                &network,
             )
             .await?;
         } else {
@@ -739,37 +1213,137 @@ pub async fn build_ocr_git_snapshot(
                 (&head_mirror, identity.head_sha.as_str()),
             ] {
                 check_cancel(cancel.as_ref(), lang)?;
-                unshallow_git_mirror(mirror, &[sha], cancel.as_ref(), lang).await?;
+                unshallow_git_mirror(mirror, &[sha], cancel.as_ref(), lang, &network).await?;
             }
         }
     }
     git_output(
-        &worktree,
-        &["merge-base", "refs/heads/base", "refs/heads/head"],
+        &base_mirror.path,
+        &["merge-base", &identity.base_sha, &identity.head_sha],
+        cancel.as_ref(),
+        lang,
+        &network,
     )
     .await?;
-    git(
-        &worktree,
-        &["checkout", "--quiet", "--detach", &identity.head_sha],
+    configure_git_mirror(
+        &base_mirror,
+        repo,
+        identity.number,
+        cancel.as_ref(),
+        lang,
+        &network,
     )
     .await?;
-    std::fs::write(
-        staging.path.join("context.json"),
-        serde_json::to_vec_pretty(&identity.manifest())?,
-    )?;
-    anyhow::ensure!(
-        valid_context(&staging.path, &identity).await,
-        "完整 Git 工作区校验失败"
-    );
 
-    if let Err(error) = std::fs::rename(&staging.path, &final_path) {
-        if valid_context(&final_path, &identity).await {
-            return Ok(snapshot(final_path));
-        }
-        return Err(error).context("发布完整 Git 工作区失败");
+    std::fs::create_dir_all(&final_path)?;
+    let repository = final_path.join("repository");
+    if std::fs::symlink_metadata(&repository).is_ok() {
+        let metadata = std::fs::symlink_metadata(&repository)?;
+        anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "轻量 Git repository 路径不是普通目录"
+        );
     }
-    staging.publish = true;
+    write_repository_gitdir(&repository, &base_mirror.path)?;
+    check_cancel(cancel.as_ref(), lang)?;
+    write_context_file_atomic(
+        &final_path.join("context.json"),
+        &serde_json::to_vec_pretty(&identity.manifest())?,
+    )?;
+    check_context(&final_path, &identity, cancel.as_ref(), lang, &network)
+        .await
+        .context("轻量 Git 上下文校验失败")?;
     Ok(snapshot(final_path))
+}
+
+struct ReviewWorktree {
+    path: PathBuf,
+    index_path: PathBuf,
+    result_path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl ReviewWorktree {
+    async fn create(
+        snapshot: &OcrGitSnapshot,
+        cancel: Option<&Arc<AtomicBool>>,
+        lang: &str,
+    ) -> Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        check_cancel(cancel, lang)?;
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = snapshot.context_root().join(format!(
+            "review-worktree-{}-{counter}-{nanos:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).context("创建临时 OCR 工作树失败")?;
+        let review = Self {
+            index_path: path.join(".review-index"),
+            result_path: path.join("result.json"),
+            path,
+            remove_on_drop: true,
+        };
+        write_repository_gitdir(&review.path, &snapshot.mirror_path)?;
+        let mut checkout = Command::new("git");
+        checkout
+            .args([
+                "-c",
+                "core.longpaths=true",
+                "checkout",
+                "--quiet",
+                "--detach",
+                snapshot.head_sha(),
+            ])
+            .current_dir(&review.path)
+            .env("GIT_WORK_TREE", &review.path)
+            .env("GIT_INDEX_FILE", &review.index_path);
+        GitNetwork::default().apply(&mut checkout);
+        let output = run_git_process(&mut checkout, cancel, lang)
+            .await
+            .context("初始化临时 OCR 工作树失败")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "初始化临时 OCR 工作树失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        check_cancel(cancel, lang)?;
+        Ok(review)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn result_path(&self) -> &Path {
+        &self.result_path
+    }
+
+    fn into_persistent_path(mut self) -> PathBuf {
+        self.remove_on_drop = false;
+        self.path.clone()
+    }
+}
+
+impl Drop for ReviewWorktree {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+pub async fn create_agent_worktree(
+    snapshot: &OcrGitSnapshot,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+) -> Result<PathBuf> {
+    Ok(ReviewWorktree::create(snapshot, cancel, lang)
+        .await?
+        .into_persistent_path())
 }
 
 /// 使用调用方固定的同一份 Diff 快照运行 OCR。
@@ -798,6 +1372,7 @@ pub async fn run_ocr_review_with_diff(
     }
 
     let snapshot = build_ocr_git_snapshot(
+        cfg,
         gh,
         repo,
         meta,
@@ -808,15 +1383,18 @@ pub async fn run_ocr_review_with_diff(
         cancel.clone(),
     )
     .await?;
+    let review_worktree = ReviewWorktree::create(&snapshot, cancel.as_ref(), lang).await?;
 
     // LLM 配置：经环境变量传给 ocr 子进程（OCR_CONFIG_PATH 只对 ocr 的 config 子命令生效，
     // review 的 LLM resolver 只认 OCR_LLM_* 环境变量和 ~/.opencodereview/config.json——后者不动）。
-    // 未配置 LLM 时不设这些变量，ocr 用自家全局配置。
+    // 未配置 LLM 时不设这些变量，ocr 用自家全局配置。代理始终显式设置，空配置会清除继承值。
+    let network = GitNetwork::from_config(cfg);
     let ocr_bin = resolve_ocr_path(cfg);
     let mut cmd = Command::new(&ocr_bin);
+    apply_ocr_proxy_environment(&mut cmd, &cfg.proxy);
     cmd.arg("review")
         .arg("--repo")
-        .arg(snapshot.path())
+        .arg(review_worktree.path())
         .arg("--from")
         .arg(snapshot.base_sha())
         .arg("--to")
@@ -826,10 +1404,12 @@ pub async fn run_ocr_review_with_diff(
         .arg("--audience")
         .arg("human")
         .arg("--output")
-        .arg(snapshot.context_root().join("result.json"))
+        .arg(review_worktree.result_path())
         .arg("--background")
         .arg(&background)
-        .current_dir(snapshot.path())
+        .current_dir(review_worktree.path())
+        .env("GIT_WORK_TREE", review_worktree.path())
+        .env("GIT_INDEX_FILE", &review_worktree.index_path)
         .kill_on_drop(true)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -840,13 +1420,20 @@ pub async fn run_ocr_review_with_diff(
             .env("OCR_LLM_PROTOCOL", "openai");
     }
 
-    progress(tr(lang, "prog_ocr_running").into());
-    run_streaming_process(&mut cmd, lang, progress, cancel).await?;
+    progress(
+        trf(
+            lang,
+            "prog_ocr_running",
+            &[&(OCR_TIMEOUT.as_secs() / 60).to_string()],
+        )
+        .into(),
+    );
+    run_streaming_process(&mut cmd, lang, progress, cancel, &network).await?;
 
     progress(tr(lang, "prog_parse_ocr").into());
-    let text = std::fs::read_to_string(snapshot.context_root().join("result.json"))
+    let text = std::fs::read_to_string(review_worktree.result_path())
         .context(tr(lang, "err_ocr_no_result"))?;
-    let outcome = parse_ocr_result(&text, lang)?;
+    let outcome = parse_ocr_result_with_network(&text, lang, &network)?;
     progress(trf(
         lang,
         "ocr_done",
@@ -885,11 +1472,224 @@ mod tests {
             &["0000000000000000000000000000000000000000"],
             None,
             "zh",
+            &GitNetwork::default(),
         )
         .await;
         assert!(result.is_err());
         assert!(mirror.path.join("HEAD").is_file());
         assert!(!mirror.path.join("data").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shallow_lock_recovery_removes_only_stale_lock() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-shallow-lock-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("shallow.lock");
+        let now = SystemTime::now();
+        assert!(shallow_lock_is_stale(now - SHALLOW_LOCK_STALE_AFTER, now));
+        assert!(!shallow_lock_is_stale(
+            now - SHALLOW_LOCK_STALE_AFTER + Duration::from_secs(1),
+            now
+        ));
+        assert!(!shallow_lock_is_stale(now + SHALLOW_LOCK_STALE_AFTER, now));
+
+        std::fs::write(&lock, []).unwrap();
+        set_test_mtime(&lock, now - SHALLOW_LOCK_STALE_AFTER);
+        recover_stale_shallow_lock(&root).unwrap();
+        assert!(!lock.exists());
+
+        for modified in [
+            now - SHALLOW_LOCK_STALE_AFTER + Duration::from_secs(1),
+            now + SHALLOW_LOCK_STALE_AFTER,
+        ] {
+            std::fs::write(&lock, []).unwrap();
+            set_test_mtime(&lock, modified);
+            recover_stale_shallow_lock(&root).unwrap();
+            assert!(lock.is_file());
+        }
+
+        let other = root.join("other.lock");
+        std::fs::write(&other, []).unwrap();
+        set_test_mtime(&other, now - SHALLOW_LOCK_STALE_AFTER);
+        recover_stale_shallow_lock(&root).unwrap();
+        assert!(other.is_file());
+        std::fs::remove_file(&lock).unwrap();
+        recover_stale_shallow_lock(&root).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn prepare_fetches_after_recovering_stale_shallow_lock() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-stale-lock-fetch-test-{}-{unique}",
+            std::process::id()
+        ));
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        test_git(&seed, &["init", "--quiet"]);
+        std::fs::write(seed.join("file.txt"), "parent\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-m",
+                "parent",
+            ],
+        );
+        std::fs::write(seed.join("file.txt"), "base\n").unwrap();
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-am",
+                "base",
+            ],
+        );
+        let base_sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        let mirror = git_mirror(&root, &test_file_url(&seed));
+        let mirror_parent = mirror.path.parent().unwrap();
+        std::fs::create_dir_all(mirror_parent).unwrap();
+        test_git(
+            mirror_parent,
+            &["init", "--quiet", "--bare", &git_path(&mirror.path)],
+        );
+        test_git(
+            &mirror.path,
+            &["fetch", "--quiet", "--depth=1", &mirror.url, &base_sha],
+        );
+        test_git(
+            &mirror.path,
+            &["update-ref", &format!("refs/pr-desk/{base_sha}"), &base_sha],
+        );
+        assert_eq!(
+            test_git(&mirror.path, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+
+        std::fs::write(seed.join("file.txt"), "head\n").unwrap();
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-am",
+                "head",
+            ],
+        );
+        let head_sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        let lock = mirror.path.join("shallow.lock");
+        std::fs::write(&lock, []).unwrap();
+        set_test_mtime(&lock, SystemTime::now() - SHALLOW_LOCK_STALE_AFTER);
+
+        prepare_git_mirror(&mirror, &[&head_sha], None, "zh", &GitNetwork::default())
+            .await
+            .unwrap();
+        assert!(!lock.exists());
+        assert_eq!(
+            test_git(
+                &mirror.path,
+                &["rev-parse", &format!("refs/pr-desk/{head_sha}")],
+            ),
+            head_sha
+        );
+        assert_eq!(
+            test_git(&mirror.path, &["show", &format!("{head_sha}:file.txt")]),
+            "head"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bare_context_does_not_require_mirror_cache_ref() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-mirror-ref-test-{}-{unique}",
+            std::process::id()
+        ));
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        test_git(&seed, &["init", "--quiet"]);
+        std::fs::write(seed.join("file.txt"), "content\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-m",
+                "head",
+            ],
+        );
+        let sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        let mirror = git_mirror(&root, &test_file_url(&seed));
+        let mirror_parent = mirror.path.parent().unwrap();
+        std::fs::create_dir_all(mirror_parent).unwrap();
+        test_git(
+            mirror_parent,
+            &["init", "--quiet", "--bare", &git_path(&mirror.path)],
+        );
+        test_git(&mirror.path, &["fetch", "--quiet", &git_path(&seed), &sha]);
+        test_git(&mirror.path, &["update-ref", "refs/heads/seed", &sha]);
+
+        let repository = root.join("context/repository");
+        write_repository_gitdir(&repository, &mirror.path).unwrap();
+        assert_eq!(
+            test_git(&repository, &["show", &format!("{sha}:file.txt")]),
+            "content"
+        );
+        assert!(!repository.join("objects").exists());
+        assert!(
+            git_output(
+                &mirror.path,
+                &["rev-parse", &format!("refs/pr-desk/{sha}")],
+                None,
+                "zh",
+                &GitNetwork::default(),
+            )
+            .await
+            .is_err()
+        );
+        prepare_git_mirror(&mirror, &[&sha], None, "zh", &GitNetwork::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            test_git(&mirror.path, &["rev-parse", &format!("refs/pr-desk/{sha}")]),
+            sha
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1042,6 +1842,132 @@ mod tests {
     }
 
     #[test]
+    fn explicit_relative_ocr_path_is_absolute_before_child_cwd_changes() {
+        let fx = ResolveFixture::new("relative-explicit");
+        let expected = fx.touch(&fx.cwd, "ocr.exe");
+        let resolved = resolve_ocr_path_in("bin/ocr.exe", None, &fx.cwd);
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn git_network_uses_environment_without_url_or_log_secrets() {
+        let token = "test-github-token";
+        let llm_token = "test-llm-token";
+        let proxy = "http://proxy-user:proxy-password@127.0.0.1:7890";
+        let network = GitNetwork {
+            token: Some(token.into()),
+            llm_token: Some(llm_token.into()),
+            proxy: proxy.into(),
+        };
+        let mirror = git_mirror(Path::new("root"), "owner/repo");
+        assert!(!mirror.url.contains(token));
+        assert!(!mirror.url.contains(proxy));
+
+        let mut cmd = Command::new("git");
+        network.apply(&mut cmd);
+        let env = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(|value| value.to_owned())))
+            .collect::<HashMap<_, _>>();
+        let header = env
+            .get(std::ffi::OsStr::new("GIT_CONFIG_VALUE_2"))
+            .and_then(|value| value.as_deref())
+            .unwrap()
+            .to_string_lossy();
+        let credentials = github_basic_credentials(token);
+        assert_eq!(credentials, "eC1hY2Nlc3MtdG9rZW46dGVzdC1naXRodWItdG9rZW4=");
+        assert_eq!(header, format!("Authorization: Basic {credentials}"));
+        assert!(!header.contains(token));
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("GIT_CONFIG_KEY_2"))
+                .and_then(|value| value.as_deref()),
+            Some(std::ffi::OsStr::new("http.https://github.com/.extraHeader"))
+        );
+        assert_eq!(env.get(std::ffi::OsStr::new("HTTP_PROXY")), Some(&None));
+        for output in [
+            network.redact(&format!("{token} {llm_token} {proxy} {credentials}")),
+            network.redact("proxy-user proxy-password"),
+        ] {
+            for secret in [
+                token,
+                llm_token,
+                proxy,
+                "proxy-user",
+                "proxy-password",
+                credentials.as_str(),
+            ] {
+                assert!(!output.contains(secret), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn ocr_result_error_redacts_all_configured_secrets() {
+        let network = GitNetwork {
+            token: Some("github-result-token".into()),
+            llm_token: Some("llm-result-token".into()),
+            proxy: "http://result-user:result-password@127.0.0.1:7890".into(),
+        };
+        let result = serde_json::json!({
+            "status": "failed",
+            "error": "github-result-token llm-result-token http://result-user:result-password@127.0.0.1:7890",
+        })
+        .to_string();
+        let error = parse_ocr_result_with_network(&result, "zh", &network).unwrap_err();
+        let error = error.to_string();
+        for secret in [
+            "github-result-token",
+            "llm-result-token",
+            "result-user",
+            "result-password",
+        ] {
+            assert!(!error.contains(secret), "{error}");
+        }
+        assert!(error.contains("[redacted]"));
+    }
+
+    #[test]
+    fn ocr_proxy_environment_is_explicit_and_empty_clears_inheritance() {
+        let proxy = "http://proxy-user:proxy-password@127.0.0.1:7890";
+        let mut cmd = Command::new("ocr");
+        for name in PROXY_ENV_NAMES {
+            cmd.env(name, "inherited-proxy");
+        }
+        apply_ocr_proxy_environment(&mut cmd, proxy);
+        let env = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().to_ascii_uppercase(),
+                    value.map(|value| value.to_owned()),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        for name in PROXY_VALUE_ENV_NAMES {
+            assert_eq!(
+                env.get(&name.to_ascii_uppercase())
+                    .and_then(|value| value.as_deref()),
+                Some(std::ffi::OsStr::new(proxy))
+            );
+        }
+        for name in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(env.get(&name.to_ascii_uppercase()), Some(&None));
+        }
+
+        let mut cmd = Command::new("ocr");
+        for name in PROXY_ENV_NAMES {
+            cmd.env(name, "inherited-proxy");
+        }
+        apply_ocr_proxy_environment(&mut cmd, "  ");
+        for (name, value) in cmd.as_std().get_envs() {
+            assert!(value.is_none(), "{} 应清除继承代理", name.to_string_lossy());
+        }
+    }
+
+    #[test]
     fn progress_text_trims_and_bounds_lines() {
         assert_eq!(
             ocr_progress_text("  file-a.rs  \r"),
@@ -1063,11 +1989,45 @@ mod tests {
             .stderr(Stdio::piped());
         let mut seen = Vec::new();
         let mut progress = |text: String| seen.push(text);
-        run_streaming_process(&mut cmd, "zh", &mut progress, None)
+        run_streaming_process(&mut cmd, "zh", &mut progress, None, &GitNetwork::default())
             .await
             .unwrap();
         assert!(seen.iter().any(|line| line.contains("first-line")));
         assert!(seen.iter().any(|line| line.contains("second-line")));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn streaming_stderr_and_exit_error_redact_secrets() {
+        let network = GitNetwork {
+            token: Some("stderr-github-token".into()),
+            llm_token: Some("stderr-llm-token".into()),
+            proxy: "http://stderr-user:stderr-password@127.0.0.1:7890".into(),
+        };
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/C",
+            "echo stderr-github-token stderr-llm-token http://stderr-user:stderr-password@127.0.0.1:7890 1>&2& exit 7",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        let mut seen = Vec::new();
+        let mut progress = |text: String| seen.push(text);
+        let error = run_streaming_process(&mut cmd, "zh", &mut progress, None, &network)
+            .await
+            .unwrap_err()
+            .to_string();
+        for output in seen.into_iter().chain([error]) {
+            for secret in [
+                "stderr-github-token",
+                "stderr-llm-token",
+                "stderr-user",
+                "stderr-password",
+            ] {
+                assert!(!output.contains(secret), "{output}");
+            }
+            assert!(output.contains("[redacted]"), "{output}");
+        }
     }
 
     #[cfg(windows)]
@@ -1085,11 +2045,61 @@ mod tests {
         });
         let started = std::time::Instant::now();
         let mut progress = |_| {};
-        let err = run_streaming_process(&mut cmd, "zh", &mut progress, Some(cancel))
+        let err = run_streaming_process(
+            &mut cmd,
+            "zh",
+            &mut progress,
+            Some(cancel),
+            &GitNetwork::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(err.to_string().contains("取消"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn git_process_cancel_kills_child_promptly() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+        let flag = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let error = run_git_process(&mut cmd, Some(&cancel), "zh")
             .await
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(err.to_string().contains("取消"));
+        assert!(error.to_string().contains("取消"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_drops_inflight_network_future() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let error = wait_cancellable(std::future::pending::<Result<()>>(), Some(&cancel), "zh")
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(error.to_string().contains("取消"));
+    }
+
+    fn set_test_mtime(path: &Path, modified: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
     }
 
     fn test_git(cwd: &Path, args: &[&str]) -> String {
@@ -1119,24 +2129,19 @@ mod tests {
         }
     }
 
-    fn assert_shared_mirrors(snapshot: &OcrGitSnapshot, root: &Path, urls: &[&str]) {
-        let expected = urls
-            .iter()
-            .map(|url| git_path(&git_mirror(root, url).path.join("objects")))
-            .collect::<Vec<_>>();
-        let alternates =
-            std::fs::read_to_string(snapshot.path().join(".git/objects/info/alternates")).unwrap();
+    fn assert_bare_context(snapshot: &OcrGitSnapshot, root: &Path, base_url: &str) {
+        let mirror = git_mirror(root, base_url);
+        assert!(snapshot.path().join(".git").is_file());
         assert_eq!(
-            alternates.lines().collect::<Vec<_>>(),
-            expected.iter().map(String::as_str).collect::<Vec<_>>()
+            std::fs::read_to_string(snapshot.path().join(".git")).unwrap(),
+            format!("gitdir: {}\n", git_path(&mirror.path))
         );
-        assert_eq!(
-            std::fs::read_dir(snapshot.path().join(".git/objects/pack"))
-                .unwrap()
-                .count(),
-            0,
-            "工作树不应复制 mirror 的 pack 对象"
-        );
+        assert!(snapshot.context_root().join("context.json").is_file());
+        assert!(!snapshot.context_root().join("worktree").exists());
+        assert!(!snapshot.path().join("src").exists());
+        assert!(!snapshot.path().join("objects").exists());
+        assert!(!snapshot.path().join("objects/info/alternates").exists());
+        assert!(!snapshot.path().join("objects/pack").exists());
         assert_eq!(
             test_git(snapshot.path(), &["rev-parse", "--is-shallow-repository"]),
             "false"
@@ -1144,7 +2149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_is_a_complete_persistent_range_worktree() {
+    async fn snapshot_is_a_lightweight_bare_context() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1222,9 +2227,11 @@ mod tests {
             "head": {"sha": head_sha, "repo": {"full_name": head_url}},
         });
         let workspace_root = root.join("workspaces");
+        let cfg = Config::default();
         let gh = GitHub::new(None, "").unwrap();
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new";
         let snapshot = build_ocr_git_snapshot(
+            &cfg,
             &gh,
             "owner/repo",
             &meta,
@@ -1236,34 +2243,78 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(snapshot.path().join("src/unchanged.rs").is_file());
-        assert!(snapshot.path().join("src/lib.rs").is_file());
-        assert_eq!(test_git(snapshot.path(), &["rev-parse", "HEAD"]), head_sha);
+        assert_bare_context(&snapshot, &workspace_root, &base_url);
+        assert_eq!(snapshot.repo(), "owner/repo");
+        assert_eq!(snapshot.number(), 7);
+        assert_eq!(snapshot.base_repo(), base_url);
         assert_eq!(
             test_git(
                 snapshot.path(),
-                &["diff", "--name-only", "refs/heads/base", "refs/heads/head"]
+                &["show", &format!("{head_sha}:src/unchanged.rs")]
+            ),
+            "fn untouched() { 42 }"
+        );
+        assert_eq!(
+            test_git(
+                snapshot.path(),
+                &["show", &format!("{head_sha}:src/lib.rs")]
+            ),
+            "fn changed() { 2 }"
+        );
+        assert_eq!(
+            test_git(
+                snapshot.path(),
+                &["diff", "--name-only", &base_sha, &head_sha]
             ),
             "src/lib.rs"
         );
-        assert_shared_mirrors(&snapshot, &workspace_root, &[&base_url, &head_url]);
+        assert!(
+            test_git(
+                snapshot.path(),
+                &["grep", "untouched", &head_sha, "--", "src/unchanged.rs"]
+            )
+            .contains("fn untouched() { 42 }")
+        );
+        assert_eq!(
+            test_git(snapshot.path(), &["merge-base", &base_sha, &head_sha]),
+            base_sha
+        );
         assert_eq!(
             test_git(snapshot.path(), &["remote", "get-url", "origin"]),
             base_url
         );
-        for (url, sha) in [(&base_url, &base_sha), (&head_url, &head_sha)] {
-            let mirror = git_mirror(&workspace_root, url);
+        assert_eq!(
+            test_git(snapshot.path(), &["config", "remote.pr-desk-pr-7.fetch"]),
+            "+refs/pull/7/head:refs/remotes/pr-desk-pr-7/head"
+        );
+        let mirror = git_mirror(&workspace_root, &base_url);
+        for sha in [&base_sha, &head_sha] {
             let reference = format!("refs/pr-desk/{sha}");
             assert_eq!(test_git(&mirror.path, &["rev-parse", &reference]), *sha);
         }
-        test_git(
-            snapshot.path(),
-            &["symbolic-ref", "HEAD", "refs/heads/pr-desk"],
-        );
+        assert!(!git_mirror(&workspace_root, &head_url).path.exists());
+        for reference in ["refs/heads/base", "refs/heads/head"] {
+            assert!(
+                git_output(
+                    &mirror.path,
+                    &["rev-parse", reference],
+                    None,
+                    "zh",
+                    &GitNetwork::default(),
+                )
+                .await
+                .is_err()
+            );
+        }
         let snapshot_path = snapshot.path().to_path_buf();
         drop(snapshot);
 
+        let legacy_worktree = snapshot_path.parent().unwrap().join("worktree");
+        std::fs::create_dir_all(&legacy_worktree).unwrap();
+        std::fs::write(legacy_worktree.join("uncommitted.txt"), "keep me\n").unwrap();
+        std::fs::remove_file(snapshot_path.parent().unwrap().join("context.json")).unwrap();
         let persistent = build_ocr_git_snapshot(
+            &cfg,
             &gh,
             "owner/repo",
             &meta,
@@ -1276,12 +2327,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(persistent.path(), snapshot_path);
+        assert_eq!(
+            std::fs::read_to_string(legacy_worktree.join("uncommitted.txt")).unwrap(),
+            "keep me\n"
+        );
         drop(persistent);
 
         let same_repo_root = root.join("same-repo-workspaces");
         let mut same_repo_meta = meta.clone();
         same_repo_meta["head"]["repo"]["full_name"] = serde_json::Value::String(base_url.clone());
         let same_repo_snapshot = build_ocr_git_snapshot(
+            &cfg,
             &gh,
             "owner/repo",
             &same_repo_meta,
@@ -1293,13 +2349,19 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_bare_context(&same_repo_snapshot, &same_repo_root, &base_url);
         assert_eq!(
-            test_git(same_repo_snapshot.path(), &["rev-parse", "HEAD"]),
-            head_sha
+            test_git(
+                same_repo_snapshot.path(),
+                &["show", &format!("{head_sha}:src/lib.rs")]
+            ),
+            "fn changed() { 2 }"
         );
-        assert_shared_mirrors(&same_repo_snapshot, &same_repo_root, &[&base_url]);
         assert_eq!(
-            test_git(same_repo_snapshot.path(), &["merge-base", "base", "head"]),
+            test_git(
+                same_repo_snapshot.path(),
+                &["merge-base", &base_sha, &head_sha]
+            ),
             base_sha
         );
         drop(same_repo_snapshot);
@@ -1313,6 +2375,7 @@ mod tests {
         let mut second_progress = |_| {};
         let (first, second) = tokio::join!(
             build_ocr_git_snapshot(
+                &cfg,
                 &gh,
                 "owner/repo",
                 &first_meta,
@@ -1323,6 +2386,7 @@ mod tests {
                 None,
             ),
             build_ocr_git_snapshot(
+                &cfg,
                 &gh,
                 "owner/repo",
                 &second_meta,
@@ -1336,16 +2400,82 @@ mod tests {
         let first = first.unwrap();
         let second = second.unwrap();
         assert_ne!(first.path(), second.path());
-        assert_shared_mirrors(&first, &concurrent_root, &[&base_url, &head_url]);
-        assert_shared_mirrors(&second, &concurrent_root, &[&base_url, &head_url]);
+        assert_ne!(first.context_root(), second.context_root());
+        assert_bare_context(&first, &concurrent_root, &base_url);
+        assert_bare_context(&second, &concurrent_root, &base_url);
+        std::fs::write(first.path().join("pr-body.md"), "first").unwrap();
+        std::fs::write(second.path().join("pr-body.md"), "second").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(first.path().join("pr-body.md")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.path().join("pr-body.md")).unwrap(),
+            "second"
+        );
+        let shared_mirror = git_mirror(&concurrent_root, &base_url);
+        assert_eq!(
+            test_git(
+                &shared_mirror.path,
+                &["config", "remote.pr-desk-pr-9.fetch"]
+            ),
+            "+refs/pull/9/head:refs/remotes/pr-desk-pr-9/head"
+        );
+        assert_eq!(
+            test_git(
+                &shared_mirror.path,
+                &["config", "remote.pr-desk-pr-10.fetch"]
+            ),
+            "+refs/pull/10/head:refs/remotes/pr-desk-pr-10/head"
+        );
         drop(first);
         drop(second);
+
+        let same_context_root = root.join("same-context-workspaces");
+        let mut same_first_progress = |_| {};
+        let mut same_second_progress = |_| {};
+        let (same_first, same_second) = tokio::join!(
+            build_ocr_git_snapshot(
+                &cfg,
+                &gh,
+                "owner/repo",
+                &meta,
+                diff,
+                &same_context_root,
+                &mut same_first_progress,
+                "zh",
+                None,
+            ),
+            build_ocr_git_snapshot(
+                &cfg,
+                &gh,
+                "owner/repo",
+                &meta,
+                diff,
+                &same_context_root,
+                &mut same_second_progress,
+                "zh",
+                None,
+            )
+        );
+        let same_first = same_first.unwrap();
+        let same_second = same_second.unwrap();
+        assert_eq!(same_first.path(), same_second.path());
+        assert_bare_context(&same_first, &same_context_root, &base_url);
+        assert!(same_first.context_root().join("context.json").is_file());
+        for entry in std::fs::read_dir(same_first.context_root()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".part-"), "残留原子写临时文件：{name}");
+        }
+        drop(same_first);
+        drop(same_second);
 
         std::fs::remove_dir_all(root.join("base.git")).unwrap();
         std::fs::remove_dir_all(root.join("fork.git")).unwrap();
         let mut offline_meta = meta.clone();
         offline_meta["number"] = serde_json::json!(11);
         let offline = build_ocr_git_snapshot(
+            &cfg,
             &gh,
             "owner/repo",
             &offline_meta,
@@ -1358,25 +2488,18 @@ mod tests {
         .await
         .unwrap();
         assert_ne!(offline.path(), snapshot_path);
-        assert_shared_mirrors(&offline, &workspace_root, &[&base_url, &head_url]);
         assert_eq!(
-            test_git(offline.path(), &["merge-base", "base", "head"]),
+            test_git(
+                offline.path(),
+                &["show", &format!("{head_sha}:src/unchanged.rs")]
+            ),
+            "fn untouched() { 42 }"
+        );
+        assert_eq!(
+            test_git(offline.path(), &["merge-base", &base_sha, &head_sha]),
             base_sha
         );
-        std::fs::write(snapshot_path.join("src/lib.rs"), "first worktree\n").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(offline.path().join("src/lib.rs"))
-                .unwrap()
-                .replace("\r\n", "\n"),
-            "fn changed() { 2 }\n"
-        );
-        std::fs::write(offline.path().join("src/unchanged.rs"), "second worktree\n").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(snapshot_path.join("src/unchanged.rs"))
-                .unwrap()
-                .replace("\r\n", "\n"),
-            "fn untouched() { 42 }\n"
-        );
+        assert!(!offline.context_root().join("worktree").exists());
         drop(offline);
 
         let invalid_root = root.join("invalid");
@@ -1384,6 +2507,7 @@ mod tests {
         std::fs::create_dir_all(&invalid_root).unwrap();
         std::fs::write(&invalid_path, b"not a directory").unwrap();
         let error = build_ocr_git_snapshot(
+            &cfg,
             &gh,
             "owner/repo",
             &meta,
@@ -1407,6 +2531,127 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert!(backups[0].is_file());
         assert!(!invalid_path.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn review_worktree_cleans_up_on_success_and_failure() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-review-worktree-test-{}-{unique}",
+            std::process::id()
+        ));
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        test_git(&seed, &["init", "--quiet"]);
+        std::fs::write(seed.join("file.txt"), "review me\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-m",
+                "head",
+            ],
+        );
+        let head_sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        let mirror = git_mirror(&root, &test_file_url(&seed));
+        let mirror_parent = mirror.path.parent().unwrap();
+        std::fs::create_dir_all(mirror_parent).unwrap();
+        test_git(
+            mirror_parent,
+            &["init", "--quiet", "--bare", &git_path(&mirror.path)],
+        );
+        test_git(
+            &mirror.path,
+            &["fetch", "--quiet", &git_path(&seed), &head_sha],
+        );
+        let repository = root.join("context/repository");
+        write_repository_gitdir(&repository, &mirror.path).unwrap();
+        let snapshot = OcrGitSnapshot {
+            path: repository,
+            mirror_path: mirror.path.clone(),
+            repo: "owner/repo".into(),
+            number: 1,
+            base_repo: test_file_url(&seed),
+            base_sha: head_sha.clone(),
+            head_sha: head_sha.clone(),
+        };
+        let (temporary_path, first_result_path) = {
+            let review = ReviewWorktree::create(&snapshot, None, "zh").await.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(review.path().join("file.txt"))
+                    .unwrap()
+                    .replace("\r\n", "\n"),
+                "review me\n"
+            );
+            assert!(review.path().join(".git").is_file());
+            assert_eq!(review.result_path(), review.path().join("result.json"));
+            (
+                review.path().to_path_buf(),
+                review.result_path().to_path_buf(),
+            )
+        };
+        assert!(!temporary_path.exists());
+        assert!(snapshot.path().is_dir());
+        assert!(!snapshot.path().join("file.txt").exists());
+
+        let shared_stale_result = snapshot.context_root().join("result.json");
+        std::fs::write(
+            &shared_stale_result,
+            r#"{"status":"complete","comments":[]}"#,
+        )
+        .unwrap();
+        let second_review = ReviewWorktree::create(&snapshot, None, "zh").await.unwrap();
+        assert_ne!(second_review.result_path(), first_result_path);
+        assert_ne!(second_review.result_path(), shared_stale_result);
+        std::fs::write(second_review.result_path(), "current run").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(second_review.result_path()).unwrap(),
+            "current run"
+        );
+        let second_path = second_review.path().to_path_buf();
+        drop(second_review);
+        assert!(!second_path.exists());
+
+        let agent_path = create_agent_worktree(&snapshot, None, "zh").await.unwrap();
+        assert!(agent_path.join("file.txt").is_file());
+        assert!(agent_path.join(".git").is_file());
+        assert!(agent_path.exists());
+        std::fs::remove_dir_all(&agent_path).unwrap();
+
+        let invalid_snapshot = OcrGitSnapshot {
+            path: snapshot.path.clone(),
+            mirror_path: snapshot.mirror_path.clone(),
+            repo: snapshot.repo.clone(),
+            number: snapshot.number,
+            base_repo: snapshot.base_repo.clone(),
+            base_sha: head_sha,
+            head_sha: "0000000000000000000000000000000000000000".into(),
+        };
+        assert!(
+            ReviewWorktree::create(&invalid_snapshot, None, "zh")
+                .await
+                .is_err()
+        );
+        let temporary_directories = std::fs::read_dir(snapshot.context_root())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("review-worktree-"))
+            })
+            .collect::<Vec<_>>();
+        assert!(temporary_directories.is_empty());
+        assert!(snapshot.path().is_dir());
         let _ = std::fs::remove_dir_all(root);
     }
 }

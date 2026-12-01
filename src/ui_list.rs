@@ -14,14 +14,28 @@ pub fn search_id() -> egui::Id {
     egui::Id::unique("search-box")
 }
 
+fn high_score_label() -> String {
+    format!("★≥{:.0}", pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD)
+}
+
+fn high_score_tooltip(lang: &str) -> String {
+    let threshold = format!("{:.1}", pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD);
+    trf(lang, "high_score_tooltip", &[&threshold])
+}
+
 // ── 顶栏 ──
 
 pub fn top_bar(app: &mut EguiApp, ui: &mut Ui) {
     egui::Panel::top("top_bar").show(ui, |ui| {
         ui.horizontal(|ui| {
-            let (lang, refreshing, syncing) = {
+            let (lang, refreshing, syncing, assigned_syncing) = {
                 let a = app.app.lock_recover();
-                (a.cfg.language.clone(), a.gh_refreshing, a.sync_inflight)
+                (
+                    a.cfg.language.clone(),
+                    a.gh_refreshing,
+                    a.sync_inflight,
+                    a.assigned_sync_inflight,
+                )
             };
             // 刷新：连点去重——一轮刷新在途时忽略后续点击（避免排队跑 N 轮全量拉取）
             if ui
@@ -44,6 +58,27 @@ pub fn top_bar(app: &mut EguiApp, ui: &mut Ui) {
                 }
             }
             if refreshing {
+                ui.add(egui::Spinner::new());
+            }
+            if ui
+                .button(tr(&lang, "tb_sync_assigned"))
+                .on_hover_text(tr(&lang, "sync_assigned_tooltip"))
+                .clicked()
+            {
+                let send = {
+                    let mut a = app.app.lock_recover();
+                    if a.assigned_sync_inflight {
+                        false
+                    } else {
+                        a.assigned_sync_inflight = true;
+                        true
+                    }
+                };
+                if send {
+                    let _ = app.cmd_tx.send(Cmd::SyncAssigned);
+                }
+            }
+            if assigned_syncing {
                 ui.add(egui::Spinner::new());
             }
             // 同步：同刷新（连点去重）
@@ -141,16 +176,20 @@ pub fn top_bar(app: &mut EguiApp, ui: &mut Ui) {
                 .response
                 .on_hover_text(tr(&lang, "source_switcher_tooltip"));
             ui.separator();
-            // 高分快筛开关（只看评分 ≥8.0 的 PR）
+            // 高分快筛的阈值与 reviewer 的结果标记共用同一规格。
             let mut hs = app.app.lock_recover().min_score > 0.0;
             if ui
-                .toggle_value(&mut hs, RichText::new("★≥8").size(11.0))
-                .on_hover_text(tr(&lang, "high_score_tooltip"))
+                .toggle_value(&mut hs, RichText::new(high_score_label()).size(11.0))
+                .on_hover_text(high_score_tooltip(&lang))
                 .changed()
             {
                 {
                     let mut a = app.app.lock_recover();
-                    a.min_score = if hs { 8.0 } else { 0.0 };
+                    a.min_score = if hs {
+                        pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD as f32
+                    } else {
+                        0.0
+                    };
                     recompute_flat(&mut a);
                 }
             }
@@ -214,29 +253,38 @@ pub fn status_bar(app: &EguiApp, ui: &mut Ui) {
 
 // ── 多选操作条 ──
 
+fn summarize_targets(
+    rows: &[serde_json::Value],
+    targets: &[(String, i64)],
+) -> (usize, bool, bool, bool) {
+    let n = targets.len();
+    let row = |repo: &str, number: i64| {
+        rows.iter().find(|row| {
+            row["repo"].as_str() == Some(repo) && row["number"].as_i64() == Some(number)
+        })
+    };
+    let field_all = |field: &str| {
+        n > 0
+            && targets.iter().all(|(repo, number)| {
+                row(repo, *number).is_some_and(|row| row[field].as_i64() == Some(1))
+            })
+    };
+    let all_rejected = n > 0
+        && targets.iter().all(|(repo, number)| {
+            row(repo, *number).is_some_and(|row| row["status"].as_str() == Some("rejected"))
+        });
+    (n, field_all("pinned"), field_all("on_board"), all_rejected)
+}
+
+fn target_summary(a: &App) -> (usize, bool, bool, bool) {
+    summarize_targets(&a.rows, &effective_targets(a))
+}
+
 pub fn selection_bar(app: &mut EguiApp, ui: &mut Ui) {
-    // 可见性 = 「存在选中」：多选集合非空，或普通左键单选（主选中行）——单选也出操作条，
-    // 操作目标走 effective_targets（集合空时回退主选中行），详情面板开关不影响。
+    // 操作条和右键菜单共用 effective_targets 摘要，单选回退与多选的计数/三态一致。
     let (n, all_pinned, all_on_board, all_rejected) = {
         let a = app.app.lock_recover();
-        let (n, p, b, r) = selection_summary(&a);
-        if n > 0 {
-            (n, p, b, r)
-        } else if let Some((repo, num)) = &a.selected {
-            // 单选：三态标志从该行现读（决定 Pin/看板/跳过按钮的开关文案）
-            let (p, b, r) = find_row(&a, repo, *num)
-                .map(|i| {
-                    (
-                        a.rows[i]["pinned"].as_i64() == Some(1),
-                        a.rows[i]["on_board"].as_i64() == Some(1),
-                        a.rows[i]["status"].as_str() == Some("rejected"),
-                    )
-                })
-                .unwrap_or((false, false, false));
-            (1, p, b, r)
-        } else {
-            (0, p, b, r)
-        }
+        target_summary(&a)
     };
     if n == 0 {
         return;
@@ -386,19 +434,22 @@ struct RowData {
     key: (String, i64),
     title: String,
     author: String,
+    assignees: Vec<String>,
     turn: String,
     review: String,
     ci: String,
     size: String,
     adds: i64,
     dels: i64,
-    score: f64,
+    importance: Option<f64>,
+    score: Option<f64>,
     age: String,
     activity: String,
     orgs: Vec<String>,
     priority: i64,
     pinned: bool,
     on_board: bool,
+    rejected: bool,
 }
 
 fn row_data(a: &App, idx: usize) -> RowData {
@@ -410,19 +461,22 @@ fn row_data(a: &App, idx: usize) -> RowData {
         ),
         title: r["title"].as_str().unwrap_or("").to_string(),
         author: r["author"].as_str().unwrap_or("").to_string(),
+        assignees: assignees(r),
         turn: r["turn"].as_str().unwrap_or("").to_string(),
         review: r["review_decision"].as_str().unwrap_or("").to_string(),
         ci: r["ci_status"].as_str().unwrap_or("").to_string(),
         size: r["size_label"].as_str().unwrap_or("").to_string(),
         adds: r["additions"].as_i64().unwrap_or(0),
         dels: r["deletions"].as_i64().unwrap_or(0),
-        score: r["score"].as_f64().unwrap_or(0.0),
+        importance: r["importance_score"].as_f64(),
+        score: r["score"].as_f64(),
         age: rel_time(r["updated_at"].as_str().unwrap_or("")),
         activity: activity_text(r, &a.cfg.language),
         orgs: author_orgs(r),
         priority: r["priority"].as_i64().unwrap_or(0),
         pinned: r["pinned"].as_i64() == Some(1),
         on_board: r["on_board"].as_i64() == Some(1),
+        rejected: r["status"].as_str() == Some("rejected"),
     }
 }
 
@@ -475,6 +529,13 @@ pub const COL_SPECS: &[ColSpec] = &[
         flex: false,
     },
     ColSpec {
+        id: "assignees",
+        label: "col_assignees",
+        def_w: 110.0,
+        min_w: 60.0,
+        flex: false,
+    },
+    ColSpec {
         id: "turn",
         label: "col_turn",
         def_w: 38.0,
@@ -510,8 +571,15 @@ pub const COL_SPECS: &[ColSpec] = &[
         flex: false,
     },
     ColSpec {
+        id: "importance",
+        label: "col_importance",
+        def_w: 44.0,
+        min_w: 32.0,
+        flex: false,
+    },
+    ColSpec {
         id: "score",
-        label: "★",
+        label: "col_quality",
         def_w: 40.0,
         min_w: 32.0,
         flex: false,
@@ -535,9 +603,8 @@ pub fn default_col_widths() -> Vec<f32> {
 
 fn col_label<'a>(key: &'a str, lang: &str) -> &'a str {
     match key {
-        "col_title" | "col_author" | "col_turn" | "col_review" | "col_size" | "col_updated" => {
-            tr(lang, key)
-        }
+        "col_title" | "col_author" | "col_assignees" | "col_turn" | "col_review" | "col_size"
+        | "col_importance" | "col_quality" | "col_updated" => tr(lang, key),
         other => other,
     }
 }
@@ -972,8 +1039,14 @@ fn header_row(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
         let dragging = app
             .header_drag_at
             .is_some_and(|t| t.elapsed().as_millis() < 300);
-        if resp.clicked() && !dragging {
-            app.header_clicked(c.id);
+        if resp.clicked()
+            && !dragging
+            && let Some(spec) = pr_desk_rs::col_sort_spec(c.id)
+        {
+            let mut a = app.app.lock_recover();
+            a.sort_asc = pr_desk_rs::next_sort_direction(&a.sort_col, a.sort_asc, spec);
+            a.sort_col = c.id.to_string();
+            recompute_flat(&mut a);
         }
         // 把手专属区 + 常驻分隔线 + grip（最后一列无把手；弹性列的把手拖动调整右侧固定列宽）
         if !is_last {
@@ -1032,6 +1105,34 @@ fn header_row(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
             );
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum RowQuickAction {
+    Open,
+    Pin,
+    Board,
+    Reject,
+}
+
+fn row_toggle_tooltips(pinned: bool, on_board: bool, rejected: bool) -> [&'static str; 3] {
+    [
+        if pinned { "ctx_unpin" } else { "tip_pin" },
+        if on_board {
+            "ctx_remove_board"
+        } else {
+            "detail_add_board"
+        },
+        if rejected {
+            "ctx_restore"
+        } else {
+            "tip_reject"
+        },
+    ]
+}
+
+fn quality_score_text(score: f64) -> String {
+    format!("{score:.1}")
 }
 
 fn pr_row(
@@ -1274,9 +1375,19 @@ fn pr_row(
             resp.on_hover_text(row.orgs.join(", "));
         }
     }
+    if !row.assignees.is_empty() {
+        let c = cell(4);
+        paint_cell(ui, c, &row.assignees.join(", "), small.clone(), weak);
+        ui.interact(
+            c,
+            egui::Id::unique(("assignees", row.key.clone())),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(row.assignees.join(", "));
+    }
     // Turn 列：药丸徽章（painter 圆角矩形 + 文字，me=淡蓝/them=灰）
     {
-        let c = cell(4);
+        let c = cell(5);
         let (label, bg, fg) = match row.turn.as_str() {
             "me" => (
                 tr(lang, "turn_me"),
@@ -1308,7 +1419,7 @@ fn pr_row(
     }
     // Rev 列：painter 矢量语义图标（旧版是 SVG；文字徽章会让列宽被顶开）
     {
-        let c = cell(5);
+        let c = cell(6);
         paint_rev_icon(ui, c, &row.review, dark);
         if row.review.is_empty() && !row.activity.is_empty() {
             paint_cell(ui, c, &row.activity, small.clone(), weak);
@@ -1316,21 +1427,21 @@ fn pr_row(
     }
     // CI 圆点
     if !row.ci.is_empty() {
-        let c = cell(6);
+        let c = cell(7);
         ui.painter().circle_filled(
             egui::pos2(icon_center_x(c), c.center().y),
             3.5,
             ui_detail::ci_color(&row.ci),
         );
     }
-    paint_size_badge(ui, cell(7), &row.size, small.clone(), weak, dark);
-    paint_diff_count(ui, cell(8), row.adds, row.dels, small.clone(), weak, dark);
-    // ★ 评分列：列内居中（图标列语义）
-    if row.score > 0.0 {
-        let c = cell(9);
+    paint_size_badge(ui, cell(8), &row.size, small.clone(), weak, dark);
+    paint_diff_count(ui, cell(9), row.adds, row.dels, small.clone(), weak, dark);
+    // 重要性评分列：NULL/缺失留空，0 分也正常显示
+    if let Some(importance) = row.importance {
+        let c = cell(10);
         let t = ellipsize(
             ui,
-            &format!("{:.1}", row.score),
+            &format!("{importance:.1}"),
             small.clone(),
             c.width() - 4.0,
         );
@@ -1339,10 +1450,27 @@ fn pr_row(
             Align2::CENTER_CENTER,
             t,
             small.clone(),
-            ui_detail::score_color(row.score, dark),
+            ui_detail::score_color(importance, dark),
         );
     }
-    paint_cell(ui, cell(10), &row.age, small.clone(), weak);
+    // 代码质量列：NULL/缺失留空，合法的 0 分正常显示。
+    if let Some(score) = row.score {
+        let c = cell(11);
+        let t = ellipsize(
+            ui,
+            &quality_score_text(score),
+            small.clone(),
+            c.width() - 4.0,
+        );
+        ui.painter().with_clip_rect(c).text(
+            egui::pos2(icon_center_x(c), c.center().y),
+            Align2::CENTER_CENTER,
+            t,
+            small.clone(),
+            ui_detail::score_color(score, dark),
+        );
+    }
+    paint_cell(ui, cell(12), &row.age, small.clone(), weak);
 
     // 点击（带修饰键语义）
     if resp.clicked() {
@@ -1357,13 +1485,15 @@ fn pr_row(
         let btn = 20.0f32;
         let y = rect.center().y;
         let mut bx = rect.right() - 4.0 - btn;
-        let items: [(&str, &str); 4] = [
-            ("↗", "inbox_open_browser"),
-            ("P", "tip_pin"),
-            ("+", "detail_add_board"),
-            ("×", "tip_reject"),
+        let [pin_tip, board_tip, reject_tip] =
+            row_toggle_tooltips(row.pinned, row.on_board, row.rejected);
+        let items = [
+            ("↗", "inbox_open_browser", RowQuickAction::Open),
+            ("P", pin_tip, RowQuickAction::Pin),
+            ("+", board_tip, RowQuickAction::Board),
+            ("×", reject_tip, RowQuickAction::Reject),
         ];
-        for (glyph, tip) in items {
+        for (glyph, tip, action) in items {
             let br =
                 egui::Rect::from_center_size(egui::pos2(bx + btn / 2.0, y), egui::vec2(btn, btn));
             let r = ui.interact(
@@ -1388,25 +1518,14 @@ fn pr_row(
             r.clone().on_hover_text(tr(lang, tip));
             if r.clicked() {
                 let key = row.key.clone();
-                match tip {
-                    "inbox_open_browser" => worker::open_pr_url(&app.app, &key.0, &key.1),
-                    "tip_pin" => worker::toggle_field(&app.app, &key.0, key.1, "pinned"),
-                    "detail_add_board" => worker::toggle_field(&app.app, &key.0, key.1, "on_board"),
-                    _ => {
-                        // 跳过/恢复：当前 rejected → pending，否则 → rejected
-                        let cur = {
-                            let a = app.app.lock_recover();
-                            find_row(&a, &key.0, key.1)
-                                .and_then(|idx| {
-                                    a.rows[idx]["status"].as_str().map(|s| s.to_string())
-                                })
-                                .unwrap_or_else(|| "pending".into())
-                        };
-                        let to = if cur == "rejected" {
-                            "pending"
-                        } else {
-                            "rejected"
-                        };
+                match action {
+                    RowQuickAction::Open => worker::open_pr_url(&app.app, &key.0, &key.1),
+                    RowQuickAction::Pin => worker::toggle_field(&app.app, &key.0, key.1, "pinned"),
+                    RowQuickAction::Board => {
+                        worker::toggle_field(&app.app, &key.0, key.1, "on_board")
+                    }
+                    RowQuickAction::Reject => {
+                        let to = if row.rejected { "pending" } else { "rejected" };
                         worker::local_update(&app.app, &key.0, key.1, "status", to);
                     }
                 }
@@ -1414,15 +1533,16 @@ fn pr_row(
             bx -= btn + 2.0;
         }
     }
-    // 右键菜单
+    // 先固定右键目标，再构造菜单：已选行保留多选，未选行切换为单选。
     resp.context_menu(|ui| {
+        app.row_context(row.key.clone());
         context_menu(app, ui, lang);
     });
 }
 fn context_menu(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
     let (n, all_pinned, all_on_board, all_rejected) = {
         let a = app.app.lock_recover();
-        selection_summary(&a)
+        target_summary(&a)
     };
     if n <= 1
         && ui
@@ -1664,6 +1784,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn assignees_and_importance_columns_match_merged_layout() {
+        assert_eq!(COL_SPECS[4].id, "assignees");
+        assert_eq!(COL_SPECS[4].label, "col_assignees");
+        assert_eq!(COL_SPECS[10].id, "importance");
+        assert_eq!(COL_SPECS[10].label, "col_importance");
+        assert_eq!(COL_SPECS[11].id, "score");
+        assert_eq!(COL_SPECS[11].label, "col_quality");
+        assert_eq!(COL_SPECS[12].id, "upd");
+        let widths = default_col_widths();
+        assert_eq!(widths.len(), COL_SPECS.len());
+        assert_eq!(widths[4], COL_SPECS[4].def_w);
+        assert_eq!(widths[10], COL_SPECS[10].def_w);
+        assert_eq!(widths[11], COL_SPECS[11].def_w);
+        assert_eq!(widths[12], COL_SPECS[12].def_w);
+    }
+
+    #[test]
+    fn sort_specs_cover_columns_and_assignees_start_ascending() {
+        for col in COL_SPECS {
+            assert!(
+                pr_desk_rs::col_sort_spec(col.id).is_some(),
+                "缺少 {} 的排序规格",
+                col.id
+            );
+        }
+        let assignees = pr_desk_rs::col_sort_spec("assignees").unwrap();
+        assert!(assignees.default_asc);
+        assert!(pr_desk_rs::next_sort_direction("upd", false, assignees));
+        assert!(!pr_desk_rs::next_sort_direction(
+            "assignees",
+            true,
+            assignees
+        ));
+        assert!(pr_desk_rs::next_sort_direction(
+            "assignees",
+            false,
+            assignees
+        ));
+    }
+
+    #[test]
+    fn quality_zero_is_rendered_and_high_score_text_uses_shared_threshold() {
+        assert_eq!(quality_score_text(0.0), "0.0");
+        let threshold = pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD;
+        assert_eq!(high_score_label(), format!("★≥{threshold:.0}"));
+        for lang in ["zh", "en"] {
+            let tooltip = high_score_tooltip(lang);
+            assert!(tooltip.contains(&format!("≥{threshold:.1}")), "{tooltip}");
+            assert!(!tooltip.contains("{0}"), "{tooltip}");
+        }
+    }
+
+    #[test]
+    fn row_tooltips_describe_reverse_actions() {
+        assert_eq!(
+            row_toggle_tooltips(false, false, false),
+            ["tip_pin", "detail_add_board", "tip_reject"]
+        );
+        assert_eq!(
+            row_toggle_tooltips(true, true, true),
+            ["ctx_unpin", "ctx_remove_board", "ctx_restore"]
+        );
+    }
+
+    #[test]
+    fn menu_summary_uses_the_same_single_and_multi_targets() {
+        let rows = vec![
+            serde_json::json!({"repo": "o/r", "number": 1, "pinned": 1, "on_board": 1, "status": "rejected"}),
+            serde_json::json!({"repo": "o/r", "number": 2, "pinned": 1, "on_board": 1, "status": "pending"}),
+        ];
+        let single = vec![("o/r".to_string(), 1)];
+        assert_eq!(summarize_targets(&rows, &single), (1, true, true, true));
+        let multi = vec![("o/r".to_string(), 1), ("o/r".to_string(), 2)];
+        assert_eq!(summarize_targets(&rows, &multi), (2, true, true, false));
+        assert_eq!(summarize_targets(&rows, &[]), (0, false, false, false));
+    }
+
+    #[test]
     fn header_zones_symmetric_and_disjoint() {
         // 中间列（两侧都有把手）：文字区左右各让 8px，把手区以边界为中心对称
         let cell = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(110.0, 22.0));
@@ -1700,29 +1898,29 @@ mod tests {
 
     #[test]
     fn pair_drag_compensates_clamps_and_reverses() {
-        // Rev|CI 边界（i=5）：拖左 = Rev 变窄、CI 变宽，总量不变，其余列不动
+        // Rev|CI 边界（i=6）：拖左 = Rev 变窄、CI 变宽，总量不变，其余列不动
         let mut w = default_col_widths();
         let before = w.clone();
-        let d = apply_pair_drag(&mut w, 5, -20.0);
+        let d = apply_pair_drag(&mut w, 6, -20.0);
         assert!((d - -20.0).abs() < 0.01);
-        assert!((w[5] - (before[5] - 20.0)).abs() < 0.01);
-        assert!((w[6] - (before[6] + 20.0)).abs() < 0.01);
+        assert!((w[6] - (before[6] - 20.0)).abs() < 0.01);
+        assert!((w[7] - (before[7] + 20.0)).abs() < 0.01);
         for (j, (&a, &b)) in w.iter().zip(&before).enumerate() {
-            if j != 5 && j != 6 {
+            if j != 6 && j != 7 {
                 assert!((a - b).abs() < 0.01, "列 {j} 不应变化");
             }
         }
         // 拖右过极限：CI 只能让出 28px（60→min 32），位移被钳，不穿透
-        let d = apply_pair_drag(&mut w, 5, 1000.0);
+        let d = apply_pair_drag(&mut w, 6, 1000.0);
         assert!((d - 28.0).abs() < 0.01);
-        assert!((w[6] - COL_SPECS[6].min_w).abs() < 0.01);
+        assert!((w[7] - COL_SPECS[7].min_w).abs() < 0.01);
         // 到极限后反向拖能拖回来（钳制区间按当前宽度重算，无卡死态）
-        let d = apply_pair_drag(&mut w, 5, -25.0);
+        let d = apply_pair_drag(&mut w, 6, -25.0);
         assert!((d - -25.0).abs() < 0.01);
-        assert!((w[6] - (COL_SPECS[6].min_w + 25.0)).abs() < 0.01);
+        assert!((w[7] - (COL_SPECS[7].min_w + 25.0)).abs() < 0.01);
         // 反向也钳本列 min_w
-        let d = apply_pair_drag(&mut w, 5, -1000.0);
-        assert!((w[5] - COL_SPECS[5].min_w).abs() < 0.01);
+        let d = apply_pair_drag(&mut w, 6, -1000.0);
+        assert!((w[6] - COL_SPECS[6].min_w).abs() < 0.01);
         assert!(d < 0.0 && d > -1000.0, "位移被钳制");
     }
 

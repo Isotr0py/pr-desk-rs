@@ -6,7 +6,10 @@ use std::time::Instant;
 
 use egui::RichText;
 
-use pr_desk_rs::config::Profile;
+use pr_desk_rs::config::{
+    DEFAULT_LLM_BASE_URL, POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, Profile, normalize_llm_base_url,
+    normalize_poll_interval_min,
+};
 use pr_desk_rs::i18n::{tr, trf};
 
 use crate::EguiApp;
@@ -28,8 +31,8 @@ pub fn open_settings(app: &mut EguiApp) {
     app.s_gh_token = cfg.github_token.clone().unwrap_or_default();
     app.s_proxy = cfg.proxy.clone();
     app.s_repos = cfg.repos.join("\n");
-    app.s_poll = cfg.poll_interval_min as i64;
-    app.s_llm_base = cfg.llm_base_url.clone();
+    app.s_poll = normalize_poll_interval_min(cfg.poll_interval_min) as i64;
+    app.s_llm_base = normalize_llm_base_url(&cfg.llm_base_url);
     app.s_llm_key = cfg.llm_api_key.clone().unwrap_or_default();
     app.s_llm_model = cfg.llm_model.clone();
     app.s_ocr_path = cfg.ocr_path.clone();
@@ -39,6 +42,10 @@ pub fn open_settings(app: &mut EguiApp) {
     app.s_agent_review_conc = cfg.agent_review_concurrency as i64;
     app.s_kimi_cli_path = cfg.kimi_cli_path.clone();
     app.s_kimi_workspace_root = cfg.kimi_workspace_root.clone();
+    app.s_web_bind = cfg.web_bind.clone();
+    app.s_web_port = cfg.web_port;
+    app.s_web_token = cfg.web_token.clone();
+    app.s_web_kimi = cfg.web_kimi_enabled;
     // 弹窗内联错误行清空（上一次失败的残留不带进本次会话）
     app.dialog_error.clear();
     // 自定义评审模板每次打开重读（可能被外部编辑过）：
@@ -66,7 +73,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty() && l.contains('/'))
         .collect();
-    let poll = app.s_poll.max(1) as u64;
+    let poll = normalize_poll_interval_min(app.s_poll);
     let review_concurrency = app.s_review_conc.clamp(1, 16) as u64;
     let ocr_path = app.s_ocr_path.trim();
     let proxy = app.s_proxy.trim().to_string();
@@ -78,6 +85,16 @@ fn save_settings(app: &mut EguiApp) -> bool {
     }
     // 服务器三字段按「正在编辑的档案」写回（local 档字段锁定，不读表单值）
     let edit_profile = app.settings_profile.clone();
+    if !matches!(edit_profile.as_str(), "local" | "default") {
+        if !pr_desk_rs::config::valid_profile_name(&edit_profile) {
+            dialog_err(app, tr(&lang, "profile_invalid_name").into());
+            return false;
+        }
+        if pr_desk_rs::config::is_reserved_profile_name(&edit_profile) {
+            dialog_err(app, trf(&lang, "profile_reserved", &[&edit_profile]));
+            return false;
+        }
+    }
     #[allow(clippy::type_complexity)]
     let (
         theme,
@@ -154,7 +171,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
         language,
         font_scale,
         renderer,
-        llm_base_url: app.s_llm_base.trim().to_string(),
+        llm_base_url: normalize_llm_base_url(&app.s_llm_base),
         llm_api_key: Some(app.s_llm_key.trim().to_string()).filter(|t| !t.is_empty()),
         llm_model: app.s_llm_model.trim().to_string(),
         ocr_path: if ocr_path.is_empty() {
@@ -175,6 +192,10 @@ fn save_settings(app: &mut EguiApp) -> bool {
             }
         },
         kimi_workspace_root: app.s_kimi_workspace_root.trim().to_string(),
+        web_bind: app.s_web_bind.trim().to_string(),
+        web_port: app.s_web_port,
+        web_token: app.s_web_token.trim().to_string(),
+        web_kimi_enabled: app.s_web_kimi,
         profiles,
         active_profile,
         window_width,
@@ -222,53 +243,45 @@ fn save_settings(app: &mut EguiApp) -> bool {
 }
 
 /// 新增自定义档案：校验名字（非空/字符合法/非保留/不重名）→ 复制 default 档配置入库 + save。
-pub(crate) fn profile_add(app: &mut EguiApp) {
+pub(crate) fn profile_add(app: &mut EguiApp) -> bool {
     let name = app.add_profile_name.trim().to_string();
     let lang = app.lang();
-    let prev = app.settings_profile.clone();
     {
         let mut a = app.app.lock_recover();
         if !pr_desk_rs::config::valid_profile_name(&name) {
             drop(a);
             dialog_err(app, tr(&lang, "profile_invalid_name").into());
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         if pr_desk_rs::config::is_reserved_profile_name(&name) {
             drop(a);
             dialog_err(app, trf(&lang, "profile_reserved", &[&name]));
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         if a.cfg.profiles.iter().any(|p| p.name == name) {
             drop(a);
             dialog_err(app, trf(&lang, "profile_exists", &[&name]));
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         // 以 default 档（顶层键）服务器配置为起点：用户通常只需改主机名
-        let (d_url, d_tok, d_key) = (
-            a.cfg.server_url.clone(),
-            a.cfg.sync_token.clone(),
-            a.cfg.astrbot_api_key.clone(),
-        );
+        let default = a.cfg.default_profile();
         a.cfg.profiles.push(Profile {
             name: name.clone(),
-            server_url: d_url,
-            sync_token: d_tok,
-            api_key: d_key,
+            server_url: default.server_url,
+            sync_token: default.sync_token,
+            api_key: default.api_key,
         });
         if let Err(e) = a.cfg.save(&app.cfg_path) {
             a.cfg.profiles.retain(|p| p.name != name);
             drop(a);
             dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         app.profile_names = a.cfg.profile_names();
     }
     app.dialog_error.clear(); // 成功：清掉之前的内联错误
     crate::worker::send_msg(Msg::Status(trf(&lang, "profile_added", &[&name])));
+    true
 }
 
 /// 删除自定义档案：只允许删非保留且非当前 active 的（db 文件保留，不删数据）。
@@ -319,6 +332,80 @@ fn settings_profile_focus(app: &mut EguiApp) {
     app.s_ak = ak;
 }
 
+fn start_web(app: &mut EguiApp) {
+    let lang = app.lang();
+    app.dialog_error.clear();
+    let bind_text = app.s_web_bind.trim().to_string();
+    let bind = match bind_text.parse::<std::net::IpAddr>() {
+        Ok(bind) if crate::web::valid_bind(bind) => bind,
+        _ => {
+            dialog_err(app, tr(&lang, "web_invalid_bind").into());
+            return;
+        }
+    };
+    let port = app.s_web_port;
+    if port == 0 {
+        dialog_err(app, tr(&lang, "web_invalid_port").into());
+        return;
+    }
+    let mut token = app.s_web_token.trim().to_string();
+    if token.is_empty() {
+        match crate::web::generate_token() {
+            Ok(generated) => token = generated,
+            Err(error) => {
+                dialog_err(app, trf(&lang, "web_error", &[&error.to_string()]));
+                return;
+            }
+        }
+    }
+    if crate::web::validate_token(&token).is_err() {
+        dialog_err(app, tr(&lang, "web_token_short").into());
+        return;
+    }
+    if let Some(server) = app.web_server.take() {
+        let _ = server.stop();
+    }
+    let server = match crate::web::start_embedded(
+        app.app.clone(),
+        app.cmd_tx.clone(),
+        bind,
+        port,
+        token.clone(),
+        app.s_web_kimi,
+    ) {
+        Ok(server) => server,
+        Err(error) => {
+            dialog_err(app, trf(&lang, "web_error", &[&error.to_string()]));
+            return;
+        }
+    };
+    let mut cfg = app.app.lock_recover().cfg.clone();
+    cfg.web_bind = bind_text.clone();
+    cfg.web_port = port;
+    cfg.web_token = token.clone();
+    cfg.web_kimi_enabled = app.s_web_kimi;
+    if let Err(error) = cfg.save(&app.cfg_path) {
+        let _ = server.stop();
+        dialog_err(app, trf(&lang, "cfg_save_failed", &[&error.to_string()]));
+        return;
+    }
+    app.app.lock_recover().cfg = cfg;
+    app.s_web_bind = bind_text;
+    app.s_web_token = token;
+    app.web_server = Some(server);
+    app.dialog_error.clear();
+}
+
+fn stop_web(app: &mut EguiApp) {
+    let lang = app.lang();
+    app.dialog_error.clear();
+    if let Some(server) = app.web_server.take()
+        && let Err(error) = server.stop()
+    {
+        dialog_err(app, trf(&lang, "web_stop_failed", &[&error.to_string()]));
+    }
+}
+
 pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
     if !app.settings_open {
         return;
@@ -342,12 +429,13 @@ pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
             .max_size(default_size);
     }
     window.show(ctx, |ui| {
-        // 功能分 tab：数据源 / 通用 / LLM 预评审
+        // 功能分 tab：数据源 / 通用 / LLM 预评审 / Web UI
         ui.horizontal(|ui| {
             for (i, t) in [
                 tr(&lang, "settings_tab_source"),
                 tr(&lang, "settings_tab_general"),
                 tr(&lang, "settings_tab_llm"),
+                tr(&lang, "settings_tab_web"),
             ]
             .iter()
             .enumerate()
@@ -364,7 +452,8 @@ pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
             .show(ui, |ui| match app.settings_tab {
                 0 => tab_source(app, ui, &lang),
                 1 => tab_general(app, ui, &lang),
-                _ => tab_llm(app, ui, &lang),
+                2 => tab_llm(app, ui, &lang),
+                _ => tab_web(app, ui, &lang),
             });
         // 弹窗内联错误行
         if !app.dialog_error.is_empty() {
@@ -446,9 +535,10 @@ fn tab_source(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
             {
                 if !app.add_profile_name.trim().is_empty() {
                     let name = app.add_profile_name.trim().to_string();
-                    profile_add(app);
-                    app.settings_profile = name;
-                    settings_profile_focus(app);
+                    if profile_add(app) {
+                        app.settings_profile = name;
+                        settings_profile_focus(app);
+                    }
                 }
                 app.add_profile_name.clear();
                 app.adding_profile = false;
@@ -633,7 +723,10 @@ fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
         );
     });
     field(ui, tr(lang, "settings_poll_interval"), |ui| {
-        ui.add(egui::DragValue::new(&mut app.s_poll).range(1..=120));
+        ui.add(
+            egui::DragValue::new(&mut app.s_poll)
+                .range(POLL_INTERVAL_MIN as i64..=POLL_INTERVAL_MAX as i64),
+        );
     });
     // 主题：四种风格；切换即时生效并持久化
     field(ui, tr(lang, "settings_theme"), |ui| {
@@ -684,6 +777,15 @@ fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     });
 }
 
+fn model_fetch_base(base: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        DEFAULT_LLM_BASE_URL.into()
+    } else {
+        base.into()
+    }
+}
+
 fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     field(ui, tr(lang, "settings_llm_base"), |ui| {
         ui.add(
@@ -709,7 +811,8 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
             );
             // 「获取」：用弹窗里正在编辑的 base/key 拉取（无需先保存）
             if ui.button(tr(lang, "settings_fetch_models")).clicked() {
-                let (base, key) = (app.s_llm_base.clone(), app.s_llm_key.clone());
+                let base = model_fetch_base(&app.s_llm_base);
+                let key = app.s_llm_key.clone();
                 let _ = app.cmd_tx.send(Cmd::FetchModels { base, key });
             }
         });
@@ -772,18 +875,23 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     });
     ui.weak(tr(lang, "settings_kimi_cli_hint"));
     field(ui, tr(lang, "settings_kimi_workspace_root"), |ui| {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.s_kimi_workspace_root)
-                    .hint_text(tr(lang, "settings_kimi_workspace_default"))
-                    .desired_width(f32::INFINITY),
-            );
-            if ui.button(tr(lang, "settings_browse")).clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
-            {
-                app.s_kimi_workspace_root = path.to_string_lossy().into_owned();
-            }
-        });
+        let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(
+            row_size,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui.button(tr(lang, "settings_browse")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                {
+                    app.s_kimi_workspace_root = path.to_string_lossy().into_owned();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.s_kimi_workspace_root)
+                        .hint_text(tr(lang, "settings_kimi_workspace_default"))
+                        .desired_width(f32::INFINITY),
+                );
+            },
+        );
     });
     ui.weak(tr(lang, "settings_kimi_workspace_hint"));
     ui.add_space(6.0);
@@ -796,6 +904,85 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
                 .desired_width(f32::INFINITY),
         );
     });
+}
+
+fn tab_web(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
+    let running = app
+        .web_server
+        .as_ref()
+        .is_some_and(|server| server.is_running());
+    let url = app.web_server.as_ref().map(|server| server.url());
+    let runtime_error = app.web_server.as_ref().and_then(|server| server.error());
+    ui.weak(tr(lang, "web_hint"));
+    ui.horizontal(|ui| {
+        ui.strong(tr(
+            lang,
+            if running {
+                "web_running"
+            } else {
+                "web_stopped"
+            },
+        ));
+        if running && let Some(url) = url {
+            ui.hyperlink(url);
+        }
+    });
+    if let Some(error) = runtime_error {
+        ui.colored_label(egui::Color32::from_rgb(209, 36, 47), error);
+    }
+    ui.add_enabled_ui(!running, |ui| {
+        field(ui, tr(lang, "web_bind"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.s_web_bind)
+                    .hint_text("127.0.0.1")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        field(ui, tr(lang, "web_port"), |ui| {
+            ui.add(egui::DragValue::new(&mut app.s_web_port).range(1..=65535));
+        });
+    });
+    field(ui, tr(lang, "web_token"), |ui| {
+        let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(
+            row_size,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui
+                    .add_enabled(
+                        !app.s_web_token.is_empty(),
+                        egui::Button::new(tr(lang, "web_copy")),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(app.s_web_token.clone());
+                }
+                ui.add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut app.s_web_token)
+                        .password(true)
+                        .hint_text(tr(lang, "web_token_placeholder"))
+                        .desired_width(f32::INFINITY),
+                );
+            },
+        );
+    });
+    ui.weak(tr(lang, "web_token_hint"));
+    ui.add_enabled_ui(!running, |ui| {
+        ui.checkbox(&mut app.s_web_kimi, tr(lang, "web_enable_kimi"));
+    });
+    ui.weak(tr(lang, "web_kimi_warning"));
+    ui.add_space(6.0);
+    if ui
+        .button(tr(lang, if running { "web_stop" } else { "web_start" }))
+        .clicked()
+    {
+        if running {
+            stop_web(app);
+        } else {
+            start_web(app);
+        }
+    }
 }
 
 fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
@@ -833,4 +1020,19 @@ pub fn onboarding_window(app: &mut EguiApp, ctx: &egui::Context) {
 /// 测试指令用（与「保存」按钮同函数）。
 pub fn save_settings_pub(app: &mut EguiApp) -> bool {
     save_settings(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_model_form_base_uses_default_instead_of_saved_config() {
+        assert_eq!(model_fetch_base("  "), DEFAULT_LLM_BASE_URL);
+        assert_eq!(model_fetch_base("/"), DEFAULT_LLM_BASE_URL);
+        assert_eq!(
+            model_fetch_base(" https://llm.example.test/v1/ "),
+            "https://llm.example.test/v1"
+        );
+    }
 }

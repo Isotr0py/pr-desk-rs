@@ -9,7 +9,9 @@ use std::sync::mpsc;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::state::Msg;
@@ -177,7 +179,8 @@ impl Tray {
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = icon;
-            nid.szTip[..tooltip.len().saturating_sub(1)].copy_from_slice(&tooltip[..tooltip.len() - 1]);
+            nid.szTip[..tooltip.len().saturating_sub(1)]
+                .copy_from_slice(&tooltip[..tooltip.len() - 1]);
             if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
                 tracing::warn!("托盘图标添加失败");
                 DestroyWindow(hwnd);
@@ -196,11 +199,16 @@ impl Tray {
             DestroyWindow(hwnd);
             UnregisterClassW(class_name.as_ptr(), hinst);
         });
-        let hwnd = hwnd_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
+        let hwnd = hwnd_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(0);
         if hwnd == 0 {
             tracing::warn!("托盘窗口 hwnd 回传超时/失败");
         }
-        Tray { hwnd, handle: Some(handle) }
+        Tray {
+            hwnd,
+            handle: Some(handle),
+        }
     }
 
     /// 真正退出：停托盘消息循环（图标移除在循环退出后做），join 线程。
@@ -215,4 +223,3 @@ impl Tray {
         }
     }
 }
-

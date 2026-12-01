@@ -19,16 +19,23 @@ pub enum BackdropMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackdropRequest {
-    Disabled,
+    Opaque { dark: bool },
     Glass { dark: bool },
 }
 
 impl BackdropRequest {
     pub fn from_theme(theme: &str) -> Self {
-        match theme {
-            "glass-light" => Self::Glass { dark: false },
-            "glass-dark" => Self::Glass { dark: true },
-            _ => Self::Disabled,
+        let dark = crate::theme::is_dark(theme);
+        if crate::theme::is_glass(theme) {
+            Self::Glass { dark }
+        } else {
+            Self::Opaque { dark }
+        }
+    }
+
+    pub fn dark(self) -> bool {
+        match self {
+            Self::Opaque { dark } | Self::Glass { dark } => dark,
         }
     }
 }
@@ -44,11 +51,7 @@ impl NativeBackdrop {
             use eframe::glow::HasContext as _;
             unsafe { gl.get_parameter_i32(eframe::glow::ALPHA_BITS) }
         });
-        let alpha_capable = if cfg!(windows) {
-            cc.gl.is_some()
-        } else {
-            alpha_bits.is_some_and(|bits| bits > 0)
-        };
+        let alpha_capable = framebuffer_has_alpha(alpha_bits);
         let mut platform = platform::PlatformBackdrop::default();
         platform.sync(
             raw_handle(cc),
@@ -92,6 +95,10 @@ impl NativeBackdrop {
     }
 }
 
+fn framebuffer_has_alpha(alpha_bits: Option<i32>) -> bool {
+    alpha_bits.is_some_and(|bits| bits > 0)
+}
+
 fn clear_alpha_for(mode: BackdropMode) -> u8 {
     if mode == BackdropMode::Native { 0 } else { 255 }
 }
@@ -105,23 +112,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_requests_map_to_glass_variants() {
-        assert_eq!(
-            BackdropRequest::from_theme("light"),
-            BackdropRequest::Disabled
-        );
-        assert_eq!(
-            BackdropRequest::from_theme("dark"),
-            BackdropRequest::Disabled
-        );
-        assert_eq!(
-            BackdropRequest::from_theme("glass-light"),
-            BackdropRequest::Glass { dark: false }
-        );
-        assert_eq!(
-            BackdropRequest::from_theme("glass-dark"),
-            BackdropRequest::Glass { dark: true }
-        );
+    fn theme_requests_preserve_darkness_for_every_variant() {
+        for (name, request) in [
+            ("light", BackdropRequest::Opaque { dark: false }),
+            ("dark", BackdropRequest::Opaque { dark: true }),
+            ("glass-light", BackdropRequest::Glass { dark: false }),
+            ("glass-dark", BackdropRequest::Glass { dark: true }),
+        ] {
+            assert_eq!(BackdropRequest::from_theme(name), request);
+            assert_eq!(request.dark(), crate::theme::is_dark(name));
+        }
+    }
+
+    #[test]
+    fn framebuffer_alpha_requires_a_nonzero_alpha_channel() {
+        assert!(!framebuffer_has_alpha(None));
+        assert!(!framebuffer_has_alpha(Some(0)));
+        assert!(framebuffer_has_alpha(Some(8)));
     }
 
     #[test]

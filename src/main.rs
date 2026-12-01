@@ -11,12 +11,14 @@ mod native_backdrop;
 mod state;
 mod system_fonts;
 mod theme;
+#[cfg(windows)]
 mod tray;
 mod ui_agent;
 mod ui_detail;
 mod ui_inbox;
 mod ui_list;
 mod ui_settings;
+mod web;
 mod worker;
 
 use std::collections::HashMap;
@@ -27,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use pr_desk_rs::config::Config;
+use pr_desk_rs::config::{Config, normalize_poll_interval_min};
 use pr_desk_rs::db::Db;
 use pr_desk_rs::i18n::{tr, trf};
 
@@ -41,6 +43,133 @@ fn test_artifact_path(name: &str) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     let _ = std::fs::create_dir_all(&directory);
     directory.join(name)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Activate,
+    OpenBrowser,
+    TogglePinned,
+    SetPriority(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modal {
+    Settings,
+    ImportUrl,
+    CopyPicker,
+    DeleteConfirm,
+    Onboarding,
+}
+
+fn top_modal(
+    settings: bool,
+    import_url: bool,
+    copy_picker: bool,
+    delete_confirm: bool,
+    onboarding: bool,
+) -> Option<Modal> {
+    if delete_confirm {
+        Some(Modal::DeleteConfirm)
+    } else if copy_picker {
+        Some(Modal::CopyPicker)
+    } else if import_url {
+        Some(Modal::ImportUrl)
+    } else if settings {
+        Some(Modal::Settings)
+    } else if onboarding {
+        Some(Modal::Onboarding)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug)]
+struct KimiWorkspaceGeneration {
+    root: PathBuf,
+    generation: u64,
+}
+
+impl KimiWorkspaceGeneration {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root: workspace_root_identity(&root),
+            generation: 0,
+        }
+    }
+
+    fn set_root(&mut self, root: &std::path::Path) -> bool {
+        let root = workspace_root_identity(root);
+        if self.root == root {
+            return false;
+        }
+        self.root = root;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+}
+
+fn workspace_root_identity(root: &std::path::Path) -> PathBuf {
+    std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn notification_id(n: &serde_json::Value) -> Option<&str> {
+    n["id"].as_str().filter(|id| !id.is_empty())
+}
+
+fn page_rows_for(view_mode: usize, viewport_height: f32) -> i64 {
+    let row_height = if view_mode == 0 { 24.0 } else { 30.0 };
+    ((viewport_height - 140.0) / row_height).floor().max(1.0) as i64
+}
+
+fn action_enabled(view_mode: usize, action: Action) -> bool {
+    view_mode == 0 || !matches!(action, Action::TogglePinned | Action::SetPriority(_))
+}
+
+fn poll_interval_for(value: u64) -> Duration {
+    Duration::from_secs(normalize_poll_interval_min(value) * 60)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NotificationPreview {
+    id: String,
+    index: usize,
+    repo: String,
+    number: i64,
+    kind: String,
+    url: String,
+    title: String,
+    state: String,
+    kind_label: String,
+}
+
+fn notification_preview(
+    rows: &[serde_json::Value],
+    selected_id: Option<&str>,
+    lang: &str,
+) -> Option<NotificationPreview> {
+    let id = selected_id?;
+    let (index, n) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, n)| notification_id(n) == Some(id))?;
+    let url = n["url"].as_str().unwrap_or("").to_string();
+    let number = notif_url_number(&url)?;
+    let kind = n["kind"].as_str().unwrap_or("").to_string();
+    Some(NotificationPreview {
+        id: id.to_string(),
+        index,
+        repo: n["repo"].as_str().unwrap_or("").to_string(),
+        number,
+        kind_label: notif_kind_label(lang, &kind),
+        kind,
+        url,
+        title: n["title"].as_str().unwrap_or("").to_string(),
+        state: n["state"].as_str().unwrap_or("").to_string(),
+    })
 }
 
 struct ParkedKimiTerminal {
@@ -89,9 +218,12 @@ pub struct EguiApp {
     pub kimi_context: Option<kimi_terminal::PrContext>,
     pub kimi_key: Option<kimi_terminal::KimiKey>,
     kimi_terminal_cache: HashMap<kimi_terminal::KimiKey, ParkedKimiTerminal>,
+    kimi_workspace: KimiWorkspaceGeneration,
     // ── Inbox ──
     pub inbox_loading: bool,
-    pub inbox_sel: Option<usize>, // 当前选中通知在 inbox_view 里的下标
+    inbox_sel_id: Option<String>,
+    // UI 兼容下标只由 inbox_sel_id 派生；刷新/过滤后不能独立保存。
+    pub inbox_sel: Option<usize>,
     pub nd_open: bool,
     pub nd_tab: usize, // 预览面板 tab：0 会话 / 1 Files（切通知重置为 0，随主面板习惯）
     pub nd_epoch: u64, // 每激活一条通知 +1：滚动区 salt 带它 → 重开回顶部
@@ -126,6 +258,11 @@ pub struct EguiApp {
     pub s_agent_review_conc: i64,
     pub s_kimi_cli_path: String,
     pub s_kimi_workspace_root: String,
+    pub s_web_bind: String,
+    pub s_web_port: u16,
+    pub s_web_token: String,
+    pub s_web_kimi: bool,
+    pub(crate) web_server: Option<web::EmbeddedServer>,
     pub s_review_prompt: String,
     pub s_prompt_loading: bool,
     pub dialog_error: String,
@@ -147,6 +284,10 @@ pub struct EguiApp {
     // ── 托盘 ──
     #[cfg(windows)]
     pub tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    tray_msg_tx: mpsc::Sender<Msg>,
+    #[cfg(windows)]
+    tray_ctx: egui::Context,
     pub allow_close: bool,
     /// 键盘导航后请求列表滚动到该行（渲染时消费）
     pub scroll_to: Option<(String, i64)>,
@@ -348,31 +489,30 @@ impl EguiApp {
         {
             return; // 拖拽调宽刚松开：吞掉这次点击（不当成排序）
         }
+        let Some(spec) = pr_desk_rs::col_sort_spec(col) else {
+            return;
+        };
         let mut a = self.app.lock_recover();
-        if a.sort_col == col {
-            a.sort_asc = !a.sort_asc;
-        } else {
-            a.sort_col = col.to_string();
-            a.sort_asc = matches!(
-                col,
-                "num" | "title" | "author" | "turn" | "review" | "ci" | "size"
-            );
-        }
+        a.sort_asc = pr_desk_rs::next_sort_direction(&a.sort_col, a.sort_asc, spec);
+        a.sort_col = col.to_string();
         recompute_flat(&mut a);
     }
 
     /// 详情面板 tab 切换 → 惰性拉取对应数据（会话/Checks/Files；各自 120s 节流）。
     /// Files（合并 diff 视图）tab：diff 缓存缺失时补发 FetchDiff（每 PR 一次去重）。
     pub fn panel_tab_changed(&mut self, t: usize, ctx: &egui::Context) {
-        if t == 4 {
+        if t == 5 {
             self.ensure_kimi_terminal(ctx);
             return;
         }
+        if let Some(terminal) = self.kimi_terminal.as_ref() {
+            terminal.surrender_focus();
+        }
         let parts = match t {
-            1 => PART_CONVO,
-            2 => PART_CHECKS,
-            3 => PART_FILES,
-            _ => return, // 评审用本地数据
+            2 => PART_CONVO,
+            3 => PART_CHECKS,
+            4 => PART_FILES,
+            _ => return, // 重要性/质量用本地数据
         };
         let sel = self.app.lock_recover().selected.clone();
         if let Some((repo, number)) = sel {
@@ -381,7 +521,7 @@ impl EguiApp {
                 number,
                 parts,
             });
-            if t == 3
+            if t == 4
                 && self.diff_files.is_empty()
                 && self.diff_requested != Some((repo.clone(), number))
             {
@@ -428,27 +568,51 @@ impl EguiApp {
         }
     }
 
+    fn sync_kimi_workspace_root(&mut self) {
+        let root = self.app.lock_recover().cfg.kimi_workspace_root_path();
+        if !self.kimi_workspace.set_root(&root) {
+            return;
+        }
+        self.kimi_terminal = None;
+        self.kimi_terminal_cache.clear();
+        self.kimi_terminal_preparing = false;
+        self.kimi_terminal_fresh = false;
+        self.kimi_terminal_error.clear();
+        self.kimi_context = None;
+        self.kimi_key = None;
+    }
+
     fn current_kimi_key(&mut self) -> Option<kimi_terminal::KimiKey> {
-        let profile = self.app.lock_recover().cfg.active_profile.clone();
-        let panel = self.panel.as_ref()?;
-        if let Some(key) = self.kimi_key.as_ref().filter(|key| {
-            key.profile == profile && key.repo == panel.repo && key.number == panel.number
-        }) {
+        self.sync_kimi_workspace_root();
+        let (profile, root) = {
+            let a = self.app.lock_recover();
+            (
+                a.cfg.active_profile.clone(),
+                a.cfg.kimi_workspace_root_path(),
+            )
+        };
+        let (repo, number) = {
+            let panel = self.panel.as_ref()?;
+            (panel.repo.clone(), panel.number)
+        };
+        if let Some(key) = self
+            .kimi_key
+            .as_ref()
+            .filter(|key| key.matches_workspace(&profile, &repo, number, &root))
+        {
             return Some(key.clone());
         }
-        if let Some(key) = self.kimi_terminal_cache.keys().find(|key| {
-            key.profile == profile && key.repo == panel.repo && key.number == panel.number
-        }) {
+        if let Some(key) = self
+            .kimi_terminal_cache
+            .keys()
+            .find(|key| key.matches_workspace(&profile, &repo, number, &root))
+        {
             let key = key.clone();
             self.kimi_key = Some(key.clone());
             return Some(key);
         }
-        let key = kimi_terminal::KimiKey {
-            profile,
-            repo: panel.repo.clone(),
-            number: panel.number,
-            request_id: self.next_kimi_request(),
-        };
+        let key =
+            kimi_terminal::KimiKey::new(profile, repo, number, self.next_kimi_request(), &root);
         self.kimi_key = Some(key.clone());
         Some(key)
     }
@@ -502,69 +666,123 @@ impl EguiApp {
         self.ensure_kimi_terminal(ctx);
     }
 
-    /// Inbox 行点击 / Enter：选中 + 展开右侧预览面板（发 FetchNotifDetail），并标记已读
-    ///（下标对仓库过滤后的视图 inbox_view）。
+    fn clear_notification_content(&mut self) {
+        self.nd_convo.clear();
+        self.nd_files.clear();
+        self.nd_diff.clear();
+    }
+
+    fn close_inbox_preview(&mut self) {
+        self.nd_open = false;
+        self.nd_loading = false;
+        self.app.lock_recover().inbox_detail = None;
+    }
+
+    fn current_notification(&self) -> Option<NotificationPreview> {
+        let lang = self.lang();
+        let a = self.app.lock_recover();
+        notification_preview(&a.inbox_view, self.inbox_sel_id.as_deref(), &lang)
+    }
+
+    /// 通知 id 是唯一持久身份；下标、详情地址和本地化标题全部从当前模型重派生。
+    fn sync_inbox_selection(&mut self) {
+        let preview = self.current_notification();
+        let Some(preview) = preview else {
+            self.inbox_sel_id = None;
+            self.inbox_sel = None;
+            self.inbox_scroll_to = None;
+            self.nd_title.clear();
+            self.nd_kind.clear();
+            self.nd_kind_label.clear();
+            self.nd_state.clear();
+            self.close_inbox_preview();
+            self.clear_notification_content();
+            self.app.lock_recover().inbox_added = false;
+            return;
+        };
+        self.inbox_sel_id = Some(preview.id);
+        self.inbox_sel = Some(preview.index);
+        self.nd_title = preview.title;
+        self.nd_kind_label = preview.kind_label;
+        self.nd_kind = preview.kind.clone();
+        self.nd_state = preview.state;
+        let mut a = self.app.lock_recover();
+        // 现有 UI 在此字段为空时按 inbox_sel 单行高亮；不要退回 repo+URL 匹配，
+        // 否则同一 PR 的多个通知线程会一起亮。
+        a.inbox_detail = None;
+        // 查询失败是错误不是「不存在」：保守按已加入处理（防重复插入）并告警。
+        a.inbox_added = preview.kind == "PullRequest" && {
+            a.db.pr_exists(&preview.repo, preview.number)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "查询 PR 是否已加入失败 {} #{}: {e}",
+                        preview.repo,
+                        preview.number
+                    );
+                    true
+                })
+        };
+    }
+
+    /// Inbox 行点击 / Enter：按通知 id 选中，清掉上一条内容后再拉详情并标记已读。
     pub fn inbox_activated(&mut self, i: usize) {
         let row = self.app.lock_recover().inbox_view.get(i).cloned();
         let Some(n) = row else { return };
+        let Some(id) = notification_id(&n).map(str::to_string) else {
+            return;
+        };
         let repo = n["repo"].as_str().unwrap_or("").to_string();
         let kind = n["kind"].as_str().unwrap_or("").to_string();
-        let title = n["title"].as_str().unwrap_or("").to_string();
         let url = n["url"].as_str().unwrap_or("").to_string();
-        let state = n["state"].as_str().unwrap_or("").to_string();
         let Some(number) = notif_url_number(&url) else {
             return;
         };
-        let lang = self.lang();
-        {
-            let mut a = self.app.lock_recover();
-            a.inbox_detail = Some((repo.clone(), number, kind.clone(), url));
-            // 查询失败是错误不是「不存在」：保守按已加入处理（防重复插入）并告警
-            a.inbox_added = kind == "PullRequest" && {
-                a.db.pr_exists(&repo, number).unwrap_or_else(|e| {
-                    tracing::warn!("查询 PR 是否已加入失败 {repo} #{number}: {e}");
-                    true
-                })
-            };
-        }
-        self.inbox_sel = Some(i);
-        // 立即开面板并进加载态（数据由 worker 回送）；tab/滚动随通知身份重置（主面板同款习惯）
+        self.inbox_sel_id = Some(id.clone());
+        self.clear_notification_content();
+        // 立即开面板并进加载态；标题等由当前模型统一回填。
         self.nd_tab = 0;
         self.nd_epoch += 1;
-        self.nd_title = title;
-        self.nd_kind_label = notif_kind_label(&lang, &kind);
-        self.nd_kind = kind.clone();
-        self.nd_state = state;
         self.nd_loading = true;
         self.nd_open = true;
+        self.sync_inbox_selection();
         let _ = self
             .cmd_tx
             .send(Cmd::FetchNotifDetail { repo, number, kind });
-        if let Some(id) = n["id"].as_str().filter(|s| !s.is_empty()) {
-            let _ = self.cmd_tx.send(Cmd::MarkNotifRead(id.to_string()));
-        }
+        let _ = self.cmd_tx.send(Cmd::MarkNotifRead(id));
     }
 
     /// 预览面板「在浏览器打开」/ Enter（面板已开时）。
     pub fn inbox_open_browser(&self) {
-        let detail = self.app.lock_recover().inbox_detail.clone();
-        if let Some((_, _, _, url)) = detail {
-            if !url.is_empty() {
-                if let Err(e) = open::that(&url) {
-                    let lang = self.lang();
-                    worker::send_msg(Msg::Status(trf(
-                        &lang,
-                        "open_browser_failed",
-                        &[&e.to_string()],
-                    )));
-                }
-            }
+        if !self.nd_open {
+            return;
+        }
+        let Some(preview) = self.current_notification() else {
+            return;
+        };
+        if !preview.url.is_empty()
+            && let Err(e) = open::that(&preview.url)
+        {
+            let lang = self.lang();
+            worker::send_msg(Msg::Status(trf(
+                &lang,
+                "open_browser_failed",
+                &[&e.to_string()],
+            )));
         }
     }
 
-    /// Inbox「+ 预评审」：按 UI 下标取 repo/number/title 交给 worker 入库。
+    /// Inbox「+ 预评审」：UI 下标只用于取得 id，实际目标再从当前模型按 id 查找。
     pub fn inbox_add_review(&self, i: usize) {
-        let row = self.app.lock_recover().inbox_view.get(i).cloned();
+        let row = {
+            let a = self.app.lock_recover();
+            let Some(id) = a.inbox_view.get(i).and_then(notification_id) else {
+                return;
+            };
+            a.inbox_view
+                .iter()
+                .find(|n| notification_id(n) == Some(id))
+                .cloned()
+        };
         if let Some(n) = row {
             let repo = n["repo"].as_str().unwrap_or("").to_string();
             let title = n["title"].as_str().unwrap_or("").to_string();
@@ -735,20 +953,49 @@ impl EguiApp {
         self.theme_changed(ctx, theme::next(&current));
     }
 
-    /// 语言切换：持久化到 config.toml，并重算行视图（组标题语言跟随）。
-    pub fn language_changed(&self, lang: &str) {
+    /// 语言切换：持久化并重建/失效所有派生文案，避免旧语言快照残留。
+    pub fn language_changed(&mut self, lang: &str) {
         let lang = if lang == "en" { "en" } else { "zh" }.to_string();
-        {
+        let panel_key = self.panel.as_ref().map(|p| (p.repo.clone(), p.number));
+        let (review, row) = {
             let mut a = self.app.lock_recover();
             if a.cfg.language == lang {
                 return; // 同值：不落盘不重算
             }
-            a.cfg.language = lang;
+            a.cfg.language = lang.clone();
             if let Err(e) = a.cfg.save(&self.cfg_path) {
                 tracing::warn!("语言写入 config.toml 失败: {e}");
             }
+            a.status_msg.clear();
+            a.status_msg_at = None;
             recompute_flat(&mut a);
+            let review = panel_key
+                .as_ref()
+                .and_then(|(repo, number)| a.db.get_review(repo, *number).ok().flatten());
+            let row = panel_key
+                .as_ref()
+                .and_then(|(repo, number)| find_row(&a, repo, *number).map(|i| a.rows[i].clone()));
+            (review, row)
+        };
+        self.dialog_error.clear();
+        if let Some(panel) = self.panel.as_mut() {
+            panel.review = review_props(review.as_ref(), &lang);
+            panel.importance = importance_props(row.as_ref(), &lang);
+            panel.review_progress.clear();
         }
+        #[cfg(windows)]
+        {
+            if let Some(tray) = self.tray.as_mut() {
+                tray.stop();
+            }
+            self.tray = Some(tray::Tray::start(
+                self.tray_msg_tx.clone(),
+                self.tray_ctx.clone(),
+                tr(&lang, "tray_show"),
+                tr(&lang, "tray_quit"),
+            ));
+        }
+        self.sync_inbox_selection();
     }
 
     /// 字号档位切换：即时生效并持久化（基准是 egui 默认字号表，不累乘漂移）。
@@ -773,11 +1020,11 @@ impl EguiApp {
         apply_font_scale(ctx, snapped);
     }
 
-    /// 窗口/面板几何记忆：小于最小值的尺寸不写（防御垃圾值）。
+    /// 窗口/面板几何记忆：启动与保存都使用 inner size，避免重复计入标题栏。
     pub fn save_geometry(&self, ctx: &egui::Context) {
         let (w, h) = ctx.input(|i| {
             i.viewport()
-                .outer_rect
+                .inner_rect
                 .map(|r| (r.width() as f64, r.height() as f64))
                 .unwrap_or((0.0, 0.0))
         });
@@ -932,7 +1179,18 @@ impl EguiApp {
                 recompute_flat(&mut a);
             }
             Msg::Rows(_) => {
-                // worker 已把行写进 App 并 recompute_flat；这里无需动作
+                // worker 已把行写进 App 并 recompute_flat；仅已打开的详情需要重建，
+                // 选中/多选/右键/键盘导航本身不应触发面板打开。
+                if self.panel.is_some() {
+                    let sel = self.app.lock_recover().selected.clone();
+                    if let Some((repo, number)) = sel {
+                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                            repo,
+                            number,
+                            refetch: false,
+                        });
+                    }
+                }
             }
             Msg::Panel(pd) => {
                 self.diff_requested = None;
@@ -940,8 +1198,8 @@ impl EguiApp {
                     .panel
                     .as_ref()
                     .is_none_or(|old| old.repo != pd.repo || old.number != pd.number);
-                self.panel = Some(*pd);
                 if reset {
+                    self.diff_files.clear();
                     self.park_kimi_terminal();
                     self.review_run_started = None;
                     self.kimi_terminal_error.clear();
@@ -950,11 +1208,9 @@ impl EguiApp {
                     self.kimi_context = None;
                     self.kimi_key = None;
                 }
+                self.panel = Some(*pd);
             }
-            Msg::ClosePanel => {
-                self.panel = None;
-                self.review_run_started = None;
-            }
+            Msg::ClosePanel => self.close_pr_panel(),
             Msg::ReviewProgress { repo, number, text } => {
                 {
                     // 直写 status_msg 也要推序号，否则在途的 6s 自动清除会误清这条
@@ -976,8 +1232,10 @@ impl EguiApp {
             Msg::ReviewDone { repo, number } => {
                 let lang = self.lang();
                 self.set_transient_status(trf(&lang, "review_done", &[&repo, &number.to_string()]));
-                // 评审分数进列表 Rev 列：重载行
-                worker::reload_rows_global(&self.app);
+                // 评审分数进列表 Rev 列：重载行；内嵌 Web 已在转发阶段重载，避免重复事件
+                if self.web_server.is_none() {
+                    worker::reload_rows_global(&self.app);
+                }
                 if panel_matches(&self.app, &repo, number) {
                     self.review_run_started = None;
                     let rv = {
@@ -1050,21 +1308,14 @@ impl EguiApp {
                 }
             }
             Msg::InboxRows(rows_json) => {
-                // 首次加载完成（成功路径）：关「加载中…」
                 self.inbox_loading = false;
-                // 存原始 JSON + 仓库过滤视图（inbox_activated 按下标取 thread id，以过滤视图为准）
-                let mut a = self.app.lock_recover();
-                a.inbox = rows_json;
-                a.inbox_view = inbox_filtered(&a);
-                // 预览面板开着时同步刷新「已加入」状态（+ 预评审后重发 InboxRows 会走到这里）；
-                // 查询失败保守按已加入处理（防重复插入）并告警
-                if let Some((repo, number, kind, _)) = a.inbox_detail.clone() {
-                    a.inbox_added = kind == "PullRequest"
-                        && a.db.pr_exists(&repo, number).unwrap_or_else(|e| {
-                            tracing::warn!("查询 PR 是否已加入失败 {repo} #{number}: {e}");
-                            true
-                        });
+                {
+                    let mut a = self.app.lock_recover();
+                    a.inbox = rows_json;
+                    a.inbox_view = inbox_filtered(&a);
                 }
+                // 重排只更新同一 id 的派生下标；消失则关预览，绝不落到相邻行。
+                self.sync_inbox_selection();
             }
             Msg::NotifDetail {
                 repo,
@@ -1073,13 +1324,12 @@ impl EguiApp {
                 files_json,
                 diff_files,
             } => {
-                // 身份守卫：快速连点两条通知时，旧通知的内容不得覆盖正在看的那条
+                // 身份守卫从当前通知 id 的模型行派生，快速连点时旧结果不得上屏。
                 let current = self
-                    .app
-                    .lock_recover()
-                    .inbox_detail
-                    .as_ref()
-                    .map(|(r, n, _, _)| (r.clone(), *n));
+                    .nd_open
+                    .then(|| self.current_notification())
+                    .flatten()
+                    .map(|preview| (preview.repo, preview.number));
                 if current.as_ref() != Some(&(repo, number)) {
                     return;
                 }
@@ -1091,11 +1341,10 @@ impl EguiApp {
             Msg::NotifDetailFailed { repo, number, err } => {
                 // 拉取失败：身份匹配时关加载态并给状态栏错误（面板不再永远停在「加载中」）
                 let current = self
-                    .app
-                    .lock_recover()
-                    .inbox_detail
-                    .as_ref()
-                    .map(|(r, n, _, _)| (r.clone(), *n));
+                    .nd_open
+                    .then(|| self.current_notification())
+                    .flatten()
+                    .map(|preview| (preview.repo, preview.number));
                 if current.as_ref() != Some(&(repo, number)) {
                     return;
                 }
@@ -1162,10 +1411,21 @@ impl EguiApp {
                 head_sha,
                 files,
             } => {
-                if panel_matches(&self.app, &repo, number)
-                    && self.panel.as_ref().is_some_and(|panel| {
-                        panel.head_sha.is_empty() || panel.head_sha == head_sha
-                    })
+                let current_head_matches = {
+                    let a = self.app.lock_recover();
+                    a.selected
+                        .as_ref()
+                        .is_some_and(|(r, n)| r == &repo && *n == number)
+                        && head_matches(
+                            a.db.pr_head_sha(&repo, number).ok().flatten().as_deref(),
+                            &head_sha,
+                        )
+                };
+                if current_head_matches
+                    && self
+                        .panel
+                        .as_ref()
+                        .is_some_and(|panel| head_matches(Some(&panel.head_sha), &head_sha))
                 {
                     self.diff_files = files;
                 }
@@ -1188,6 +1448,143 @@ impl EguiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Msg::TestCmd(line) => self.handle_test_cmd(ctx, &line),
+        }
+    }
+
+    /// 返回是否有模态吞掉本次按键；Esc 只关闭最上层，其余键一律不穿透。
+    fn handle_modal_key(&mut self, esc: bool) -> bool {
+        let onboarding = {
+            let a = self.app.lock_recover();
+            a.cfg.is_unconfigured() && !self.onboarding_dismissed
+        };
+        let modal = top_modal(
+            self.settings_open,
+            self.import_url_open,
+            self.copy_picker_open,
+            self.delete_confirm.is_some(),
+            onboarding,
+        );
+        let Some(modal) = modal else {
+            return false;
+        };
+        if esc {
+            match modal {
+                Modal::Settings => self.settings_open = false,
+                Modal::ImportUrl => self.import_url_open = false,
+                Modal::CopyPicker => self.copy_picker_open = false,
+                Modal::DeleteConfirm => self.delete_confirm = None,
+                Modal::Onboarding => {}
+            }
+        }
+        true
+    }
+
+    fn close_pr_panel(&mut self) {
+        if let Some(terminal) = self.kimi_terminal.as_ref() {
+            terminal.surrender_focus();
+        }
+        self.app.lock_recover().selected = None;
+        self.panel = None;
+        self.diff_files.clear();
+        self.diff_requested = None;
+        self.review_run_started = None;
+    }
+
+    fn escape(&mut self) {
+        if self.handle_modal_key(true) {
+            return;
+        }
+        if self.view_mode == 1 && self.nd_open {
+            self.close_inbox_preview();
+            return;
+        }
+        if self.panel_tab == 5
+            && self
+                .kimi_terminal
+                .as_ref()
+                .is_some_and(kimi_terminal::KimiTerminal::has_focus)
+        {
+            return;
+        }
+        if !self.app.lock_recover().selection.is_empty() {
+            self.clear_multi_selection();
+        } else if self.panel.is_some() {
+            self.close_pr_panel();
+        } else {
+            self.app.lock_recover().selected = None;
+        }
+    }
+
+    fn page_rows(&self, ctx: &egui::Context) -> i64 {
+        let height = ctx.input(|i| i.viewport().inner_rect.map(|r| r.height()).unwrap_or(600.0));
+        page_rows_for(self.view_mode, height)
+    }
+
+    /// 真实热键与自动化共用的动作语义；模态守卫也在这里，防止自动化绕过热键层。
+    fn perform_action(&mut self, ctx: &egui::Context, action: Action) {
+        if self.handle_modal_key(false) || !action_enabled(self.view_mode, action) {
+            return;
+        }
+        if self.view_mode == 1 {
+            self.sync_inbox_selection();
+        }
+        match action {
+            Action::Up => self.move_selection(-1),
+            Action::Down => self.move_selection(1),
+            Action::PageUp => {
+                let delta = -self.page_rows(ctx);
+                self.move_selection(delta);
+            }
+            Action::PageDown => {
+                let delta = self.page_rows(ctx);
+                self.move_selection(delta);
+            }
+            Action::Activate => {
+                if self.view_mode == 0 {
+                    let sel = self.app.lock_recover().selected.clone();
+                    if let Some((repo, number)) = sel {
+                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                            repo,
+                            number,
+                            refetch: true,
+                        });
+                    }
+                } else if self.nd_open {
+                    self.inbox_open_browser();
+                } else if let Some(i) = self.inbox_sel {
+                    self.inbox_activated(i);
+                }
+            }
+            Action::OpenBrowser => {
+                if self.view_mode == 0 {
+                    worker::batch_open_browser(&self.app);
+                } else {
+                    self.inbox_open_browser();
+                }
+            }
+            Action::TogglePinned if self.view_mode == 0 => {
+                let (multi_empty, single) = {
+                    let a = self.app.lock_recover();
+                    (a.selection.is_empty(), a.selected.clone())
+                };
+                if !multi_empty {
+                    worker::batch_toggle(&self.app, "pinned");
+                } else if let Some((repo, number)) = single {
+                    worker::toggle_field(&self.app, &repo, number, "pinned");
+                }
+            }
+            Action::SetPriority(priority) if self.view_mode == 0 => {
+                let keys = {
+                    let a = self.app.lock_recover();
+                    effective_targets(&a)
+                };
+                if keys.len() > 1 {
+                    worker::batch_local_update(&self.app, &keys, "priority", priority);
+                } else if let Some((repo, number)) = keys.first().cloned() {
+                    worker::local_update(&self.app, &repo, number, "priority", priority);
+                }
+            }
+            Action::TogglePinned | Action::SetPriority(_) => {}
         }
     }
 
@@ -1254,72 +1651,22 @@ impl EguiApp {
                     self.row_clicked(key, cmd == "rowctrl", cmd == "rowshift");
                 }
             }
-            "enter" => {
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
-                    let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                        repo,
-                        number,
-                        refetch: true,
-                    });
-                }
-            }
-            "esc" => {
-                let (sel_count, panel_open) = {
-                    let a = self.app.lock_recover();
-                    (a.selection.len(), self.panel.is_some())
-                };
-                if self.settings_open {
-                    self.settings_open = false;
-                } else if self.view_mode == 1 && self.nd_open {
-                    self.nd_open = false;
-                    self.app.lock_recover().inbox_detail = None;
-                } else if sel_count > 0 {
-                    self.clear_multi_selection();
-                } else if panel_open {
-                    self.app.lock_recover().selected = None;
-                    self.panel = None;
-                } else {
-                    self.app.lock_recover().selected = None;
-                }
-            }
+            "enter" => self.perform_action(ctx, Action::Activate),
+            "esc" => self.escape(),
             "key" => {
-                // key up/down/pageup/pagedown/o/p/1/2/3：与 hotkeys 同一处理器语义
-                match arg {
-                    "up" | "down" | "pageup" | "pagedown" => {
-                        let delta = match arg {
-                            "down" => 1,
-                            "up" => -1,
-                            "pagedown" => 20,
-                            _ => -20,
-                        };
-                        self.move_selection(delta);
-                    }
-                    "o" => worker::batch_open_browser(&self.app),
-                    "p" => {
-                        let (has_sel, single) = {
-                            let a = self.app.lock_recover();
-                            (a.selection.is_empty(), a.selected.clone())
-                        };
-                        if !has_sel {
-                            worker::batch_toggle(&self.app, "pinned");
-                        } else if let Some((repo, number)) = single {
-                            worker::toggle_field(&self.app, &repo, number, "pinned");
-                        }
-                    }
-                    "1" | "2" | "3" => {
-                        let p: i64 = arg.parse().unwrap();
-                        let keys = {
-                            let a = self.app.lock_recover();
-                            effective_targets(&a)
-                        };
-                        if keys.len() > 1 {
-                            worker::batch_local_update(&self.app, &keys, "priority", p);
-                        } else if let Some((repo, number)) = keys.first().cloned() {
-                            worker::local_update(&self.app, &repo, number, "priority", p);
-                        }
-                    }
-                    _ => {}
+                // key up/down/pageup/pagedown/o/p/1/2/3：与 hotkeys 同一 Action 路径。
+                let action = match arg {
+                    "up" => Some(Action::Up),
+                    "down" => Some(Action::Down),
+                    "pageup" => Some(Action::PageUp),
+                    "pagedown" => Some(Action::PageDown),
+                    "o" => Some(Action::OpenBrowser),
+                    "p" => Some(Action::TogglePinned),
+                    "1" | "2" | "3" => Some(Action::SetPriority(arg.parse().unwrap_or(0))),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.perform_action(ctx, action);
                 }
             }
             // 详情面板 tab（含惰性拉取）
@@ -1328,10 +1675,7 @@ impl EguiApp {
                 self.panel_tab = t;
                 self.panel_tab_changed(t, ctx);
             }
-            "panelclose" => {
-                self.app.lock_recover().selected = None;
-                self.panel = None;
-            }
+            "panelclose" => self.close_pr_panel(),
             "review" => {
                 let sel = self.app.lock_recover().selected.clone();
                 if let Some((repo, number)) = sel {
@@ -1391,6 +1735,11 @@ impl EguiApp {
                     && let Err(error) = terminal.send_bytes(b"\r")
                 {
                     self.kimi_terminal_error = error.to_string();
+                }
+            }
+            "kimifocus" => {
+                if let Some(terminal) = self.kimi_terminal.as_ref() {
+                    terminal.request_focus();
                 }
             }
             "kimikey" => {
@@ -1458,10 +1807,7 @@ impl EguiApp {
                 self.inbox_add_review(n);
             }
             "inboxbrowser" => self.inbox_open_browser(),
-            "inboxclose" => {
-                self.nd_open = false;
-                self.app.lock_recover().inbox_detail = None;
-            }
+            "inboxclose" => self.close_inbox_preview(),
             "markall" => {
                 let _ = self.cmd_tx.send(Cmd::MarkAllNotifsRead);
             }
@@ -1469,9 +1815,12 @@ impl EguiApp {
                 let _ = self.cmd_tx.send(Cmd::FetchInboxMore);
             }
             "inboxfilter" => {
-                let mut a = self.app.lock_recover();
-                a.inbox_filter = arg.to_string();
-                a.inbox_view = inbox_filtered(&a);
+                {
+                    let mut a = self.app.lock_recover();
+                    a.inbox_filter = arg.to_string();
+                    a.inbox_view = inbox_filtered(&a);
+                }
+                self.sync_inbox_selection();
             }
             "unreadonly" => {
                 let mut a = self.app.lock_recover();
@@ -1530,7 +1879,11 @@ impl EguiApp {
             "sort" => self.header_clicked(arg),
             "highscore" => {
                 let mut a = self.app.lock_recover();
-                a.min_score = if a.min_score > 0.0 { 0.0 } else { 8.0 };
+                a.min_score = if a.min_score > 0.0 {
+                    0.0
+                } else {
+                    pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD as f32
+                };
                 recompute_flat(&mut a);
             }
             "collapse" => self.group_toggled(arg),
@@ -1571,8 +1924,13 @@ impl EguiApp {
             }
             // 托盘
             "hide" => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.save_geometry(ctx);
+                #[cfg(windows)]
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.save_geometry(ctx);
+                }
+                #[cfg(not(windows))]
+                let _ = ctx;
             }
             "trayshow" => {
                 self.backdrop.restore();
@@ -1662,12 +2020,16 @@ impl EguiApp {
             "kimi_terminal_preparing": self.kimi_terminal_preparing,
             "kimi_terminal_closed": self.kimi_terminal.as_ref().map(|terminal| terminal.is_closed()),
             "kimi_terminal_dimensions": self.kimi_terminal.as_ref().and_then(|terminal| terminal.dimensions()),
+            "kimi_terminal_focused": self.kimi_terminal.as_ref().is_some_and(|terminal| terminal.has_focus()),
+            "kimi_swarm_initialized": self.kimi_terminal.as_ref().is_some_and(|terminal| terminal.swarm_initialized()),
             "kimi_terminal_error": self.kimi_terminal_error,
             "kimi_cached_sessions": self.kimi_terminal_cache.len(),
             "kimi_cache_limit": MAX_PARKED_KIMI_TERMINALS,
             "kimi_cached_live": self.kimi_terminal_cache.values().filter(|parked| !parked.terminal.is_closed()).count(),
             "kimi_request_id": self.kimi_key.as_ref().map(|key| key.request_id),
-            "kimi_workspace": self.kimi_context.as_ref().map(|context| pr_desk_rs::ocr::context_dir_for(&context.repo, context.number, &context.base_sha, &context.head_sha, &a.cfg.kimi_workspace_root_path()).join("worktree").to_string_lossy().into_owned()),
+            "kimi_workspace_generation": self.kimi_workspace.generation,
+            "kimi_workspace_root": self.kimi_workspace.root.to_string_lossy().into_owned(),
+            "kimi_workspace": self.kimi_context.as_ref().map(|context| pr_desk_rs::ocr::context_dir_for(&context.repo, context.number, &context.base_sha, &context.head_sha, &a.cfg.kimi_workspace_root_path()).join("repository").to_string_lossy().into_owned()),
             "panel_convo": self.panel.as_ref().map(|p| p.convo.len()),
             "panel_checks": self.panel.as_ref().map(|p| p.checks_json.len()),
             "diff_files": self.diff_files.len(),
@@ -1681,14 +2043,25 @@ impl EguiApp {
             "inbox_has_more": a.inbox_has_more,
             "inbox_page": a.inbox_page,
             "inbox_loading": self.inbox_loading,
+            "inbox_sel_id": self.inbox_sel_id,
+            "inbox_sel": self.inbox_sel,
             "nd_open": self.nd_open,
             "nd_tab": self.nd_tab,
             "nd_loading": self.nd_loading,
             "nd_convo": self.nd_convo.len(),
+            "nd_files": self.nd_files.len(),
+            "nd_diff": self.nd_diff.len(),
             "settings_open": self.settings_open,
             "import_url_open": self.import_url_open,
             "import_url_buf": self.import_url_buf,
             "dialog_error": self.dialog_error,
+            "settings_tab": self.settings_tab,
+            "web_bind": self.s_web_bind,
+            "web_port": self.s_web_port,
+            "web_kimi": self.s_web_kimi,
+            "web_running": self.web_server.as_ref().is_some_and(|server| server.is_running()),
+            "web_url": self.web_server.as_ref().map(|server| server.url()),
+            "web_error": self.web_server.as_ref().and_then(|server| server.error()),
             "profile_names": self.profile_names,
             "active_profile": a.cfg.active_profile,
             "copy_picker_open": self.copy_picker_open,
@@ -1739,21 +2112,36 @@ impl EguiApp {
                 self.scroll_to = Some(key);
             }
         } else {
-            let n = self.app.lock_recover().inbox_view.len();
-            if n > 0 {
-                let npos = match self.inbox_sel {
-                    Some(p) => (p as i64 + delta).clamp(0, n as i64 - 1) as usize,
-                    None if delta > 0 => (delta - 1).clamp(0, n as i64 - 1) as usize,
-                    None => (n as i64 + delta).clamp(0, n as i64 - 1) as usize,
-                };
-                self.inbox_sel = Some(npos);
-                self.inbox_scroll_to = Some(npos);
+            let selected = {
+                let a = self.app.lock_recover();
+                let n = a.inbox_view.len();
+                if n == 0 {
+                    None
+                } else {
+                    let pos = self.inbox_sel_id.as_deref().and_then(|id| {
+                        a.inbox_view
+                            .iter()
+                            .position(|n| notification_id(n) == Some(id))
+                    });
+                    let npos = match pos {
+                        Some(p) => (p as i64 + delta).clamp(0, n as i64 - 1) as usize,
+                        None if delta > 0 => (delta - 1).clamp(0, n as i64 - 1) as usize,
+                        None => (n as i64 + delta).clamp(0, n as i64 - 1) as usize,
+                    };
+                    notification_id(&a.inbox_view[npos]).map(str::to_string)
+                }
+            };
+            if self.nd_open && self.inbox_sel_id != selected {
+                self.close_inbox_preview();
+                self.clear_notification_content();
             }
+            self.inbox_sel_id = selected;
+            self.sync_inbox_selection();
+            self.inbox_scroll_to = self.inbox_sel;
         }
     }
 
-    /// 快捷键分发（无输入框聚焦时）。Esc 分级：URL 导入/设置弹窗 → 关弹窗；
-    /// 引导 → 吞掉；Inbox 预览 → 关预览；多选 → 清多选；详情面板 → 关面板；→ 清选中。
+    /// 模态 Esc 先于输入焦点处理；其余快捷键只在无输入框聚焦时进入统一 Action。
     fn hotkeys(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
         // debug：按键事件可见性（排查热键被吞）
@@ -1782,131 +2170,45 @@ impl EguiApp {
                 );
             }
         }
-        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if self.import_url_open {
-            if esc {
-                self.import_url_open = false;
-            }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.escape();
             return;
         }
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        let settings_or_onboarding = self.settings_open
-            || (self.app.lock_recover().cfg.is_unconfigured() && !self.onboarding_dismissed);
-        if settings_or_onboarding {
-            if esc && self.settings_open {
-                self.settings_open = false;
-            }
-            return; // 快捷键不穿透到背后的列表（弹窗内输入框正常收键）
-        }
-        if esc {
-            if self.view_mode == 1 && self.nd_open {
-                self.nd_open = false;
-                self.app.lock_recover().inbox_detail = None;
-                return;
-            }
-            let (sel_count, panel_open) = {
-                let a = self.app.lock_recover();
-                (a.selection.len(), self.panel.is_some())
-            };
-            if sel_count > 0 {
-                self.clear_multi_selection();
-            } else if panel_open {
-                self.app.lock_recover().selected = None;
-                self.panel = None;
-            } else {
-                self.app.lock_recover().selected = None;
-            }
+        if self.handle_modal_key(false) || ctx.egui_wants_keyboard_input() {
             return;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
             self.import_pr_from_clipboard();
             return;
         }
-        let (down, up, page_down, page_up) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::PageDown),
-                i.key_pressed(egui::Key::PageUp),
-            )
+        let action = ctx.input(|i| {
+            if i.key_pressed(egui::Key::ArrowDown) {
+                Some(Action::Down)
+            } else if i.key_pressed(egui::Key::ArrowUp) {
+                Some(Action::Up)
+            } else if i.key_pressed(egui::Key::PageDown) {
+                Some(Action::PageDown)
+            } else if i.key_pressed(egui::Key::PageUp) {
+                Some(Action::PageUp)
+            } else if i.key_pressed(egui::Key::Enter) {
+                Some(Action::Activate)
+            } else if i.key_pressed(egui::Key::O) {
+                Some(Action::OpenBrowser)
+            } else if i.key_pressed(egui::Key::P) {
+                Some(Action::TogglePinned)
+            } else if i.key_pressed(egui::Key::Num1) {
+                Some(Action::SetPriority(1))
+            } else if i.key_pressed(egui::Key::Num2) {
+                Some(Action::SetPriority(2))
+            } else if i.key_pressed(egui::Key::Num3) {
+                Some(Action::SetPriority(3))
+            } else {
+                None
+            }
         });
-        if down || up || page_down || page_up {
-            let row_height = if self.view_mode == 0 { 24.0 } else { 30.0 };
-            let viewport_height =
-                ctx.input(|i| i.viewport().inner_rect.map(|r| r.height()).unwrap_or(600.0));
-            let page_rows = ((viewport_height - 140.0) / row_height).floor().max(1.0) as i64;
-            let delta = if down {
-                1
-            } else if up {
-                -1
-            } else if page_down {
-                page_rows
-            } else {
-                -page_rows
-            };
-            self.move_selection(delta);
+        if let Some(action) = action {
+            self.perform_action(&ctx, action);
             return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            if self.view_mode == 0 {
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
-                    let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                        repo,
-                        number,
-                        refetch: true,
-                    });
-                }
-            } else if let Some(i) = self.inbox_sel {
-                if self.nd_open {
-                    self.inbox_open_browser();
-                } else {
-                    self.inbox_activated(i);
-                }
-            }
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::O)) {
-            if self.view_mode == 0 {
-                worker::batch_open_browser(&self.app);
-            } else {
-                self.inbox_open_browser();
-            }
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::P)) && self.view_mode == 0 {
-            // 快捷键 p：多选存在时批量 toggle，否则单行
-            let (has_sel, single) = {
-                let a = self.app.lock_recover();
-                (a.selection.is_empty(), a.selected.clone())
-            };
-            if !has_sel {
-                worker::batch_toggle(&self.app, "pinned");
-            } else if let Some((repo, number)) = single {
-                worker::toggle_field(&self.app, &repo, number, "pinned");
-            }
-            return;
-        }
-        // 快捷键 1/2/3：多选存在时批量设优先级，否则单行
-        for (key, p) in [
-            (egui::Key::Num1, 1i64),
-            (egui::Key::Num2, 2),
-            (egui::Key::Num3, 3),
-        ] {
-            if ctx.input(|i| i.key_pressed(key)) && self.view_mode == 0 {
-                let keys = {
-                    let a = self.app.lock_recover();
-                    effective_targets(&a)
-                };
-                if keys.len() > 1 {
-                    worker::batch_local_update(&self.app, &keys, "priority", p);
-                } else if let Some((repo, number)) = keys.first().cloned() {
-                    worker::local_update(&self.app, &repo, number, "priority", p);
-                }
-                return;
-            }
         }
         // "/" 聚焦搜索框
         if ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
@@ -1919,7 +2221,7 @@ impl EguiApp {
     fn poll_tick(&mut self, ctx: &egui::Context) {
         let interval = {
             let a = self.app.lock_recover();
-            Duration::from_secs(a.cfg.poll_interval_min.max(1) * 60)
+            poll_interval_for(a.cfg.poll_interval_min)
         };
         let elapsed = self.last_poll.elapsed();
         if elapsed >= interval {
@@ -1944,9 +2246,9 @@ impl EguiApp {
 
 impl eframe::App for EguiApp {
     /// 非绘制逻辑（eframe 0.37：窗口被完全遮挡/隐藏时不跑 ui()，只跑 logic()——
-    /// 消息落地/轮询/托盘还原必须在这里，否则窗口被盖住后 worker 消息全堵死，
-    /// 托盘「显示」也永远不生效）。
+    /// 消息落地、轮询和 Windows 托盘还原必须在这里持续执行）。
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.sync_kimi_workspace_root();
         let (current_theme, visible) = {
             let theme = self.app.lock_recover().cfg.theme.clone();
             let visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
@@ -1964,6 +2266,9 @@ impl eframe::App for EguiApp {
         }
         // ── 消息落地 ──
         while let Ok(msg) = self.msg_rx.try_recv() {
+            if let Some(server) = self.web_server.as_ref() {
+                server.forward(msg.clone());
+            }
             self.apply_msg(ctx, msg);
         }
         // F12 = 视口截图存 %TEMP%/prdesk-shot.png（自动化验证读屏用：
@@ -1974,14 +2279,19 @@ impl eframe::App for EguiApp {
         self.transient_tick();
         self.poll_tick(ctx);
 
-        // ── 关窗 → 托盘（而非退出）──
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            tracing::info!("收到 close_requested：隐藏到托盘");
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            #[cfg(windows)]
+            if !self.allow_close {
+                tracing::info!("收到 close_requested：隐藏到托盘");
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.save_geometry(ctx);
+            }
+            #[cfg(not(windows))]
             self.save_geometry(ctx);
         }
 
+        self.sync_inbox_selection();
         self.last_wants_keyboard = ctx.egui_wants_keyboard_input();
         self.last_focus_id = ctx
             .memory(|m| m.focused())
@@ -2033,8 +2343,11 @@ impl eframe::App for EguiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // 真正退出（托盘「退出」）：通知 worker 停命令循环 + 收托盘线程
+        if let Some(server) = self.web_server.take() {
+            let _ = server.stop();
+        }
         let _ = self.cmd_tx.send(Cmd::Shutdown);
+        #[cfg(windows)]
         if let Some(t) = self.tray.as_mut() {
             t.stop();
         }
@@ -2070,25 +2383,26 @@ pub fn apply_font_scale(ctx: &egui::Context, scale: f32) {
     });
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_e| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+struct LoadedRuntime {
+    cfg: Config,
+    db: Db,
+    cfg_path: PathBuf,
+}
 
+fn load_runtime(config_override: Option<PathBuf>) -> anyhow::Result<LoadedRuntime> {
     // 配置锚定：cwd 里的 config.toml 优先（开发期从仓库根跑 exe 时，配置+数据都在
     // 仓库根，cargo clean 清 target/ 不会误伤——真实教训）；cwd 没有则用 exe 旁的
     //（便携分发场景：双击 exe 时配置+数据在 exe 旁，行为不变）。
     let exe_dir = pr_desk_rs::exe_dir();
     let exe_cfg = exe_dir.join("config.toml");
     let cwd_cfg = PathBuf::from("config.toml");
-    let cfg_path = if cwd_cfg.exists() && cwd_cfg != exe_cfg {
-        cwd_cfg
-    } else {
-        exe_cfg
-    };
+    let cfg_path = config_override.unwrap_or_else(|| {
+        if cwd_cfg.exists() && cwd_cfg != exe_cfg {
+            cwd_cfg
+        } else {
+            exe_cfg
+        }
+    });
     let cfg = Config::load(&cfg_path)?;
     // 数据目录跟随配置目录（同上：防 cargo clean 误伤）
     let data_dir = cfg_path.parent().unwrap_or(&exe_dir).join("data");
@@ -2109,6 +2423,83 @@ fn main() -> anyhow::Result<()> {
         active_profile: active_name,
         ..cfg
     };
+    Ok(LoadedRuntime { cfg, db, cfg_path })
+}
+
+struct ServeOptions {
+    config: Option<PathBuf>,
+    bind: std::net::IpAddr,
+    port: u16,
+    enable_web_kimi: bool,
+}
+
+fn parse_serve_options(args: &[std::ffi::OsString]) -> anyhow::Result<ServeOptions> {
+    let mut options = ServeOptions {
+        config: None,
+        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port: 8787,
+        enable_web_kimi: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index]
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("serve options must be valid UTF-8"))?;
+        if flag == "--enable-web-kimi" {
+            options.enable_web_kimi = true;
+            index += 1;
+            continue;
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))?;
+        match flag {
+            "--config" => options.config = Some(PathBuf::from(value)),
+            "--bind" => {
+                options.bind = value
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("bind address must be valid UTF-8"))?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid bind IP address"))?;
+            }
+            "--port" => {
+                options.port = value
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("port must be valid UTF-8"))?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| anyhow::anyhow!("port must be between 1 and 65535"))?;
+            }
+            _ => anyhow::bail!("unknown serve option: {flag}"),
+        }
+        index += 2;
+    }
+    Ok(options)
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_e| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "serve") {
+        let options = parse_serve_options(&args[2..])?;
+        let LoadedRuntime { cfg, db, cfg_path } = load_runtime(options.config)?;
+        return web::run(
+            cfg,
+            db,
+            cfg_path,
+            options.bind,
+            options.port,
+            options.enable_web_kimi,
+        );
+    }
+    let LoadedRuntime { cfg, db, cfg_path } = load_runtime(None)?;
 
     // 窗口几何记忆：配置里有记录才应用（首启不覆盖默认值；小于最小值视为垃圾忽略）
     let (w, h) = match (cfg.window_width, cfg.window_height) {
@@ -2144,7 +2535,6 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(false);
     let profile_names = cfg.profile_names();
     let status_msg = config_status(&cfg);
-    let s_review_prompt = String::new(); // 打开设置页时经 LoadReviewPrompt 重读
 
     eframe::run_native(
         "PR Desk",
@@ -2164,14 +2554,17 @@ fn main() -> anyhow::Result<()> {
                 cc.egui_ctx.clone(),
                 cfg_path.clone(),
             );
-            // 托盘：左键还原 / 右键菜单「显示 / 退出」
-            let lang = cfg.language.clone();
-            let tray = tray::Tray::start(
-                msg_tx.clone(),
-                cc.egui_ctx.clone(),
-                tr(&lang, "tray_show"),
-                tr(&lang, "tray_quit"),
-            );
+            // Windows 托盘：左键还原 / 右键菜单「显示 / 退出」。
+            #[cfg(windows)]
+            let tray = {
+                let lang = cfg.language.clone();
+                tray::Tray::start(
+                    msg_tx.clone(),
+                    cc.egui_ctx.clone(),
+                    tr(&lang, "tray_show"),
+                    tr(&lang, "tray_quit"),
+                )
+            };
 
             // 自动化验证：指令文件监听（仅显式开启；指令经消息泵走 logic()，与 UI 回调同线程）
             if std::env::var_os("PR_DESK_TEST").is_some() {
@@ -2198,7 +2591,7 @@ fn main() -> anyhow::Result<()> {
             let _ = cmd_tx.send(Cmd::RefreshGithub);
             let _ = cmd_tx.send(Cmd::Sync);
 
-            Ok(Box::new(EguiApp {
+            let mut egui_app = EguiApp {
                 app,
                 cmd_tx,
                 msg_rx,
@@ -2230,8 +2623,10 @@ fn main() -> anyhow::Result<()> {
                 kimi_context: None,
                 kimi_key: None,
                 kimi_terminal_cache: HashMap::new(),
+                kimi_workspace: KimiWorkspaceGeneration::new(cfg.kimi_workspace_root_path()),
                 scroll_to: None,
                 inbox_loading: false,
+                inbox_sel_id: None,
                 inbox_sel: None,
                 inbox_scroll_to: None,
                 nd_open: false,
@@ -2249,7 +2644,7 @@ fn main() -> anyhow::Result<()> {
                 copy_picker_open: false,
                 delete_confirm: None,
                 geom_clamped: false,
-                settings_open: unconfigured, // 首启自动打开设置
+                settings_open: false,
                 settings_reset_geometry: true,
                 settings_tab: 0,
                 settings_profile: "local".into(),
@@ -2259,18 +2654,23 @@ fn main() -> anyhow::Result<()> {
                 s_gh_token: String::new(),
                 s_proxy: String::new(),
                 s_repos: String::new(),
-                s_poll: 5,
+                s_poll: Default::default(),
                 s_llm_base: String::new(),
                 s_llm_key: String::new(),
                 s_llm_model: String::new(),
                 s_ocr_path: String::new(),
-                s_review_conc: 3,
-                s_auto_review_on_insert: false,
+                s_review_conc: Default::default(),
+                s_auto_review_on_insert: Default::default(),
                 s_auto_agent_rereview: false,
                 s_agent_review_conc: 2,
-                s_kimi_cli_path: "kimi".into(),
+                s_kimi_cli_path: String::new(),
                 s_kimi_workspace_root: String::new(),
-                s_review_prompt,
+                s_web_bind: cfg.web_bind.clone(),
+                s_web_port: cfg.web_port,
+                s_web_token: cfg.web_token.clone(),
+                s_web_kimi: cfg.web_kimi_enabled,
+                web_server: None,
+                s_review_prompt: String::new(),
                 s_prompt_loading: false,
                 dialog_error: String::new(),
                 model_list: Vec::new(),
@@ -2287,11 +2687,148 @@ fn main() -> anyhow::Result<()> {
                 import_url_open: false,
                 import_url_buf: String::new(),
                 allow_close: false,
+                #[cfg(windows)]
                 tray: Some(tray),
-            }))
+                #[cfg(windows)]
+                tray_msg_tx: msg_tx.clone(),
+                #[cfg(windows)]
+                tray_ctx: cc.egui_ctx.clone(),
+            };
+            if unconfigured {
+                crate::ui_settings::open_settings(&mut egui_app);
+            }
+            Ok(Box::new(egui_app))
         }),
     )
     // eframe 的错误类型不保证 Send+Sync，转字符串收敛进 anyhow
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notification(id: &str, number: i64, title: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "repo": "owner/repo",
+            "number": number,
+            "title": title,
+            "kind": "PullRequest",
+            "url": format!("https://github.com/owner/repo/pull/{number}"),
+            "state": "open"
+        })
+    }
+
+    #[test]
+    fn workspace_generation_invalidates_old_kimi_identity() {
+        let first_root = std::env::temp_dir().join("pr-desk-main-workspace-a");
+        let second_root = std::env::temp_dir().join("pr-desk-main-workspace-b");
+        let mut workspace = KimiWorkspaceGeneration::new(first_root.clone());
+        let old_key =
+            kimi_terminal::KimiKey::new("local".into(), "owner/repo".into(), 7, 1, &first_root);
+        assert!(!workspace.set_root(&first_root));
+        assert_eq!(workspace.generation, 0);
+        assert!(workspace.set_root(&second_root));
+        assert_eq!(workspace.generation, 1);
+        assert!(!old_key.matches_workspace("local", "owner/repo", 7, &second_root));
+        assert!(!workspace.set_root(&second_root));
+        assert_eq!(workspace.generation, 1);
+    }
+
+    #[test]
+    fn inbox_selection_tracks_id_across_reorder_and_language() {
+        let first = notification("thread-a", 1, "first");
+        let second = notification("thread-b", 2, "second");
+        let preview =
+            notification_preview(&[first.clone(), second.clone()], Some("thread-b"), "zh").unwrap();
+        assert_eq!(preview.index, 1);
+        assert_eq!(preview.number, 2);
+        assert_eq!(preview.kind_label, "拉取请求");
+
+        let mut reordered = vec![second, first];
+        reordered[0]["title"] = "updated".into();
+        reordered[0]["state"] = "merged".into();
+        let preview = notification_preview(&reordered, Some("thread-b"), "en").unwrap();
+        assert_eq!(preview.index, 0);
+        assert_eq!(preview.id, "thread-b");
+        assert_eq!(preview.title, "updated");
+        assert_eq!(preview.state, "merged");
+        assert_eq!(preview.kind_label, "Pull Request");
+
+        reordered.remove(0);
+        assert!(notification_preview(&reordered, Some("thread-b"), "en").is_none());
+    }
+
+    #[test]
+    fn inbox_ids_disambiguate_threads_for_the_same_pr() {
+        let first = notification("thread-a", 7, "first thread");
+        let second = notification("thread-b", 7, "second thread");
+        let preview = notification_preview(&[first, second], Some("thread-b"), "en").unwrap();
+        assert_eq!(preview.index, 1);
+        assert_eq!(preview.id, "thread-b");
+        assert_eq!(preview.title, "second thread");
+    }
+
+    #[test]
+    fn inbox_selection_requires_nonempty_stable_id() {
+        let row = notification("", 1, "missing id");
+        assert!(notification_preview(&[row], None, "zh").is_none());
+        assert!(
+            notification_preview(&[notification("thread-a", 1, "first")], Some(""), "zh").is_none()
+        );
+    }
+
+    #[test]
+    fn modal_priority_matches_visual_stacking() {
+        assert_eq!(
+            top_modal(true, true, true, true, true),
+            Some(Modal::DeleteConfirm)
+        );
+        assert_eq!(
+            top_modal(true, true, true, false, true),
+            Some(Modal::CopyPicker)
+        );
+        assert_eq!(
+            top_modal(true, true, false, false, true),
+            Some(Modal::ImportUrl)
+        );
+        assert_eq!(
+            top_modal(true, false, false, false, true),
+            Some(Modal::Settings)
+        );
+        assert_eq!(
+            top_modal(false, false, false, false, true),
+            Some(Modal::Onboarding)
+        );
+        assert_eq!(top_modal(false, false, false, false, false), None);
+    }
+
+    #[test]
+    fn page_size_uses_view_row_height_and_current_viewport() {
+        assert_eq!(page_rows_for(0, 600.0), 19);
+        assert_eq!(page_rows_for(1, 600.0), 15);
+        assert_eq!(page_rows_for(0, 760.0), 25);
+        assert_eq!(page_rows_for(1, 760.0), 20);
+        assert_eq!(page_rows_for(0, 100.0), 1);
+    }
+
+    #[test]
+    fn inbox_only_actions_match_real_hotkey_scope() {
+        assert!(action_enabled(1, Action::OpenBrowser));
+        assert!(action_enabled(1, Action::Activate));
+        assert!(action_enabled(1, Action::PageDown));
+        assert!(!action_enabled(1, Action::TogglePinned));
+        assert!(!action_enabled(1, Action::SetPriority(1)));
+        assert!(action_enabled(0, Action::TogglePinned));
+        assert!(action_enabled(0, Action::SetPriority(1)));
+    }
+
+    #[test]
+    fn runtime_poll_uses_shared_normalized_bounds() {
+        assert_eq!(poll_interval_for(0), Duration::from_secs(60));
+        assert_eq!(poll_interval_for(5), Duration::from_secs(300));
+        assert_eq!(poll_interval_for(u64::MAX), Duration::from_secs(120 * 60));
+    }
 }
