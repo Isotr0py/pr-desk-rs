@@ -125,22 +125,29 @@ pub fn top_bar(app: &mut EguiApp, ui: &mut Ui) {
                 recompute_flat(&mut a);
             }
             ui.separator();
-            // 视图切换：列表 / Inbox
-            for (i, t) in [tr(&lang, "tab_list"), tr(&lang, "tab_inbox")]
-                .iter()
-                .enumerate()
+            // 视图切换：列表 / Inbox / Needs-you
+            let needs_you_count = app.app.lock_recover().needs_you.len();
+            let needs_you_label = if needs_you_count == 0 {
+                tr(&lang, "tab_needs_you").to_string()
+            } else {
+                format!("{} ({needs_you_count})", tr(&lang, "tab_needs_you"))
+            };
+            for (i, t) in [
+                tr(&lang, "tab_list").to_string(),
+                tr(&lang, "tab_inbox").to_string(),
+                needs_you_label,
+            ]
+            .iter()
+            .enumerate()
             {
-                if ui
-                    .selectable_label(app.view_mode == i, *t)
-                    .on_hover_text(tr(&lang, if i == 0 { "tab_list" } else { "tab_inbox" }))
-                    .clicked()
-                    && app.view_mode != i
-                {
+                if ui.selectable_label(app.view_mode == i, t).clicked() && app.view_mode != i {
                     app.view_mode = i;
                     if i == 1 {
-                        // 首次进 Inbox：拉取通知（加载态，不显示误导空态）
                         app.inbox_loading = true;
                         let _ = app.cmd_tx.send(Cmd::FetchInbox);
+                    } else if i == 2 {
+                        app.app.lock_recover().needs_you_loading = true;
+                        let _ = app.cmd_tx.send(Cmd::LoadNeedsYou);
                     }
                 }
             }

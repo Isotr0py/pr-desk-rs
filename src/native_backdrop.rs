@@ -89,6 +89,10 @@ impl NativeBackdrop {
     pub fn clear_alpha(&self) -> u8 {
         clear_alpha_for(self.mode())
     }
+
+    pub fn restore(&self) {
+        self.platform.restore();
+    }
 }
 
 fn framebuffer_has_alpha(alpha_bits: Option<i32>) -> bool {

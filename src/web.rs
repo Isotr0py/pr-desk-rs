@@ -796,6 +796,7 @@ fn detail_json(state: &WebState, snapshot: worker::DetailSnapshot) -> Value {
         files_json,
         importance,
         review,
+        agent_review: _,
         mut review_status,
         mut review_progress,
         head_sha,

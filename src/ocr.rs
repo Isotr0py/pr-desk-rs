@@ -1260,6 +1260,7 @@ struct ReviewWorktree {
     path: PathBuf,
     index_path: PathBuf,
     result_path: PathBuf,
+    remove_on_drop: bool,
 }
 
 impl ReviewWorktree {
@@ -1284,6 +1285,7 @@ impl ReviewWorktree {
             index_path: path.join(".review-index"),
             result_path: path.join("result.json"),
             path,
+            remove_on_drop: true,
         };
         write_repository_gitdir(&review.path, &snapshot.mirror_path)?;
         let mut checkout = Command::new("git");
@@ -1319,12 +1321,29 @@ impl ReviewWorktree {
     fn result_path(&self) -> &Path {
         &self.result_path
     }
+
+    fn into_persistent_path(mut self) -> PathBuf {
+        self.remove_on_drop = false;
+        self.path.clone()
+    }
 }
 
 impl Drop for ReviewWorktree {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if self.remove_on_drop {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
+}
+
+pub async fn create_agent_worktree(
+    snapshot: &OcrGitSnapshot,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+) -> Result<PathBuf> {
+    Ok(ReviewWorktree::create(snapshot, cancel, lang)
+        .await?
+        .into_persistent_path())
 }
 
 /// 使用调用方固定的同一份 Diff 快照运行 OCR。
@@ -2602,6 +2621,12 @@ mod tests {
         let second_path = second_review.path().to_path_buf();
         drop(second_review);
         assert!(!second_path.exists());
+
+        let agent_path = create_agent_worktree(&snapshot, None, "zh").await.unwrap();
+        assert!(agent_path.join("file.txt").is_file());
+        assert!(agent_path.join(".git").is_file());
+        assert!(agent_path.exists());
+        std::fs::remove_dir_all(&agent_path).unwrap();
 
         let invalid_snapshot = OcrGitSnapshot {
             path: snapshot.path.clone(),

@@ -15,6 +15,7 @@ pub struct PrContext {
     pub title: String,
     pub body: String,
     pub diff: String,
+    pub agent_session_id: Option<String>,
 }
 
 impl PrContext {
@@ -32,6 +33,7 @@ impl PrContext {
             title: meta["title"].as_str().unwrap_or("").to_string(),
             body: meta["body"].as_str().unwrap_or("").to_string(),
             diff,
+            agent_session_id: None,
         }
     }
 
@@ -121,6 +123,7 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
             "title": context.title,
             "pull_ref": format!("refs/pull/{}/head", context.number),
             "remote": remote,
+            "agent_session_id": context.agent_session_id,
         }))?,
     )?;
     pr_desk_rs::ocr::write_context_file_atomic(
@@ -147,6 +150,7 @@ pub struct KimiTerminal {
     key: KimiKey,
     runtime: TerminalRuntime<PtyBackend>,
     last_response: Option<TerminalResponse>,
+    initial_size: (u16, u16),
     swarm_startup_pending: bool,
 }
 
@@ -164,6 +168,18 @@ pub(crate) fn kimi_launch_args(fresh: bool) -> Vec<String> {
     args
 }
 
+fn kimi_launch_args_for_context(context: &PrContext, fresh: bool) -> Vec<String> {
+    if !fresh
+        && let Some(session_id) = context
+            .agent_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+    {
+        return vec!["--yolo".into(), "--session".into(), session_id.to_string()];
+    }
+    kimi_launch_args(fresh)
+}
+
 pub(crate) fn kimi_pty_config(
     cfg: &Config,
     context: &PrContext,
@@ -177,7 +193,7 @@ pub(crate) fn kimi_pty_config(
         .into_owned();
     Ok(PtyConfig {
         shell: Some(shell),
-        args: kimi_launch_args(fresh),
+        args: kimi_launch_args_for_context(context, fresh),
         cwd: Some(prepare_context_dir(context, workspace_root)?),
         env: pr_desk_rs::ocr::git_network_env(cfg),
         initial_size,
@@ -211,6 +227,7 @@ impl KimiTerminal {
             key,
             runtime: TerminalRuntime::with_config(backend, config),
             last_response: None,
+            initial_size: (100, 32),
             swarm_startup_pending: true,
         })
     }
@@ -244,9 +261,12 @@ impl KimiTerminal {
     }
 
     pub fn dimensions(&self) -> Option<(u16, u16)> {
-        self.last_response
-            .as_ref()
-            .map(|response| (response.cols, response.rows))
+        Some(
+            self.last_response
+                .as_ref()
+                .map(|response| (response.cols, response.rows))
+                .unwrap_or(self.initial_size),
+        )
     }
 
     pub fn has_focus(&self) -> bool {
@@ -284,6 +304,21 @@ mod tests {
         assert!(!kimi_cli_is_ready("Kimi is starting"));
         assert!(kimi_cli_is_ready("Welcome to Kimi Code!"));
         assert!(kimi_cli_is_ready("MCP server \"plugin\" connected"));
+    }
+
+    #[test]
+    fn agent_session_controls_resume_arguments() {
+        let mut context = PrContext::default();
+        assert_eq!(
+            kimi_launch_args_for_context(&context, false),
+            vec!["--yolo", "--continue"]
+        );
+        context.agent_session_id = Some("session-42".into());
+        assert_eq!(
+            kimi_launch_args_for_context(&context, false),
+            vec!["--yolo", "--session", "session-42"]
+        );
+        assert_eq!(kimi_launch_args_for_context(&context, true), vec!["--yolo"]);
     }
 
     fn prepare_published_context(context: &PrContext, root: &Path) -> Result<PathBuf> {
@@ -350,6 +385,7 @@ mod tests {
         assert_eq!(pr_json["base_repo"].as_str(), Some("canonical/base"));
         assert_eq!(pr_json["pull_ref"].as_str(), Some("refs/pull/42/head"));
         assert_eq!(pr_json["remote"].as_str(), Some("pr-desk-pr-42"));
+        assert!(pr_json["agent_session_id"].is_null());
         let agents = std::fs::read_to_string(first.join("AGENTS.md")).unwrap();
         assert!(agents.contains("git show <sha>:path"));
         assert!(agents.contains("git grep <pattern> <sha>"));

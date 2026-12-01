@@ -878,6 +878,8 @@ fn quality_provenance_labels(
 }
 
 fn quality_tab(app: &mut EguiApp, ui: &mut Ui, rv: &ReviewProps, lang: &str) {
+    crate::ui_agent::agent_review_section(app, ui);
+    ui.separator();
     let (running, progress) = app
         .panel
         .as_ref()
