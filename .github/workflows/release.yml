@@ -1,8 +1,8 @@
-name: release
+name: Build and Release
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -23,6 +23,9 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-gnu
             name: windows-x86_64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: linux-x86_64
           - os: macos-latest
             target: aarch64-apple-darwin
             name: macos-arm64
@@ -46,6 +49,22 @@ jobs:
       - name: Add MinGW to PATH (windows-gnu linker)
         if: runner.os == 'Windows'
         run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
 
       - uses: Swatinem/rust-cache@v2
         with:
