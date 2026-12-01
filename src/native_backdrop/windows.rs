@@ -62,7 +62,7 @@ impl PlatformBackdrop {
             return;
         }
 
-        let dark = request == BackdropRequest::Glass { dark: true };
+        let dark = request.dark();
         if self.dark_titlebar != Some(dark) {
             if let Some(hwnd) = hwnd {
                 set_dark_titlebar(hwnd, dark);
@@ -71,7 +71,7 @@ impl PlatformBackdrop {
         }
 
         match request {
-            BackdropRequest::Disabled => {
+            BackdropRequest::Opaque { .. } => {
                 self.mode = BackdropMode::Opaque;
                 self.backdrop_type = None;
                 self.last_hresult =
@@ -87,6 +87,11 @@ impl PlatformBackdrop {
                 self.mode = glass_mode(alpha_capable, result);
                 self.last_hresult = Some(result.err().unwrap_or(S_OK));
                 self.backdrop_type = result.ok().filter(|_| self.mode == BackdropMode::Native);
+                if self.mode != BackdropMode::Native {
+                    if let Some(hwnd) = hwnd {
+                        let _ = set_backdrop(hwnd, DWMSBT_NONE);
+                    }
+                }
             }
         }
     }
@@ -176,11 +181,26 @@ mod tests {
     }
 
     #[test]
+    fn every_theme_request_updates_titlebar_darkness() {
+        let mut backdrop = PlatformBackdrop::default();
+        for request in [
+            BackdropRequest::Opaque { dark: true },
+            BackdropRequest::Opaque { dark: false },
+            BackdropRequest::Glass { dark: true },
+            BackdropRequest::Glass { dark: false },
+            BackdropRequest::Opaque { dark: true },
+        ] {
+            backdrop.sync(None, request, false, true);
+            assert_eq!(backdrop.dark_titlebar, Some(request.dark()));
+        }
+    }
+
+    #[test]
     fn missing_handle_and_regular_theme_use_safe_modes() {
         let mut backdrop = PlatformBackdrop::default();
         backdrop.sync(None, BackdropRequest::Glass { dark: true }, true, true);
         assert_eq!(backdrop.mode(), BackdropMode::Gradient);
-        backdrop.sync(None, BackdropRequest::Disabled, true, true);
+        backdrop.sync(None, BackdropRequest::Opaque { dark: false }, true, true);
         assert_eq!(backdrop.mode(), BackdropMode::Opaque);
     }
 }

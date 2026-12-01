@@ -19,6 +19,10 @@ pub fn is_glass(name: &str) -> bool {
     matches!(name, "glass-light" | "glass-dark")
 }
 
+pub fn is_dark(name: &str) -> bool {
+    matches!(normalize(name), "dark" | "glass-dark")
+}
+
 pub fn label_key(name: &str) -> &'static str {
     match normalize(name) {
         "dark" => "theme_name_dark",
@@ -30,7 +34,7 @@ pub fn label_key(name: &str) -> &'static str {
 
 pub fn apply(ctx: &Context, name: &str) {
     let name = normalize(name);
-    let dark = matches!(name, "dark" | "glass-dark");
+    let dark = is_dark(name);
     ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
     ctx.set_visuals(visuals_for(name));
     ctx.request_repaint();
@@ -41,7 +45,7 @@ pub fn paint_background(ctx: &Context, name: &str) {
         return;
     }
     let rect = ctx.content_rect();
-    let dark = name == "glass-dark";
+    let dark = is_dark(name);
     let (top_left, top_right, bottom_left, bottom_right, glow_a, glow_b) = if dark {
         (
             Color32::from_rgb(15, 23, 42),
@@ -224,7 +228,7 @@ fn glass_visuals(dark: bool) -> Visuals {
 }
 
 pub fn terminal_theme(name: &str) -> egui_xterm::Theme {
-    let dark = matches!(name, "dark" | "glass-dark");
+    let dark = is_dark(name);
     let glass = is_glass(name);
     let mut theme = if dark {
         egui_xterm::Theme::dark()
@@ -259,6 +263,23 @@ pub fn terminal_background_opacity(name: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regular_and_glass_themes_share_darkness_semantics() {
+        let ctx = Context::default();
+        for (name, dark) in [
+            ("light", false),
+            ("dark", true),
+            ("glass-light", false),
+            ("glass-dark", true),
+        ] {
+            assert_eq!(is_dark(name), dark);
+            apply(&ctx, name);
+            assert_eq!(ctx.global_style().visuals.dark_mode, dark);
+            assert_eq!(visuals_for(name).dark_mode, dark);
+        }
+        assert!(!is_dark("unknown"));
+    }
 
     #[test]
     fn glass_variants_use_matching_color_semantics() {

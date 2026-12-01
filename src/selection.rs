@@ -36,9 +36,7 @@ pub fn extend_range(selection: &mut Vec<PrKey>, view: &[PrKey], anchor: &PrKey, 
     let ai = view.iter().position(|k| k == anchor);
     let ti = view.iter().position(|k| k == target);
     let (Some(ai), Some(ti)) = (ai, ti) else {
-        if !is_selected(selection, target) {
-            selection.push(target.clone());
-        }
+        select_single(selection, target);
         return;
     };
     let (lo, hi) = if ai <= ti { (ai, ti) } else { (ti, ai) };
@@ -119,13 +117,21 @@ mod tests {
     #[test]
     fn extend_range_missing_endpoint_falls_back_to_single() {
         let view = vec![k("o/r", 1), k("o/r", 2)];
-        let mut s = Vec::new();
-        // anchor 不在视图（被过滤/折叠掉）：退化为单选 target
-        extend_range(&mut s, &view, &k("o/r", 99), &k("o/r", 2));
-        assert_eq!(s, vec![k("o/r", 2)]);
-        // 两端任一缺失都走同一退化分支（target 恒为被点行，正常路径必在视图内）
+        let target = k("o/r", 2);
+        let mut s = vec![k("o/r", 1), k("x/y", 7)];
+        // anchor 不在视图（被过滤/折叠掉）：退化为单选 target，清除隐藏旧项
+        extend_range(&mut s, &view, &k("o/r", 99), &target);
+        assert_eq!(s, vec![target.clone()]);
+        // 批量目标也只由 target 决定：已置位的 target 应清除，而非被隐藏旧项的 0 反转
+        let values = s
+            .iter()
+            .map(|key| if key == &target { 1 } else { 0 })
+            .collect::<Vec<_>>();
+        assert_eq!(batch_toggle_target(values.iter()), 0);
+        // target 不在视图时走同一退化分支，同样不保留旧集合
+        let mut s = vec![k("o/r", 1), k("x/y", 7)];
         extend_range(&mut s, &view, &k("o/r", 1), &k("o/r", 99));
-        assert_eq!(s, vec![k("o/r", 2), k("o/r", 99)]);
+        assert_eq!(s, vec![k("o/r", 99)]);
     }
 
     #[test]

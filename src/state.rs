@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -31,6 +32,7 @@ impl<T> LockRecover<T> for Mutex<T> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AutoReviewJob {
     pub profile: String,
+    pub generation: u64,
     pub repo: String,
     pub number: i64,
 }
@@ -38,6 +40,7 @@ pub struct AutoReviewJob {
 pub enum Cmd {
     RefreshGithub,
     Sync,
+    SyncAssigned,
     FetchDiff {
         repo: String,
         number: i64,
@@ -87,6 +90,7 @@ pub enum Cmd {
     }, // 详情面板「AI 评审」：LLM 评审并入库
     QueueAutoReviews {
         profile: String,
+        generation: u64,
         keys: Vec<(String, i64)>,
     },
     AutoReviewSettled {
@@ -174,6 +178,7 @@ pub enum Msg {
     DiffParsed {
         repo: String,
         number: i64,
+        head_sha: String,
         files: Vec<DiffFileData>,
     },
     InboxRows(Vec<Value>),
@@ -264,8 +269,8 @@ pub struct DiffFileData {
 #[derive(Clone, Default)]
 pub struct ReviewProps {
     pub has: bool,
-    pub score: f32,
-    // 结构化分项（中文标签 + 分数）
+    pub score: Option<f32>,
+    // 结构化分项（当前语言的标签 + 分数）
     pub dimensions: Vec<(String, f32)>,
     pub summary: String,
     // 体量行，如 "XL（+2122/-23，24 个文件）"；缺字段时给空串
@@ -273,6 +278,28 @@ pub struct ReviewProps {
     pub flagged: Vec<String>,
     pub reviewed_at: String,
     pub comments: Vec<OcrCommentRow>,
+    pub head_sha: String,
+    pub scoring_version: String,
+}
+
+#[derive(Clone, Default)]
+pub struct ImportanceFactorProps {
+    pub group: String,
+    pub label: String,
+    pub label_key: String,
+    pub points: i32,
+    pub max_points: u32,
+    pub evidence: String,
+    pub rule_evidence: String,
+}
+
+#[derive(Clone, Default)]
+pub struct ImportanceProps {
+    pub score: Option<f32>,
+    pub factors: Vec<ImportanceFactorProps>,
+    pub method: String,
+    pub version: String,
+    pub updated_at: String,
 }
 
 /// 详情面板一次装配的全部数据（Msg::Panel 负载）。
@@ -290,6 +317,7 @@ pub struct PanelData {
     pub convo: Vec<PlainConvoEntry>,
     pub checks_json: String,
     pub files_json: String,
+    pub importance: ImportanceProps,
     pub review: ReviewProps,
     // 评审三态："" = 无活动；"running" / "failed" / "done"
     pub review_status: String,
@@ -492,13 +520,76 @@ pub fn review_props(review: Option<&Value>, lang: &str) -> ReviewProps {
         .collect();
     ReviewProps {
         has: true,
-        score: rv["score"].as_f64().unwrap_or(0.0) as f32,
+        score: rv["score"].as_f64().map(|score| score as f32),
         dimensions,
         summary,
         size_line: size_line(rv, lang),
         flagged,
         reviewed_at: rv["reviewed_at"].as_str().unwrap_or("").to_string(),
         comments: ocr_comment_rows(rv),
+        head_sha: rv["head_sha"].as_str().unwrap_or("").to_string(),
+        scoring_version: rv["scoring_version"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+pub fn importance_props(row: Option<&Value>, lang: &str) -> ImportanceProps {
+    let Some(row) = row else {
+        return ImportanceProps::default();
+    };
+    let Some(score) = row["importance_score"].as_f64() else {
+        return ImportanceProps::default();
+    };
+    let factors = json_field(row, "importance_factors")
+        .and_then(|factors| factors.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|factor| {
+            let key = factor["key"].as_str().unwrap_or("");
+            let group = factor["group"].as_str().unwrap_or(key);
+            let group = match group {
+                "severity" => "how_bad",
+                "reach" => "community",
+                other => other,
+            };
+            let label_key = match group {
+                "how_bad" => "importance_group_how_bad",
+                "who_it_hits" => "importance_group_who_it_hits",
+                "release" => "importance_group_release",
+                "evidence" => "importance_group_evidence",
+                "community" => "importance_group_community",
+                "pr_signals" => "importance_group_pr_signals",
+                "penalty" => "importance_group_penalty",
+                _ => "importance_factor_unknown",
+            };
+            let evidence = factor["evidence"].as_str().unwrap_or("");
+            let evidence = evidence
+                .strip_prefix("智能校准: ")
+                .or_else(|| evidence.strip_prefix("K3: "))
+                .unwrap_or(evidence);
+            let (reason, rule_evidence) = evidence
+                .split_once(" | Rule evidence: ")
+                .map(|(reason, rule)| (reason.to_string(), rule.to_string()))
+                .unwrap_or_else(|| (evidence.to_string(), evidence.to_string()));
+            ImportanceFactorProps {
+                group: group.to_string(),
+                label: tr(lang, label_key).to_string(),
+                label_key: label_key.to_string(),
+                points: factor["points"].as_i64().unwrap_or(0) as i32,
+                max_points: factor["max_points"].as_u64().unwrap_or(0) as u32,
+                evidence: reason,
+                rule_evidence,
+            }
+        })
+        .collect();
+    ImportanceProps {
+        score: Some(score as f32),
+        factors,
+        method: row["importance_method"].as_str().unwrap_or("").to_string(),
+        version: row["importance_version"].as_str().unwrap_or("").to_string(),
+        updated_at: row["importance_updated_at"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -508,12 +599,12 @@ pub fn review_props(review: Option<&Value>, lang: &str) -> ReviewProps {
 /// 容量来自配置 review_concurrency（设置页可改，保存即时生效）。
 pub struct ReviewSlots {
     pub capacity: usize,
-    standard_inflight: HashSet<(String, i64)>,
+    standard_inflight: HashSet<(String, String, i64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SlotError {
-    AlreadyRunning, // 同一 PR 已有评审在跑
+    AlreadyRunning, // 同一档案的同一 PR 已有评审在跑
     AtCapacity,     // 槽位已满
 }
 
@@ -529,28 +620,31 @@ impl ReviewSlots {
         self.standard_inflight.len() >= self.capacity
     }
 
-    pub fn try_acquire(&mut self, repo: &str, number: i64) -> Result<(), SlotError> {
-        if self.standard_inflight.contains(&(repo.to_string(), number)) {
+    pub fn try_acquire(&mut self, profile: &str, repo: &str, number: i64) -> Result<(), SlotError> {
+        let key = (profile.to_string(), repo.to_string(), number);
+        if self.standard_inflight.contains(&key) {
             return Err(SlotError::AlreadyRunning);
         }
         if self.at_capacity() {
             return Err(SlotError::AtCapacity);
         }
-        self.standard_inflight.insert((repo.to_string(), number));
+        self.standard_inflight.insert(key);
         Ok(())
     }
 
-    pub fn release(&mut self, repo: &str, number: i64) {
-        self.standard_inflight.remove(&(repo.to_string(), number));
+    pub fn release(&mut self, profile: &str, repo: &str, number: i64) {
+        self.standard_inflight
+            .remove(&(profile.to_string(), repo.to_string(), number));
     }
 
-    /// 面板打开时查询：该 PR 是否有评审任务。
-    pub fn is_running(&self, repo: &str, number: i64) -> bool {
-        self.standard_inflight.contains(&(repo.to_string(), number))
+    /// 面板打开时查询：该档案的该 PR 是否有评审任务。
+    pub fn is_running(&self, profile: &str, repo: &str, number: i64) -> bool {
+        self.standard_inflight
+            .contains(&(profile.to_string(), repo.to_string(), number))
     }
 
-    pub fn is_standard_review_running(&self, repo: &str, number: i64) -> bool {
-        self.standard_inflight.contains(&(repo.to_string(), number))
+    pub fn is_standard_review_running(&self, profile: &str, repo: &str, number: i64) -> bool {
+        self.is_running(profile, repo, number)
     }
 
     /// 设置页调整并发数（不影响已占用的槽位）。
@@ -562,13 +656,16 @@ impl ReviewSlots {
 /// 槽位 RAII 守卫：任务结束时释放普通预评审槽位。
 pub struct SlotGuard {
     pub slots: Arc<Mutex<ReviewSlots>>,
+    pub profile: String,
     pub repo: String,
     pub number: i64,
 }
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        self.slots.lock_recover().release(&self.repo, self.number);
+        self.slots
+            .lock_recover()
+            .release(&self.profile, &self.repo, self.number);
     }
 }
 
@@ -606,14 +703,15 @@ pub struct App {
     pub status_msg_at: Option<std::time::Instant>, // 临时消息写入时刻（egui 侧按 6s 到期清除，替代 Slint Timer）
     pub gh_refreshing: bool,                       // GitHub 刷新在途（顶栏转圈 + 连点去重）
     pub sync_inflight: bool,                       // 同步在途（顶栏转圈 + 连点/定时去重）
-    pub inbox: Vec<Value>,                         // 最近一批通知行（未过滤；repo 下拉由此去重）
-    pub inbox_view: Vec<Value>, // 仓库过滤后的通知行（inbox_activated 按下标取 thread id）
-    pub inbox_filter: String,   // Inbox 仓库过滤（"" = 全部）
-    pub inbox_all: bool,        // 通知拉取范围：true = 含已读（&all=true），false = 只看未读
-    pub inbox_page: u32,        // 已加载到的页码（每页 50 条；「加载更多」追加下一页）
-    pub inbox_has_more: bool,   // 是否还有下一页可加载
-    pub inbox_loading_more: bool, // 「加载更多」进行中（防重入）
-    pub inbox_fetching: bool,   // 通知拉取在飞（fetch_inbox 在飞去重：并发触发合并为一次+补跑）
+    pub assigned_sync_inflight: bool, // Assigned PR 搜索/入库在途（顶栏转圈 + 连点去重）
+    pub inbox: Vec<Value>,            // 最近一批通知行（未过滤；repo 下拉由此去重）
+    pub inbox_view: Vec<Value>,       // 仓库过滤后的通知行（inbox_activated 按下标取 thread id）
+    pub inbox_filter: String,         // Inbox 仓库过滤（"" = 全部）
+    pub inbox_all: bool,              // 通知拉取范围：true = 含已读（&all=true），false = 只看未读
+    pub inbox_page: u32,              // 已加载到的页码（每页 50 条；「加载更多」追加下一页）
+    pub inbox_has_more: bool,         // 是否还有下一页可加载
+    pub inbox_loading_more: bool,     // 「加载更多」进行中（防重入）
+    pub inbox_fetching: bool, // 通知拉取在飞（fetch_inbox 在飞去重：并发触发合并为一次+补跑）
     pub inbox_fetch_again: bool, // 在飞期间又来拉取需求：结束后补跑一次
     pub inbox_detail: Option<(String, i64, String, String)>, // 预览面板当前行（repo, number, kind, url）
     pub inbox_added: bool, // 预览面板当前行「已加入」标记（InboxRows 重发时重算）
@@ -621,14 +719,35 @@ pub struct App {
     pub rate_limit: Arc<Mutex<Option<u64>>>, // GitHub X-RateLimit-Remaining 共享状态
     pub last_sync: sync::SharedLastSync, // 最近同步成功时间
     pub review_slots: Arc<Mutex<ReviewSlots>>, // 预评审并发槽（worker 与 UI 侧共享）
+    pub profile_generation: u64, // 单调代际：A→B→A 时旧任务也不能写回
+    pub generation_profile: String,
+    pub generation_endpoint: String,
+    pub background_cancels: std::collections::HashMap<u64, Vec<Arc<AtomicBool>>>,
+    pub inbox_epoch: u64, // 全量/分页共用的通知视图代际
+    pub inbox_all_observed: Option<bool>,
+    pub inbox_fetch_id: u64,
+    pub inbox_more_id: u64,
 }
 
 impl App {
     pub fn new(cfg: Config, db: Db) -> Self {
+        let generation_profile = cfg.active_profile.clone();
+        let generation_endpoint = cfg
+            .active_sync()
+            .map(|profile| profile.server_url.trim_end_matches('/').to_string())
+            .unwrap_or_default();
         Self {
             review_slots: Arc::new(Mutex::new(ReviewSlots::new(
                 cfg.review_concurrency as usize,
             ))),
+            profile_generation: 1,
+            generation_profile,
+            generation_endpoint,
+            background_cancels: Default::default(),
+            inbox_epoch: 1,
+            inbox_all_observed: None,
+            inbox_fetch_id: 0,
+            inbox_more_id: 0,
             cfg,
             db,
             rows: Vec::new(),
@@ -647,6 +766,7 @@ impl App {
             status_msg_at: None,
             gh_refreshing: false,
             sync_inflight: false,
+            assigned_sync_inflight: false,
             inbox: Vec::new(),
             inbox_view: Vec::new(),
             inbox_filter: String::new(),
@@ -682,17 +802,18 @@ pub fn panel_matches(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> bool {
         .unwrap_or(false)
 }
 
+pub fn head_matches(current: Option<&str>, expected: &str) -> bool {
+    !expected.is_empty() && current == Some(expected)
+}
+
 /// 当前过滤词 + 高分快筛下可见行的原始下标。
 pub fn filtered_view(rows: &[Value], filter: &str, min_score: f32) -> Vec<usize> {
     let q = filter.trim().to_lowercase();
     rows.iter()
         .enumerate()
         .filter(|(_, r)| {
-            // 高分快筛：min_score > 0 时只保留达到阈值的行（未评审 score=0 被滤掉）
-            if min_score > 0.0 && (r["score"].as_f64().unwrap_or(0.0) as f32) < min_score {
-                return false;
-            }
-            q.is_empty() || row_matches(r, &q)
+            pr_desk_rs::passes_high_quality_filter(r["score"].as_f64(), min_score)
+                && (q.is_empty() || row_matches(r, &q))
         })
         .map(|(i, _)| i)
         .collect()
@@ -756,27 +877,6 @@ pub fn effective_targets(a: &App) -> Vec<(String, i64)> {
     } else {
         a.selected.clone().into_iter().collect()
     }
-}
-
-/// 多选状态摘要（喂给右键菜单/操作条）：数量 + 三个「全部已置位」标志。
-/// 标志从当前行数据现读；行已被滤掉的身份按「未置位」计（偏向显示 Pin/Add/Skip）。
-pub fn selection_summary(a: &App) -> (usize, bool, bool, bool) {
-    let n = a.selection.len();
-    if n == 0 {
-        return (0, false, false, false);
-    }
-    let field_all = |field: &str| {
-        a.selection.iter().all(|(r, num)| {
-            find_row(a, r, *num)
-                .and_then(|i| a.rows[i][field].as_i64())
-                .unwrap_or(0)
-                != 0
-        })
-    };
-    let all_rejected = a.selection.iter().all(|(r, num)| {
-        find_row(a, r, *num).and_then(|i| a.rows[i]["status"].as_str()) == Some("rejected")
-    });
-    (n, field_all("pinned"), field_all("on_board"), all_rejected)
 }
 
 // ── 行展示辅助（移植自已删除的 model.rs 的纯逻辑部分）──
@@ -845,7 +945,7 @@ pub fn activity_text(r: &Value, lang: &str) -> String {
     }
 }
 
-/// 大小写不敏感子串匹配：title / number（query 可带 # 前缀）/ author / repo。
+/// 大小写不敏感子串匹配：title / number（query 可带 # 前缀）/ author / assignees / repo。
 /// 内部自行转小写（调用方无需预处理）。
 pub fn row_matches(r: &Value, query: &str) -> bool {
     let q = query.trim().trim_start_matches('#').to_lowercase();
@@ -856,16 +956,15 @@ pub fn row_matches(r: &Value, query: &str) -> bool {
     hit(r["title"].as_str().unwrap_or(""))
         || hit(r["author"].as_str().unwrap_or(""))
         || hit(r["repo"].as_str().unwrap_or(""))
+        || assignees(r).iter().any(|s| hit(s))
         || r["number"]
             .as_i64()
             .map(|n| n.to_string())
             .is_some_and(|n| n.contains(&q))
 }
 
-/// 作者所属组织列表。GitHub/sync 侧在行数据上提供 `author_orgs` 字段时生效，
-/// 兼容 JSON 数组与 JSON 字符串两种形态；没有该字段时返回空 Vec。
-pub fn author_orgs(r: &Value) -> Vec<String> {
-    match &r["author_orgs"] {
+fn string_list_field(r: &Value, key: &str) -> Vec<String> {
+    match &r[key] {
         Value::Array(a) => a
             .iter()
             .filter_map(|v| v.as_str())
@@ -880,6 +979,16 @@ pub fn author_orgs(r: &Value) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// 作者所属组织列表。GitHub/sync 侧在行数据上提供 `author_orgs` 字段时生效。
+pub fn author_orgs(r: &Value) -> Vec<String> {
+    string_list_field(r, "author_orgs")
+}
+
+/// PR 指派人 login 列表，兼容 JSON 数组与 JSON 字符串两种形态。
+pub fn assignees(r: &Value) -> Vec<String> {
+    string_list_field(r, "assignees")
 }
 
 /// 头像字母降级的单字母：作者名首字符大写（空 → "?"）。
@@ -953,32 +1062,34 @@ pub fn inbox_filtered(a: &App) -> Vec<Value> {
 
 // ── 详情面板装配的纯逻辑 ──
 
-/// 评审结论推导：取 time（submitted_at）最新一条 approved/changes_requested 为准；
-/// 只有 commented → "commented"；无评审 → None。dismissed 不计。
+/// 每位作者先取最新状态；dismissed 会使该作者此前的 approval/CR 失效，
+/// 再把各作者当前有效的 decisive 状态按时间聚合。
 pub fn derive_review_decision(reviews: &[Value]) -> Option<&'static str> {
-    let mut latest: Option<(&str, &'static str)> = None; // (time, decision)
-    for r in reviews {
-        let decision = match r["state"].as_str().unwrap_or("") {
-            "approved" => "approved",
-            "changes_requested" => "changes_requested",
-            _ => continue,
-        };
-        let time = r["time"].as_str().unwrap_or("");
-        if latest.is_none_or(|(t, _)| time >= t) {
-            latest = Some((time, decision));
+    let mut by_author: std::collections::HashMap<&str, (&str, &str, usize)> = Default::default();
+    for (index, review) in reviews.iter().enumerate() {
+        let author = review["author"].as_str().unwrap_or("");
+        let state = review["state"].as_str().unwrap_or("");
+        let time = review["time"].as_str().unwrap_or("");
+        if by_author
+            .get(author)
+            .is_none_or(|(old_time, _, _)| time >= *old_time)
+        {
+            by_author.insert(author, (time, state, index));
         }
     }
-    if let Some((_, d)) = latest {
-        return Some(d);
+    let mut current: Vec<_> = by_author.into_values().collect();
+    current.sort_by(|a, b| (a.0, a.2).cmp(&(b.0, b.2)));
+    if let Some(decision) = current.iter().rev().find_map(|(_, state, _)| match *state {
+        "approved" => Some("approved"),
+        "changes_requested" => Some("changes_requested"),
+        _ => None,
+    }) {
+        return Some(decision);
     }
-    if reviews
+    current
         .iter()
-        .any(|r| r["state"].as_str() == Some("commented"))
-    {
-        Some("commented")
-    } else {
-        None
-    }
+        .any(|(_, state, _)| *state == "commented")
+        .then_some("commented")
 }
 
 /// extras_detail / recent_commits → (会话条目 JSON, Checks JSON)。
@@ -999,13 +1110,13 @@ pub fn drawer_extras_json(r: &Value) -> (String, String) {
             }
             if let Some(runs) = detail["check_runs"].as_array() {
                 for c in runs {
+                    let state = pr_desk_rs::github::CheckState::from_check_run(
+                        c["status"].as_str(),
+                        c["conclusion"].as_str(),
+                    );
                     checks.push(serde_json::json!({
                         "name": c["name"].as_str().unwrap_or(""),
-                        "conclusion": if c["status"].as_str() == Some("completed") {
-                            c["conclusion"].as_str().unwrap_or("")
-                        } else {
-                            "pending"
-                        },
+                        "conclusion": state.as_str(),
                     }));
                 }
             }
@@ -1047,12 +1158,14 @@ pub fn drawer_extras_json(r: &Value) -> (String, String) {
 
 /// 从缓存 diff 文本算 Files 标签页清单（JSON：[{path, adds, dels}]）。
 pub fn files_json_from_diff(diff: &str) -> String {
-    let files: Vec<Value> = diffview::split_files(diff)
+    let files: Vec<Value> = diffview::parse_files(diff)
         .into_iter()
-        .map(|(path, text)| {
-            let adds = text.lines().filter(|l| l.starts_with('+')).count();
-            let dels = text.lines().filter(|l| l.starts_with('-')).count();
-            serde_json::json!({"path": path, "adds": adds, "dels": dels})
+        .map(|file| {
+            serde_json::json!({
+                "path": file.path,
+                "adds": file.stats.adds,
+                "dels": file.stats.dels,
+            })
         })
         .collect();
     serde_json::to_string(&files).unwrap_or_else(|_| "[]".into())
@@ -1162,77 +1275,96 @@ mod tests {
     #[test]
     fn review_slots_acquire_and_release() {
         let mut s = ReviewSlots::new(2);
-        assert!(s.try_acquire("o/r", 1).is_ok());
-        assert!(s.is_running("o/r", 1));
-        s.release("o/r", 1);
-        assert!(!s.is_running("o/r", 1));
-        assert!(s.try_acquire("o/r", 1).is_ok());
+        assert!(s.try_acquire("local", "o/r", 1).is_ok());
+        assert!(s.is_running("local", "o/r", 1));
+        s.release("local", "o/r", 1);
+        assert!(!s.is_running("local", "o/r", 1));
+        assert!(s.try_acquire("local", "o/r", 1).is_ok());
     }
 
     #[test]
     fn review_slots_track_standard_running_status() {
         let mut s = ReviewSlots::new(2);
-        assert!(!s.is_running("o/r", 1));
-        assert!(!s.is_standard_review_running("o/r", 1));
+        assert!(!s.is_running("local", "o/r", 1));
+        assert!(!s.is_standard_review_running("local", "o/r", 1));
 
-        s.try_acquire("o/r", 1).unwrap();
-        assert!(s.is_running("o/r", 1));
-        assert!(s.is_standard_review_running("o/r", 1));
-        assert!(!s.is_running("o/r", 2));
+        s.try_acquire("local", "o/r", 1).unwrap();
+        assert!(s.is_running("local", "o/r", 1));
+        assert!(s.is_standard_review_running("local", "o/r", 1));
+        assert!(!s.is_running("local", "o/r", 2));
 
-        s.release("o/r", 1);
-        assert!(!s.is_running("o/r", 1));
-        assert!(!s.is_standard_review_running("o/r", 1));
+        s.release("local", "o/r", 1);
+        assert!(!s.is_running("local", "o/r", 1));
+        assert!(!s.is_standard_review_running("local", "o/r", 1));
     }
 
     #[test]
     fn review_slots_reject_duplicate_acquire() {
         let mut s = ReviewSlots::new(3);
-        s.try_acquire("o/r", 1).unwrap();
-        assert_eq!(s.try_acquire("o/r", 1), Err(SlotError::AlreadyRunning));
-        assert!(s.try_acquire("o/r", 2).is_ok());
-        assert!(s.try_acquire("a/b", 1).is_ok());
+        s.try_acquire("local", "o/r", 1).unwrap();
+        assert_eq!(
+            s.try_acquire("local", "o/r", 1),
+            Err(SlotError::AlreadyRunning)
+        );
+        assert!(s.try_acquire("local", "o/r", 2).is_ok());
+        assert!(s.try_acquire("local", "a/b", 1).is_ok());
     }
 
     #[test]
     fn review_slots_enforce_capacity() {
         let mut s = ReviewSlots::new(3);
-        s.try_acquire("o/r", 1).unwrap();
-        s.try_acquire("o/r", 2).unwrap();
-        s.try_acquire("o/r", 3).unwrap();
-        assert_eq!(s.try_acquire("o/r", 4), Err(SlotError::AtCapacity));
-        s.release("o/r", 2);
-        assert!(s.try_acquire("o/r", 4).is_ok());
-        assert_eq!(s.try_acquire("o/r", 5), Err(SlotError::AtCapacity));
+        s.try_acquire("local", "o/r", 1).unwrap();
+        s.try_acquire("local", "o/r", 2).unwrap();
+        s.try_acquire("local", "o/r", 3).unwrap();
+        assert_eq!(s.try_acquire("local", "o/r", 4), Err(SlotError::AtCapacity));
+        s.release("local", "o/r", 2);
+        assert!(s.try_acquire("local", "o/r", 4).is_ok());
+        assert_eq!(s.try_acquire("local", "o/r", 5), Err(SlotError::AtCapacity));
     }
 
     #[test]
     fn review_slots_release_unknown_is_noop() {
         let mut s = ReviewSlots::new(1);
-        s.release("o/r", 99);
-        assert!(s.try_acquire("o/r", 1).is_ok());
+        s.release("local", "o/r", 99);
+        assert!(s.try_acquire("local", "o/r", 1).is_ok());
     }
 
     #[test]
     fn review_slots_duplicate_check_beats_capacity() {
         let mut s = ReviewSlots::new(1);
-        s.try_acquire("o/r", 1).unwrap();
-        assert_eq!(s.try_acquire("o/r", 1), Err(SlotError::AlreadyRunning));
+        s.try_acquire("local", "o/r", 1).unwrap();
+        assert_eq!(
+            s.try_acquire("local", "o/r", 1),
+            Err(SlotError::AlreadyRunning)
+        );
+    }
+
+    #[test]
+    fn review_slots_isolate_profiles() {
+        let mut s = ReviewSlots::new(2);
+        s.try_acquire("a", "o/r", 1).unwrap();
+        assert!(s.try_acquire("b", "o/r", 1).is_ok());
+        assert!(s.is_running("a", "o/r", 1));
+        assert!(s.is_running("b", "o/r", 1));
+        s.release("a", "o/r", 1);
+        assert!(!s.is_running("a", "o/r", 1));
+        assert!(s.is_running("b", "o/r", 1));
     }
 
     #[test]
     fn slot_guard_releases_on_drop() {
         let slots = Arc::new(Mutex::new(ReviewSlots::new(1)));
-        slots.lock_recover().try_acquire("o/r", 1).unwrap();
+        slots.lock_recover().try_acquire("local", "o/r", 1).unwrap();
         {
             let _g = SlotGuard {
                 slots: slots.clone(),
+                profile: "local".into(),
                 repo: "o/r".into(),
                 number: 1,
             };
         }
-        assert!(!slots.lock_recover().is_running("o/r", 1));
-        assert!(slots.lock_recover().try_acquire("o/r", 1).is_ok());
+        assert!(!slots.lock_recover().is_running("local", "o/r", 1));
+        assert!(slots.lock_recover().try_acquire("local", "o/r", 1).is_ok());
     }
 
     fn test_app(rows: Vec<Value>) -> Arc<Mutex<App>> {
@@ -1358,9 +1490,13 @@ mod tests {
             "dimensions": "{\"readability\": 8, \"security\": 6}",
             "summary": "## 结论\n整体可用",
             "size_label": "M", "additions": 100, "deletions": 5, "files_changed": 4,
+            "head_sha": "head-1", "scoring_version": "quality-v2"
         });
         let p = review_props(Some(&rv), "zh");
         assert!(p.has);
+        assert_eq!(p.score, Some(8.0));
+        assert_eq!(p.head_sha, "head-1");
+        assert_eq!(p.scoring_version, "quality-v2");
         assert_eq!(p.size_line, "M（+100/-5，4 个文件）");
         assert!(p.dimensions.contains(&("可读性".to_string(), 8.0)));
         assert!(p.dimensions.contains(&("安全".to_string(), 6.0)));
@@ -1373,6 +1509,90 @@ mod tests {
         assert!(!p0.has);
         assert!(p0.dimensions.is_empty());
         assert_eq!(p0.size_line, "");
+        assert!(p0.score.is_none());
+        assert_eq!(
+            review_props(Some(&serde_json::json!({"score": 0.0})), "zh").score,
+            Some(0.0)
+        );
+        assert!(
+            review_props(Some(&serde_json::json!({"score": null})), "zh")
+                .score
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn diff_files_stats_ignore_file_headers() {
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let files: Vec<Value> = serde_json::from_str(&files_json_from_diff(diff)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["adds"], 1);
+        assert_eq!(files[0]["dels"], 1);
+    }
+
+    #[test]
+    fn cached_convo_keeps_full_text_and_normalizes_checks() {
+        let body = "x".repeat(2500);
+        let row = serde_json::json!({
+            "extras_detail": serde_json::to_string(&serde_json::json!({
+                "reviews": [{"author": "a", "submitted_at": "2026-01-01T00:00:00Z", "body": body}],
+                "check_runs": [
+                    {"name": "neutral", "status": "completed", "conclusion": "neutral"},
+                    {"name": "stale", "status": "completed", "conclusion": "stale"}
+                ]
+            }))
+            .unwrap()
+        });
+        let (convo, checks) = drawer_extras_json(&row);
+        let convo: Vec<Value> = serde_json::from_str(&convo).unwrap();
+        assert_eq!(convo[0]["text"].as_str().unwrap().chars().count(), 2500);
+        let checks: Vec<Value> = serde_json::from_str(&checks).unwrap();
+        assert_eq!(checks[0]["conclusion"], "success");
+        assert_eq!(checks[1]["conclusion"], "pending");
+    }
+
+    #[test]
+    fn importance_props_distinguishes_missing_and_zero_scores() {
+        assert!(importance_props(None, "zh").score.is_none());
+        assert!(
+            importance_props(Some(&serde_json::json!({})), "zh")
+                .score
+                .is_none()
+        );
+        let row = serde_json::json!({
+            "importance_score": 0.0,
+            "importance_factors": [
+                {"key": "severity", "points": 0, "max_points": 50, "evidence": "K3: calibrated"},
+                {"key": "reach", "points": 0, "max_points": 30, "evidence": "No issue"},
+                {"group": "penalty", "key": "change_penalties", "points": -5, "max_points": 15, "evidence": "Model rationale | Rule evidence: raw evidence"}
+            ],
+            "importance_version": "v1",
+            "importance_updated_at": "2026-11-27T00:00:00Z"
+        });
+        let props = importance_props(Some(&row), "zh");
+        assert_eq!(props.score, Some(0.0));
+        assert_eq!(props.factors.len(), 3);
+        assert_eq!(props.factors[0].label, "缺陷严重度");
+        assert_eq!(props.factors[0].label_key, "importance_group_how_bad");
+        assert_eq!(props.factors[0].evidence, "calibrated");
+        assert_eq!(props.factors[0].rule_evidence, "calibrated");
+        assert_eq!(props.factors[1].label, "社区关注");
+        assert_eq!(props.factors[2].label, "惩罚");
+        assert_eq!(props.factors[2].evidence, "Model rationale");
+        assert_eq!(props.factors[2].rule_evidence, "raw evidence");
+        assert_eq!(props.factors[2].points, -5);
+        assert_eq!(
+            props
+                .factors
+                .iter()
+                .map(|factor| factor.max_points)
+                .collect::<Vec<_>>(),
+            [50, 30, 15]
+        );
+        assert_eq!(props.version, "v1");
+        let english = importance_props(Some(&row), "en");
+        assert_eq!(english.factors[0].label, "How bad");
+        assert_eq!(english.factors[1].label, "Community");
     }
 
     fn review(state: &str, time: &str) -> Value {
@@ -1394,13 +1614,18 @@ mod tests {
     }
 
     #[test]
-    fn derive_review_decision_ignores_commented_and_dismissed() {
+    fn derive_review_decision_dismisses_only_that_authors_old_decision() {
         let rvs = vec![
             review("approved", "2026-01-01T00:00:00Z"),
             review("commented", "2026-01-03T00:00:00Z"),
             review("dismissed", "2026-01-04T00:00:00Z"),
         ];
-        assert_eq!(derive_review_decision(&rvs), Some("approved"));
+        assert_eq!(derive_review_decision(&rvs), None);
+        let mut other = review("approved", "2026-01-02T00:00:00Z");
+        other["author"] = serde_json::json!("b");
+        let mut with_other = rvs.clone();
+        with_other.push(other);
+        assert_eq!(derive_review_decision(&with_other), Some("approved"));
         assert_eq!(
             derive_review_decision(&[review("commented", "2026-01-01T00:00:00Z")]),
             Some("commented")
@@ -1410,6 +1635,21 @@ mod tests {
             derive_review_decision(&[review("dismissed", "2026-01-01T00:00:00")]),
             None
         );
+    }
+
+    #[test]
+    fn high_score_filter_and_diff_head_use_shared_guards() {
+        let rows = vec![
+            serde_json::json!({"score": 7.9, "status": "pending"}),
+            serde_json::json!({"score": pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD, "status": "pending"}),
+            serde_json::json!({"score": 0.0, "status": "pending"}),
+            serde_json::json!({"score": null, "status": "pending"}),
+        ];
+        assert_eq!(filtered_view(&rows, "", 99.0), vec![1]);
+        assert!(head_matches(Some("h2"), "h2"));
+        assert!(!head_matches(Some("h2"), "h1"));
+        assert!(!head_matches(None, "h1"));
+        assert!(!head_matches(Some(""), ""));
     }
 
     #[test]
@@ -1453,6 +1693,18 @@ mod tests {
     }
 
     #[test]
+    fn assignees_parse_both_shapes() {
+        let arr = serde_json::json!({"assignees": ["alice", " bob ", ""]});
+        assert_eq!(
+            assignees(&arr),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        let s = serde_json::json!({"assignees": "[\"carol\"]"});
+        assert_eq!(assignees(&s), vec!["carol".to_string()]);
+        assert!(assignees(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
     fn activity_text_shows_review_count_only() {
         use chrono::Duration;
         let recent = (chrono::Local::now().naive_local() - Duration::minutes(27))
@@ -1487,12 +1739,13 @@ mod tests {
     fn row_matches_case_insensitive_substring() {
         let rows = vec![
             serde_json::json!({"repo": "acme/web", "number": 12, "title": "Fix Login Bug", "author": "Alice"}),
-            serde_json::json!({"repo": "acme/api", "number": 34, "title": "Add endpoint", "author": "bob"}),
+            serde_json::json!({"repo": "acme/api", "number": 34, "title": "Add endpoint", "author": "bob", "assignees": ["Carol"]}),
         ];
         assert!(row_matches(&rows[0], "login"));
         assert!(row_matches(&rows[0], "LOGIN"));
         assert!(row_matches(&rows[0], "ali"));
         assert!(row_matches(&rows[0], "acme"));
+        assert!(row_matches(&rows[1], "carol"));
         assert!(row_matches(&rows[1], "34"));
         assert!(row_matches(&rows[1], "#34"));
         assert!(!row_matches(&rows[0], "zzz"));
