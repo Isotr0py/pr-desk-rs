@@ -5,7 +5,7 @@ use egui::{FontId, RichText, Ui};
 use pr_desk_rs::i18n::{tr, trf};
 
 use crate::state::*;
-use crate::{ui_detail, EguiApp};
+use crate::{EguiApp, ui_detail};
 
 /// Inbox 主视图（中央面板）。
 pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
@@ -20,10 +20,20 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
                 .iter()
                 .filter_map(|n| {
                     let s = n["repo"].as_str().unwrap_or("").to_string();
-                    if !s.is_empty() && seen.insert(s.clone()) { Some(s) } else { None }
+                    if !s.is_empty() && seen.insert(s.clone()) {
+                        Some(s)
+                    } else {
+                        None
+                    }
                 })
                 .collect();
-            (repos, a.inbox_filter.clone(), a.inbox_all, a.inbox_has_more, a.inbox_loading_more)
+            (
+                repos,
+                a.inbox_filter.clone(),
+                a.inbox_all,
+                a.inbox_has_more,
+                a.inbox_loading_more,
+            )
         };
         ui.horizontal(|ui| {
             // 仓库过滤（保序去重列表；"" = 全部）
@@ -68,12 +78,16 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
                 if t.elapsed().as_secs() >= 3 {
                     app.mar_confirm = None;
                 } else {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(500));
                 }
             }
             // 「只看未读」开关：切完立即重拉；分页重置回第一页
             let mut unread_only = !inbox_all;
-            if ui.checkbox(&mut unread_only, tr(&lang, "inbox_unread_only")).changed() {
+            if ui
+                .checkbox(&mut unread_only, tr(&lang, "inbox_unread_only"))
+                .changed()
+            {
                 {
                     let mut a = app.app.lock_recover();
                     a.inbox_all = !unread_only;
@@ -138,7 +152,10 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
                     continue;
                 }
                 let (x, w) = cols[i];
-                let cell = egui::Rect::from_min_size(rect.min + egui::vec2(x, 0.0), egui::vec2(w, rect.height()));
+                let cell = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(x, 0.0),
+                    egui::vec2(w, rect.height()),
+                );
                 crate::ui_list::paint_cell(ui, cell, lab, hf.clone(), weak);
             }
         }
@@ -159,7 +176,10 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
                         } else {
                             tr(&lang, "inbox_load_more")
                         };
-                        if ui.add_enabled(!loading_more, egui::Button::new(label)).clicked() {
+                        if ui
+                            .add_enabled(!loading_more, egui::Button::new(label))
+                            .clicked()
+                        {
                             let _ = app.cmd_tx.send(Cmd::FetchInboxMore);
                         }
                     });
@@ -187,7 +207,10 @@ fn inbox_col_layout(total_w: f32) -> [(f32, f32); 7] {
     let title_w = (total_w - fixed - 4.0).max(120.0);
     let mut out = [(0.0, 0.0); 7];
     let mut x = 0.0;
-    for (i, w) in [DOT, REPO, title_w, STATE, KIND, REASON, TIME].into_iter().enumerate() {
+    for (i, w) in [DOT, REPO, title_w, STATE, KIND, REASON, TIME]
+        .into_iter()
+        .enumerate()
+    {
         out[i] = (x, w);
         x += w;
     }
@@ -241,13 +264,28 @@ fn inbox_row(app: &mut EguiApp, ui: &mut Ui, n: &serde_json::Value, i: usize, la
         p.circle_filled(cell(0).center(), 3.0, visuals.hyperlink_color);
     }
     crate::ui_list::paint_cell(ui, cell(1), repo, small.clone(), weak);
-    crate::ui_list::paint_cell(ui, cell(2), title, small.clone(), if unread { text_color } else { weak });
+    crate::ui_list::paint_cell(
+        ui,
+        cell(2),
+        title,
+        small.clone(),
+        if unread { text_color } else { weak },
+    );
     let state = n["state"].as_str().unwrap_or("");
     if !state.is_empty() {
         let (label, color) = match state {
-            "merged" => (tr(lang, "inbox_state_merged"), ui_detail::state_color("merged", visuals.dark_mode)),
-            "closed" => (tr(lang, "inbox_state_closed"), ui_detail::state_color("closed", visuals.dark_mode)),
-            _ => (tr(lang, "inbox_state_open"), ui_detail::state_color("open", visuals.dark_mode)),
+            "merged" => (
+                tr(lang, "inbox_state_merged"),
+                ui_detail::state_color("merged", visuals.dark_mode),
+            ),
+            "closed" => (
+                tr(lang, "inbox_state_closed"),
+                ui_detail::state_color("closed", visuals.dark_mode),
+            ),
+            _ => (
+                tr(lang, "inbox_state_open"),
+                ui_detail::state_color("open", visuals.dark_mode),
+            ),
         };
         crate::ui_list::paint_cell(ui, cell(3), label, small.clone(), color);
     }
@@ -255,22 +293,45 @@ fn inbox_row(app: &mut EguiApp, ui: &mut Ui, n: &serde_json::Value, i: usize, la
     let kind_label = notif_kind_label(lang, kind);
     let added = kind == "PullRequest"
         && notif_url_number(url).is_some_and(|num| {
-            app.app.lock_recover().db.pr_exists(repo, num).unwrap_or(true)
+            app.app
+                .lock_recover()
+                .db
+                .pr_exists(repo, num)
+                .unwrap_or(true)
         });
     crate::ui_list::paint_cell(ui, cell(4), &kind_label, small.clone(), weak);
     if added {
-        let kw = ui.fonts_mut(|f| f.layout_no_wrap(kind_label.clone(), small.clone(), weak).rect.width());
+        let kw = ui.fonts_mut(|f| {
+            f.layout_no_wrap(kind_label.clone(), small.clone(), weak)
+                .rect
+                .width()
+        });
         let kc = cell(4);
         p.with_clip_rect(kc).text(
-            egui::pos2((kc.left() + 2.0 + kw + 4.0).min(kc.right() - 10.0), kc.center().y),
+            egui::pos2(
+                (kc.left() + 2.0 + kw + 4.0).min(kc.right() - 10.0),
+                kc.center().y,
+            ),
             egui::Align2::LEFT_CENTER,
             "✓",
             small.clone(),
             ui_detail::state_color("open", visuals.dark_mode),
         );
     }
-    crate::ui_list::paint_cell(ui, cell(5), &notif_reason_label(lang, n["reason"].as_str().unwrap_or("")), small.clone(), weak);
-    crate::ui_list::paint_cell(ui, cell(6), &rel_time(n["updated_at"].as_str().unwrap_or("")), small.clone(), weak);
+    crate::ui_list::paint_cell(
+        ui,
+        cell(5),
+        &notif_reason_label(lang, n["reason"].as_str().unwrap_or("")),
+        small.clone(),
+        weak,
+    );
+    crate::ui_list::paint_cell(
+        ui,
+        cell(6),
+        &rel_time(n["updated_at"].as_str().unwrap_or("")),
+        small.clone(),
+        weak,
+    );
 
     if resp.clicked() {
         app.inbox_activated(i);
@@ -285,12 +346,16 @@ fn inbox_row(app: &mut EguiApp, ui: &mut Ui, n: &serde_json::Value, i: usize, la
             let url = n["url"].as_str().unwrap_or("").to_string();
             if !url.is_empty() {
                 if let Err(e) = open::that(&url) {
-                    crate::worker::send_msg(Msg::Status(trf(lang, "open_browser_failed", &[&e.to_string()])));
+                    crate::worker::send_msg(Msg::Status(trf(
+                        lang,
+                        "open_browser_failed",
+                        &[&e.to_string()],
+                    )));
                 }
             }
             ui.close();
         }
-        if ui.button(tr(&lang, "inbox_mark_all_read")).clicked() {
+        if ui.button(tr(&lang, "inbox_mark_read")).clicked() {
             if let Some(id) = n["id"].as_str().filter(|s| !s.is_empty()) {
                 let _ = app.cmd_tx.send(Cmd::MarkNotifRead(id.to_string()));
             }
@@ -331,12 +396,21 @@ pub fn notif_preview(app: &mut EguiApp, ui: &mut Ui) {
             };
             ui.add(egui::Label::new(RichText::new(title).size(15.0).strong()).wrap());
             ui.horizontal(|ui| {
-                ui.weak(&app.nd_kind_label);
+                ui.weak(notif_kind_label(&lang, &app.nd_kind));
                 if !app.nd_state.is_empty() {
                     let (label, color) = match app.nd_state.as_str() {
-                        "merged" => (tr(&lang, "inbox_state_merged"), ui_detail::state_color("merged", ui.visuals().dark_mode)),
-                        "closed" => (tr(&lang, "inbox_state_closed"), ui_detail::state_color("closed", ui.visuals().dark_mode)),
-                        _ => (tr(&lang, "inbox_state_open"), ui_detail::state_color("open", ui.visuals().dark_mode)),
+                        "merged" => (
+                            tr(&lang, "inbox_state_merged"),
+                            ui_detail::state_color("merged", ui.visuals().dark_mode),
+                        ),
+                        "closed" => (
+                            tr(&lang, "inbox_state_closed"),
+                            ui_detail::state_color("closed", ui.visuals().dark_mode),
+                        ),
+                        _ => (
+                            tr(&lang, "inbox_state_open"),
+                            ui_detail::state_color("open", ui.visuals().dark_mode),
+                        ),
                     };
                     ui.colored_label(color, label);
                 }
@@ -393,8 +467,11 @@ pub fn notif_preview(app: &mut EguiApp, ui: &mut Ui) {
                                     ui.weak(&e.time);
                                 });
                                 if !e.text.is_empty() {
-                                    egui_commonmark::CommonMarkViewer::new()
-                                        .show(ui, &mut app.md_cache, &e.text);
+                                    egui_commonmark::CommonMarkViewer::new().show(
+                                        ui,
+                                        &mut app.md_cache,
+                                        &e.text,
+                                    );
                                 }
                                 ui.separator();
                             }

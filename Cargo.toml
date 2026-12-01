@@ -28,10 +28,10 @@ sha2 = "0.10"
 hex = "0.4"
 chrono = "0.4"
 anyhow = "1"
+base64 = "0.22"
 open = "5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-pulldown-cmark = { version = "0.12", default-features = false, features = ["simd"] }
 # 头像 JPEG→PNG 归一化 / 圆形预裁（lib::circle_crop 用）
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # 系统剪贴板（复制评审报告到剪贴板）

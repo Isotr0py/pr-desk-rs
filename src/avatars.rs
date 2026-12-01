@@ -38,12 +38,31 @@ pub fn org_icon_path(org: &str) -> PathBuf {
     cache_dir().join("orgs").join(format!("{}.png", key(org)))
 }
 
+/// mtime 是否在 TTL（7 天）内；未来时间一律视为不新鲜。
+fn fresh_at(mtime: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(mtime)
+        .map(|age| age < CACHE_TTL)
+        .unwrap_or(false)
+}
+
 /// 缓存是否在 TTL（7 天）内；元数据读取失败一律视为不新鲜。
 fn fresh(path: &Path) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
-        .map(|t| t.elapsed().map(|e| e < CACHE_TTL).unwrap_or(false))
+        .map(|mtime| fresh_at(mtime, std::time::SystemTime::now()))
         .unwrap_or(false)
+}
+
+/// 内存与磁盘缓存共用 mtime + TTL 契约；文件缺席时允许负缓存命中。
+fn cache_hit(
+    cached_mtime: Option<std::time::SystemTime>,
+    current_mtime: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> bool {
+    cached_mtime == current_mtime
+        && current_mtime
+            .map(|mtime| fresh_at(mtime, now))
+            .unwrap_or(true)
 }
 
 /// 读盘 + 解码为 RGBA（坏文件删除并返回 None——错误页存成 .png、解码失败等
@@ -67,7 +86,10 @@ fn load_rgba(path: &Path) -> Option<egui::ColorImage> {
         let _ = std::fs::remove_file(path);
         return None;
     }
-    Some(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        &rgba,
+    ))
 }
 
 /// 同步读缓存；未命中 / 过期 / 解码失败均返回 None（UI 用首字母占位）。
@@ -82,10 +104,10 @@ pub fn get_org_icon(ctx: &egui::Context, org: &str) -> Option<egui::TextureHandl
 
 // 进程内纹理缓存：列表每次重建（刷新/过滤/切档案）都会为每行取头像 + 组织图标，
 // 没有它每次重建 = 全量文件读盘 + PNG 解码（实测 108 行 600ms+）。
-// 以文件 mtime 做一致性校验：prefetch 写入（tmp+rename）或坏缓存被删都会使 mtime
-// 变化/消失，下次访问自动重载，不会用过期图。负缓存（文件缺席 → None）同样成立，
-// prefetch 补拉落盘后 mtime 从 None 变 Some，自动命中新图。
-// 调用点都在 UI 线程（渲染时取纹理），thread_local 即可，无需 Send。
+// 以文件 mtime + TTL 做一致性校验：prefetch 写入（tmp+rename）或坏缓存被删都会使
+// mtime 变化/消失，下次访问自动重载；mtime 不变但超过 TTL 的纹理也不会继续命中。
+// 负缓存（文件缺席 → None）同样成立，prefetch 补拉落盘后 mtime 从 None 变 Some，
+// 自动命中新图。调用点都在 UI 线程（渲染时取纹理），thread_local 即可，无需 Send。
 thread_local! {
     static TEX_CACHE: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Option<egui::TextureHandle>)>> =
         RefCell::new(HashMap::new());
@@ -93,10 +115,11 @@ thread_local! {
 
 fn load_cached(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
     let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let now = std::time::SystemTime::now();
     TEX_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if let Some((mt, tex)) = c.get(path) {
-            if *mt == mtime {
+            if cache_hit(*mt, mtime, now) {
                 return tex.clone();
             }
         }
@@ -116,7 +139,12 @@ fn load_cached(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> 
 /// 本机网络下不可用；api.github.com + avatars.githubusercontent.com 可达）。
 /// 复用 GitHub 客户端而不是自建——独立 reqwest 客户端在 worker 运行时下偶发
 /// 请求挂死（原因未查明），共享客户端的连接池已被证明稳定。
-async fn fetch_one(gh: &pr_desk_rs::github::GitHub, name: String, path: PathBuf, circle: bool) -> bool {
+async fn fetch_one(
+    gh: &pr_desk_rs::github::GitHub,
+    name: String,
+    path: PathBuf,
+    circle: bool,
+) -> bool {
     let Ok(Some(avatar_url)) = gh.fetch_avatar_url(&name).await else {
         tracing::info!("avatar: {name} 的 /users 解析失败");
         return false;
@@ -153,7 +181,10 @@ async fn fetch_one(gh: &pr_desk_rs::github::GitHub, name: String, path: PathBuf,
         img
     };
     let mut buf = Vec::new();
-    if img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).is_err() {
+    if img
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .is_err()
+    {
         return false;
     }
     let bytes = buf;
@@ -170,7 +201,12 @@ async fn fetch_one(gh: &pr_desk_rs::github::GitHub, name: String, path: PathBuf,
     std::fs::rename(&tmp, &path).is_ok()
 }
 
-async fn prefetch_to(gh: &pr_desk_rs::github::GitHub, path_of: fn(&str) -> PathBuf, names: Vec<String>, circle: bool) -> usize {
+async fn prefetch_to(
+    gh: &pr_desk_rs::github::GitHub,
+    path_of: fn(&str) -> PathBuf,
+    names: Vec<String>,
+    circle: bool,
+) -> usize {
     let names: BTreeSet<String> = names
         .into_iter()
         .filter(|n| !n.trim().is_empty())
@@ -204,4 +240,42 @@ pub async fn prefetch(gh: &pr_desk_rs::github::GitHub, logins: Vec<String>) -> u
 /// 后台预取组织图标（方形 logo，不做圆形预裁）。
 pub async fn prefetch_orgs(gh: &pr_desk_rs::github::GitHub, orgs: Vec<String>) -> usize {
     prefetch_to(gh, org_icon_path, orgs, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn fresh_at_enforces_ttl_boundaries() {
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(fresh_at(mtime, mtime));
+        assert!(fresh_at(mtime, mtime + CACHE_TTL - Duration::from_secs(1)));
+        assert!(!fresh_at(mtime, mtime + CACHE_TTL));
+        assert!(!fresh_at(mtime, mtime + CACHE_TTL + Duration::from_secs(1)));
+        assert!(!fresh_at(mtime + Duration::from_secs(1), mtime));
+    }
+
+    #[test]
+    fn memory_hit_requires_same_fresh_mtime() {
+        let old_mtime = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let new_mtime = old_mtime + Duration::from_secs(1);
+        let now = new_mtime + Duration::from_secs(1);
+        assert!(cache_hit(Some(old_mtime), Some(old_mtime), now));
+        assert!(!cache_hit(Some(old_mtime), Some(new_mtime), now));
+        assert!(!cache_hit(Some(new_mtime), Some(old_mtime), now));
+        assert!(!cache_hit(
+            Some(old_mtime),
+            Some(old_mtime),
+            old_mtime + CACHE_TTL,
+        ));
+    }
+
+    #[test]
+    fn missing_file_keeps_negative_cache_until_mtime_appears() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(cache_hit(None, None, now));
+        assert!(!cache_hit(None, Some(now), now));
+    }
 }

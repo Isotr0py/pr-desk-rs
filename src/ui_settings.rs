@@ -6,7 +6,10 @@ use std::time::Instant;
 
 use egui::RichText;
 
-use pr_desk_rs::config::Profile;
+use pr_desk_rs::config::{
+    DEFAULT_LLM_BASE_URL, POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, Profile, normalize_llm_base_url,
+    normalize_poll_interval_min,
+};
 use pr_desk_rs::i18n::{tr, trf};
 
 use crate::EguiApp;
@@ -28,8 +31,8 @@ pub fn open_settings(app: &mut EguiApp) {
     app.s_gh_token = cfg.github_token.clone().unwrap_or_default();
     app.s_proxy = cfg.proxy.clone();
     app.s_repos = cfg.repos.join("\n");
-    app.s_poll = cfg.poll_interval_min as i64;
-    app.s_llm_base = cfg.llm_base_url.clone();
+    app.s_poll = normalize_poll_interval_min(cfg.poll_interval_min) as i64;
+    app.s_llm_base = normalize_llm_base_url(&cfg.llm_base_url);
     app.s_llm_key = cfg.llm_api_key.clone().unwrap_or_default();
     app.s_llm_model = cfg.llm_model.clone();
     app.s_ocr_path = cfg.ocr_path.clone();
@@ -64,7 +67,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty() && l.contains('/'))
         .collect();
-    let poll = app.s_poll.max(1) as u64;
+    let poll = normalize_poll_interval_min(app.s_poll);
     let review_concurrency = app.s_review_conc.clamp(1, 16) as u64;
     let ocr_path = app.s_ocr_path.trim();
     let proxy = app.s_proxy.trim().to_string();
@@ -76,6 +79,16 @@ fn save_settings(app: &mut EguiApp) -> bool {
     }
     // 服务器三字段按「正在编辑的档案」写回（local 档字段锁定，不读表单值）
     let edit_profile = app.settings_profile.clone();
+    if !matches!(edit_profile.as_str(), "local" | "default") {
+        if !pr_desk_rs::config::valid_profile_name(&edit_profile) {
+            dialog_err(app, tr(&lang, "profile_invalid_name").into());
+            return false;
+        }
+        if pr_desk_rs::config::is_reserved_profile_name(&edit_profile) {
+            dialog_err(app, trf(&lang, "profile_reserved", &[&edit_profile]));
+            return false;
+        }
+    }
     #[allow(clippy::type_complexity)]
     let (
         theme,
@@ -152,7 +165,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
         language,
         font_scale,
         renderer,
-        llm_base_url: app.s_llm_base.trim().to_string(),
+        llm_base_url: normalize_llm_base_url(&app.s_llm_base),
         llm_api_key: Some(app.s_llm_key.trim().to_string()).filter(|t| !t.is_empty()),
         llm_model: app.s_llm_model.trim().to_string(),
         ocr_path: if ocr_path.is_empty() {
@@ -218,53 +231,45 @@ fn save_settings(app: &mut EguiApp) -> bool {
 }
 
 /// 新增自定义档案：校验名字（非空/字符合法/非保留/不重名）→ 复制 default 档配置入库 + save。
-pub(crate) fn profile_add(app: &mut EguiApp) {
+pub(crate) fn profile_add(app: &mut EguiApp) -> bool {
     let name = app.add_profile_name.trim().to_string();
     let lang = app.lang();
-    let prev = app.settings_profile.clone();
     {
         let mut a = app.app.lock_recover();
         if !pr_desk_rs::config::valid_profile_name(&name) {
             drop(a);
             dialog_err(app, tr(&lang, "profile_invalid_name").into());
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         if pr_desk_rs::config::is_reserved_profile_name(&name) {
             drop(a);
             dialog_err(app, trf(&lang, "profile_reserved", &[&name]));
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         if a.cfg.profiles.iter().any(|p| p.name == name) {
             drop(a);
             dialog_err(app, trf(&lang, "profile_exists", &[&name]));
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         // 以 default 档（顶层键）服务器配置为起点：用户通常只需改主机名
-        let (d_url, d_tok, d_key) = (
-            a.cfg.server_url.clone(),
-            a.cfg.sync_token.clone(),
-            a.cfg.astrbot_api_key.clone(),
-        );
+        let default = a.cfg.default_profile();
         a.cfg.profiles.push(Profile {
             name: name.clone(),
-            server_url: d_url,
-            sync_token: d_tok,
-            api_key: d_key,
+            server_url: default.server_url,
+            sync_token: default.sync_token,
+            api_key: default.api_key,
         });
         if let Err(e) = a.cfg.save(&app.cfg_path) {
             a.cfg.profiles.retain(|p| p.name != name);
             drop(a);
             dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
-            app.settings_profile = prev;
-            return;
+            return false;
         }
         app.profile_names = a.cfg.profile_names();
     }
     app.dialog_error.clear(); // 成功：清掉之前的内联错误
     crate::worker::send_msg(Msg::Status(trf(&lang, "profile_added", &[&name])));
+    true
 }
 
 /// 删除自定义档案：只允许删非保留且非当前 active 的（db 文件保留，不删数据）。
@@ -442,9 +447,10 @@ fn tab_source(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
             {
                 if !app.add_profile_name.trim().is_empty() {
                     let name = app.add_profile_name.trim().to_string();
-                    profile_add(app);
-                    app.settings_profile = name;
-                    settings_profile_focus(app);
+                    if profile_add(app) {
+                        app.settings_profile = name;
+                        settings_profile_focus(app);
+                    }
                 }
                 app.add_profile_name.clear();
                 app.adding_profile = false;
@@ -629,7 +635,10 @@ fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
         );
     });
     field(ui, tr(lang, "settings_poll_interval"), |ui| {
-        ui.add(egui::DragValue::new(&mut app.s_poll).range(1..=120));
+        ui.add(
+            egui::DragValue::new(&mut app.s_poll)
+                .range(POLL_INTERVAL_MIN as i64..=POLL_INTERVAL_MAX as i64),
+        );
     });
     // 主题：四种风格；切换即时生效并持久化
     field(ui, tr(lang, "settings_theme"), |ui| {
@@ -680,6 +689,15 @@ fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     });
 }
 
+fn model_fetch_base(base: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        DEFAULT_LLM_BASE_URL.into()
+    } else {
+        base.into()
+    }
+}
+
 fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     field(ui, tr(lang, "settings_llm_base"), |ui| {
         ui.add(
@@ -705,7 +723,8 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
             );
             // 「获取」：用弹窗里正在编辑的 base/key 拉取（无需先保存）
             if ui.button(tr(lang, "settings_fetch_models")).clicked() {
-                let (base, key) = (app.s_llm_base.clone(), app.s_llm_key.clone());
+                let base = model_fetch_base(&app.s_llm_base);
+                let key = app.s_llm_key.clone();
                 let _ = app.cmd_tx.send(Cmd::FetchModels { base, key });
             }
         });
@@ -823,4 +842,19 @@ pub fn onboarding_window(app: &mut EguiApp, ctx: &egui::Context) {
 /// 测试指令用（与「保存」按钮同函数）。
 pub fn save_settings_pub(app: &mut EguiApp) -> bool {
     save_settings(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_model_form_base_uses_default_instead_of_saved_config() {
+        assert_eq!(model_fetch_base("  "), DEFAULT_LLM_BASE_URL);
+        assert_eq!(model_fetch_base("/"), DEFAULT_LLM_BASE_URL);
+        assert_eq!(
+            model_fetch_base(" https://llm.example.test/v1/ "),
+            "https://llm.example.test/v1"
+        );
+    }
 }

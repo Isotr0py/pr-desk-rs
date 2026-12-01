@@ -3,8 +3,13 @@
 
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
+pub const REVIEW_SCORING_VERSION: &str = crate::reviewer::QUALITY_SCORING_VERSION;
+const LEGACY_SCORING_VERSION: &str = "legacy";
+const DEFAULT_SYNC_ENDPOINT: &str = "";
+const DEFAULT_SYNC_GENERATION: i64 = 0;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS prs (
@@ -74,6 +79,26 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+pub fn normalize_timestamp(s: &str) -> String {
+    let s = s.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return dt
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return dt
+                .and_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        }
+    }
+    s.to_string()
+}
+
 fn json_array_or_str(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::Array(_) => serde_json::to_string(value).ok(),
@@ -82,26 +107,276 @@ fn json_array_or_str(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-pub fn validate_database(path: &std::path::Path) -> Result<()> {
-    anyhow::ensure!(path.is_file(), "数据库文件不存在：{}", path.display());
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+fn json_or_str(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+            serde_json::to_string(value).ok()
+        }
+        _ => None,
+    }
+}
+
+fn parse_json_text(value: Option<&str>) -> serde_json::Value {
+    value
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn normalized_review_score(
+    r: &serde_json::Value,
+    dimensions: Option<&str>,
+) -> (Option<f64>, i64, String, String) {
+    let dimensions = parse_json_text(dimensions);
+    let current_score = crate::reviewer::calculate_overall_score(&dimensions);
+    let empty_diff = r["score"].is_null()
+        && dimensions
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty);
+    let declared_version = r["scoring_version"].as_str().unwrap_or("").trim();
+    let preserve_declared_version =
+        !declared_version.is_empty() && declared_version != REVIEW_SCORING_VERSION;
+    let (score, high_value, version) = if preserve_declared_version {
+        (
+            r["score"].as_f64(),
+            r["high_value"].as_i64().unwrap_or(0),
+            declared_version.to_string(),
+        )
+    } else if let Some(score) = current_score {
+        (
+            Some(score),
+            i64::from(crate::reviewer::is_high_quality(score)),
+            REVIEW_SCORING_VERSION.to_string(),
+        )
+    } else if empty_diff {
+        (None, 0, REVIEW_SCORING_VERSION.to_string())
+    } else {
+        (
+            r["score"].as_f64(),
+            r["high_value"].as_i64().unwrap_or(0),
+            LEGACY_SCORING_VERSION.to_string(),
+        )
+    };
+    let material = serde_json::json!({
+        "repo": r["repo"].as_str().unwrap_or(""),
+        "number": r["number"].as_i64().unwrap_or(0),
+        "head_sha": r["head_sha"].as_str().unwrap_or(""),
+        "scoring_version": version,
+        "dimensions": dimensions,
+        "legacy_score": if version != REVIEW_SCORING_VERSION { r["score"].clone() } else { serde_json::Value::Null },
+        "legacy_high_value": if version != REVIEW_SCORING_VERSION { r["high_value"].clone() } else { serde_json::Value::Null },
+    });
+    let input_hash = hex::encode(Sha256::digest(
+        serde_json::to_vec(&material).unwrap_or_default(),
+    ));
+    (score, high_value, version, input_hash)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
     anyhow::ensure!(
-        integrity.eq_ignore_ascii_case("ok"),
-        "SQLite 完整性检查失败：{integrity}"
+        matches!(
+            table,
+            "prs" | "reviews" | "todos" | "sync_state" | "outbox" | "diff_cache" | "deleted_prs"
+        ),
+        "unsupported table {table}"
     );
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    Ok(stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, sql: &str) -> Result<()> {
+    let columns = table_columns(conn, table)?;
+    if !columns.is_empty() && !columns.iter().any(|c| c == column) {
+        conn.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+fn reject_future_schema(conn: &Connection) -> Result<i32> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
         version <= SCHEMA_VERSION,
         "数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}"
     );
-    let has_prs: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='prs'",
-        [],
-        |r| r.get(0),
-    )?;
-    anyhow::ensure!(has_prs == 1, "不是有效的 PR Desk 数据库：缺少 prs 表");
+    Ok(version)
+}
+
+pub fn validate_database(path: &std::path::Path) -> Result<()> {
+    anyhow::ensure!(path.is_file(), "数据库文件不存在：{}", path.display());
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    reject_future_schema(&conn)?;
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    anyhow::ensure!(
+        integrity.eq_ignore_ascii_case("ok"),
+        "SQLite 完整性检查失败：{integrity}"
+    );
+    let required: &[(&str, &[&str])] = &[
+        (
+            "prs",
+            &[
+                "repo",
+                "number",
+                "title",
+                "author",
+                "url",
+                "head_sha",
+                "status",
+                "tags",
+                "role",
+                "on_board",
+                "priority",
+                "pinned",
+                "ci_status",
+                "review_decision",
+                "turn",
+                "updated_at",
+            ],
+        ),
+        (
+            "reviews",
+            &[
+                "repo",
+                "number",
+                "head_sha",
+                "score",
+                "dimensions",
+                "summary",
+                "flagged_files",
+                "reviewed_at",
+                "high_value",
+                "oversized",
+                "files_changed",
+                "additions",
+                "deletions",
+                "size_label",
+            ],
+        ),
+        (
+            "todos",
+            &[
+                "id",
+                "text",
+                "repo",
+                "number",
+                "done",
+                "priority",
+                "created_at",
+                "done_at",
+                "updated_at",
+            ],
+        ),
+        ("sync_state", &["key", "value"]),
+        ("outbox", &["id", "kind", "payload", "created_at"]),
+        ("diff_cache", &["repo", "number", "diff", "fetched_at"]),
+    ];
+    for (table, columns) in required {
+        let actual = table_columns(&conn, table)?;
+        anyhow::ensure!(
+            !actual.is_empty(),
+            "不是有效的 PR Desk 数据库：缺少 {table} 表"
+        );
+        for column in *columns {
+            anyhow::ensure!(
+                actual.iter().any(|c| c == column),
+                "不是有效的 PR Desk 数据库：{table} 表缺少 {column} 列"
+            );
+        }
+    }
     Ok(())
+}
+
+fn migrate_timestamps(conn: &Connection) -> Result<()> {
+    for (table, columns) in [
+        (
+            "prs",
+            &["updated_at", "extras_updated_at", "importance_updated_at"][..],
+        ),
+        ("reviews", &["reviewed_at"][..]),
+        ("todos", &["created_at", "done_at", "updated_at"][..]),
+        ("outbox", &["created_at"][..]),
+        ("deleted_prs", &["deleted_at"][..]),
+        ("diff_cache", &["fetched_at"][..]),
+    ] {
+        let actual = table_columns(conn, table)?;
+        for column in columns {
+            if !actual.iter().any(|c| c == column) {
+                continue;
+            }
+            let rows = {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+                ))?;
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (rowid, value) in rows {
+                let normalized = normalize_timestamp(&value);
+                if normalized != value {
+                    conn.execute(
+                        &format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"),
+                        params![normalized, rowid],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn migrate_review_scoring(conn: &Connection) -> Result<()> {
+    if table_columns(conn, "reviews")?.is_empty() {
+        return Ok(());
+    }
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT repo, number, head_sha, score, dimensions, high_value, scoring_version FROM reviews",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (repo, number, head_sha, score, dimensions, high_value, scoring_version) in rows {
+        let mut r = serde_json::json!({
+            "repo": repo,
+            "number": number,
+            "head_sha": head_sha,
+            "score": score,
+            "high_value": high_value,
+            "scoring_version": scoring_version,
+        });
+        if r["scoring_version"] == LEGACY_SCORING_VERSION {
+            r["scoring_version"] = serde_json::Value::Null;
+        }
+        let (score, high_value, version, input_hash) =
+            normalized_review_score(&r, dimensions.as_deref());
+        conn.execute(
+            "UPDATE reviews SET score=?1, high_value=?2, scoring_version=?3, input_hash=?4
+             WHERE repo=?5 AND number=?6 AND head_sha=?7",
+            params![
+                score, high_value, version, input_hash, repo, number, head_sha
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn scoped_cursor_key(endpoint: &str, generation: i64) -> String {
+    if endpoint == DEFAULT_SYNC_ENDPOINT && generation == DEFAULT_SYNC_GENERATION {
+        "last_sync".to_string()
+    } else {
+        format!("last_sync@{}:{generation}:{endpoint}", endpoint.len())
+    }
 }
 
 /// 用 SQLite 在线备份生成包含 WAL 内容的单文件快照，目标已存在时绝不覆盖。
@@ -129,6 +404,7 @@ pub fn backup_database(source: &std::path::Path, destination: &std::path::Path) 
 impl Db {
     pub fn open(path: &std::path::Path) -> Result<Db> {
         let conn = Connection::open(path)?;
+        reject_future_schema(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::migrate(conn)
     }
@@ -139,9 +415,9 @@ impl Db {
     }
 
     fn migrate(conn: Connection) -> Result<Db> {
+        let version = reject_future_schema(&conn)?;
         // 外部进程（插件等）持锁时写等 3s，避免直接 SQLITE_BUSY
         conn.pragma_update(None, "busy_timeout", 3000)?;
-        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < 1 {
             conn.execute_batch(SCHEMA_V1)?;
         }
@@ -234,37 +510,185 @@ impl Db {
         }
         // v2 → v3：IF NOT EXISTS 天然幂等
         conn.execute_batch(MIGRATE_V3)?;
+
+        // v10：缓存与评分都必须能追溯到 head/算法；同步状态按数据源代际隔离。
+        add_column_if_missing(
+            &conn,
+            "diff_cache",
+            "head_sha",
+            "ALTER TABLE diff_cache ADD COLUMN head_sha TEXT",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "reviews",
+            "scoring_version",
+            "ALTER TABLE reviews ADD COLUMN scoring_version TEXT NOT NULL DEFAULT 'legacy'",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "reviews",
+            "input_hash",
+            "ALTER TABLE reviews ADD COLUMN input_hash TEXT",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "prs",
+            "ci_head_sha",
+            "ALTER TABLE prs ADD COLUMN ci_head_sha TEXT",
+        )?;
+        for table in ["sync_state", "outbox", "reviews"] {
+            add_column_if_missing(
+                &conn,
+                table,
+                "endpoint",
+                &format!("ALTER TABLE {table} ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''"),
+            )?;
+            add_column_if_missing(
+                &conn,
+                table,
+                "generation",
+                &format!("ALTER TABLE {table} ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"),
+            )?;
+        }
+        if !table_columns(&conn, "prs")?.is_empty() {
+            conn.execute(
+                "UPDATE prs SET ci_head_sha=head_sha
+                 WHERE ci_status IS NOT NULL AND ci_head_sha IS NULL
+                   AND head_sha IS NOT NULL AND head_sha<>''",
+                [],
+            )?;
+            conn.execute_batch(
+                "CREATE TRIGGER IF NOT EXISTS prs_ci_status_head
+                 AFTER UPDATE OF ci_status ON prs
+                 WHEN NEW.ci_status IS NOT OLD.ci_status
+                    AND NEW.ci_head_sha IS OLD.ci_head_sha
+                    AND NEW.head_sha IS OLD.head_sha
+                 BEGIN
+                    UPDATE prs SET ci_head_sha=NEW.head_sha WHERE rowid=NEW.rowid;
+                 END",
+            )?;
+        }
+        if !table_columns(&conn, "outbox")?.is_empty() {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS outbox_sync_scope
+                 ON outbox(endpoint, generation, id)",
+            )?;
+        }
+        migrate_review_scoring(&conn)?;
+        migrate_timestamps(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Db { conn })
     }
 
     // ── 游标 ──
     pub fn get_cursor(&self) -> Result<Option<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT value FROM sync_state WHERE key='last_sync'")?;
-        let mut rows = stmt.query([])?;
+        self.get_cursor_scoped(DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION)
+    }
+
+    pub fn get_cursor_scoped(&self, endpoint: &str, generation: i64) -> Result<Option<String>> {
+        let key = scoped_cursor_key(endpoint, generation);
+        let mut stmt = self.conn.prepare(
+            "SELECT value FROM sync_state WHERE key=?1 AND endpoint=?2 AND generation=?3",
+        )?;
+        let mut rows = stmt.query(params![key, endpoint, generation])?;
         Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
     }
 
     pub fn set_cursor(&self, ts: &str) -> Result<()> {
+        self.set_cursor_scoped(DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION, ts)
+    }
+
+    pub fn set_cursor_scoped(&self, endpoint: &str, generation: i64, ts: &str) -> Result<()> {
+        let key = scoped_cursor_key(endpoint, generation);
         self.conn.execute(
-            "INSERT INTO sync_state(key, value) VALUES('last_sync', ?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![ts],
+            "INSERT INTO sync_state(key, value, endpoint, generation) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                endpoint=excluded.endpoint, generation=excluded.generation",
+            params![key, ts, endpoint, generation],
         )?;
+        Ok(())
+    }
+
+    fn update_pending_scope(conn: &Connection, endpoint: &str) -> Result<()> {
+        conn.execute(
+            "UPDATE outbox SET generation=0 WHERE endpoint=?1",
+            params![endpoint],
+        )?;
+        conn.execute(
+            "UPDATE reviews SET generation=0 WHERE endpoint=?1 AND pushed=0",
+            params![endpoint],
+        )?;
+        Ok(())
+    }
+
+    /// 设置页从旧 endpoint 切走前调用：此时旧连接是唯一有依据的 unscoped 属主。
+    pub fn migrate_unscoped_pending(&self, endpoint: &str) -> Result<()> {
+        if endpoint.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE outbox SET endpoint=?1, generation=0 WHERE endpoint=''",
+            params![endpoint],
+        )?;
+        tx.execute(
+            "UPDATE reviews SET endpoint=?1, generation=0 WHERE endpoint='' AND pushed=0",
+            params![endpoint],
+        )?;
+        Self::update_pending_scope(&tx, endpoint)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 首次同步兼容 v9/旧版 unscoped pending。只有库里没有其他 endpoint 的同步痕迹
+    /// 才允许认领；有歧义时保留原样，绝不把 A 的改动推给 B。
+    pub fn claim_unscoped_pending(&self, endpoint: &str) -> Result<()> {
+        if endpoint.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let other_endpoint: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sync_state WHERE endpoint<>'' AND endpoint<>?1
+                UNION ALL SELECT 1 FROM outbox WHERE endpoint<>'' AND endpoint<>?1
+                UNION ALL SELECT 1 FROM reviews WHERE endpoint<>'' AND endpoint<>?1
+            )",
+            params![endpoint],
+            |row| row.get(0),
+        )?;
+        if !other_endpoint {
+            tx.execute(
+                "UPDATE outbox SET endpoint=?1, generation=0 WHERE endpoint=''",
+                params![endpoint],
+            )?;
+            tx.execute(
+                "UPDATE reviews SET endpoint=?1, generation=0 WHERE endpoint='' AND pushed=0",
+                params![endpoint],
+            )?;
+        }
+        Self::update_pending_scope(&tx, endpoint)?;
+        tx.commit()?;
         Ok(())
     }
 
     // ── upsert（sync_pull 应用；幂等） ──
     pub fn upsert_pr(&self, p: &serde_json::Value) -> Result<()> {
         let assignees = json_array_or_str(&p["assignees"]);
+        let author_orgs = json_array_or_str(&p["author_orgs"]);
+        let ci_head_sha = p["ci_head_sha"].as_str().or_else(|| {
+            (!p["ci_status"].is_null())
+                .then(|| p["head_sha"].as_str())
+                .flatten()
+        });
+        let updated_at = p["updated_at"].as_str().map(normalize_timestamp);
+        let extras_updated_at = p["extras_updated_at"].as_str().map(normalize_timestamp);
         self.conn.execute(
             "INSERT INTO prs(repo, number, title, author, url, head_sha, status, tags, role,
                 on_board, priority, pinned, ci_status, review_decision, turn, updated_at,
-                recent_commits, extras_detail, extras_updated_at, source, assignees)
+                recent_commits, extras_detail, extras_updated_at, source, assignees,
+                author_orgs, ci_head_sha)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                COALESCE(?21, '[]'))
+                COALESCE(?21, '[]'), COALESCE(?22, '[]'), ?23)
              ON CONFLICT(repo, number) DO UPDATE SET
                 title=excluded.title, author=excluded.author, url=excluded.url,
                 head_sha=excluded.head_sha, status=excluded.status, tags=excluded.tags,
@@ -279,7 +703,9 @@ impl Db {
                     WHEN excluded.source='server' OR prs.source='server' THEN 'server'
                     WHEN excluded.source='inbox' OR prs.source='inbox' THEN 'inbox'
                     ELSE 'github' END,
-                assignees=COALESCE(?21, prs.assignees)",
+                assignees=COALESCE(?21, prs.assignees),
+                author_orgs=COALESCE(?22, prs.author_orgs),
+                ci_head_sha=COALESCE(?23, prs.ci_head_sha)",
             params![
                 p["repo"].as_str().unwrap_or(""),
                 p["number"].as_i64().unwrap_or(0),
@@ -296,69 +722,96 @@ impl Db {
                 p["ci_status"].as_str(),
                 p["review_decision"].as_str(),
                 p["turn"].as_str(),
-                p["updated_at"].as_str(),
+                updated_at,
                 p["recent_commits"].as_str().unwrap_or("[]"),
                 p["extras_detail"].as_str(),
-                p["extras_updated_at"].as_str(),
+                extras_updated_at,
                 p["source"].as_str().unwrap_or("github"),
                 assignees,
+                author_orgs,
+                ci_head_sha,
             ],
         )?;
         Ok(())
     }
 
+    /// 兼容入口：本地评审。新代码应明确调用 upsert_local_review / upsert_remote_review。
     pub fn upsert_review(&self, r: &serde_json::Value) -> Result<()> {
-        // comments：数组 → JSON 字符串；字符串透传；缺失/其它类型 → NULL
+        self.upsert_local_review(r)
+    }
+
+    pub fn upsert_local_review(&self, r: &serde_json::Value) -> Result<()> {
+        self.upsert_local_review_scoped(DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION, r)
+    }
+
+    pub fn upsert_local_review_scoped(
+        &self,
+        endpoint: &str,
+        generation: i64,
+        r: &serde_json::Value,
+    ) -> Result<()> {
+        self.write_review(r, 0, endpoint, generation)
+    }
+
+    pub fn upsert_remote_review(&self, r: &serde_json::Value) -> Result<()> {
+        self.write_review(r, 1, DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION)
+    }
+
+    fn write_review(
+        &self,
+        r: &serde_json::Value,
+        pushed: i64,
+        endpoint: &str,
+        generation: i64,
+    ) -> Result<()> {
         let comments: Option<String> = match &r["comments"] {
             serde_json::Value::Array(_) => Some(serde_json::to_string(&r["comments"])?),
             serde_json::Value::String(s) => Some(s.clone()),
             _ => None,
         };
-        // dimensions/flagged_files 同理：本地评审产出的是对象/数组（需序列化），
-        // 服务器同步来的是字符串（透传）。之前用 as_str() 导致本地评审的这两列存成 NULL。
-        fn json_or_str(v: &serde_json::Value) -> Option<String> {
-            match v {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                    serde_json::to_string(v).ok()
-                }
-                _ => None,
-            }
-        }
         let dimensions = json_or_str(&r["dimensions"]);
         let flagged_files = json_or_str(&r["flagged_files"]);
-        // comments 用 COALESCE 保留旧值：重复评审时 OCR 失败（comments=NULL）不清空已有行级评论。
-        // 其余字段有意整体覆盖——新一轮评审结果取代旧结果；score 等为空只发生在
-        // 「diff 为空不调 LLM」的合法路径（reviewer.rs run_review），不是数据丢失。
+        let (score, high_value, scoring_version, input_hash) =
+            normalized_review_score(r, dimensions.as_deref());
+        let reviewed_at = r["reviewed_at"].as_str().map(normalize_timestamp);
         self.conn.execute(
             "INSERT INTO reviews(repo, number, head_sha, score, dimensions, summary,
                 flagged_files, reviewed_at, high_value, oversized, files_changed,
-                additions, deletions, size_label, pushed, comments)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,?15)
+                additions, deletions, size_label, pushed, comments, scoring_version, input_hash,
+                endpoint, generation)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(repo, number, head_sha) DO UPDATE SET
                 score=excluded.score, dimensions=excluded.dimensions,
                 summary=excluded.summary, flagged_files=excluded.flagged_files,
                 reviewed_at=excluded.reviewed_at, high_value=excluded.high_value,
                 oversized=excluded.oversized, files_changed=excluded.files_changed,
                 additions=excluded.additions, deletions=excluded.deletions,
-                size_label=excluded.size_label, pushed=0,
-                comments=COALESCE(excluded.comments, reviews.comments)",
+                size_label=excluded.size_label, pushed=excluded.pushed,
+                comments=COALESCE(excluded.comments, reviews.comments),
+                scoring_version=excluded.scoring_version, input_hash=excluded.input_hash,
+                endpoint=excluded.endpoint, generation=excluded.generation
+             WHERE ?15=0 OR reviews.pushed=1",
             params![
                 r["repo"].as_str().unwrap_or(""),
                 r["number"].as_i64().unwrap_or(0),
                 r["head_sha"].as_str().unwrap_or(""),
-                r["score"].as_f64(),
+                score,
                 dimensions,
                 r["summary"].as_str(),
                 flagged_files,
-                r["reviewed_at"].as_str(),
-                r["high_value"].as_i64().unwrap_or(0),
+                reviewed_at,
+                high_value,
                 r["oversized"].as_i64().unwrap_or(0),
                 r["files_changed"].as_i64(),
                 r["additions"].as_i64(),
                 r["deletions"].as_i64(),
                 r["size_label"].as_str(),
+                pushed,
                 comments,
+                scoring_version,
+                input_hash,
+                endpoint,
+                generation,
             ],
         )?;
         Ok(())
@@ -366,14 +819,38 @@ impl Db {
 
     /// 待推送的本地评审（pushed=0）；dimensions/flagged_files 从 JSON 字符串解析回对象/数组。
     pub fn unpushed_reviews(&self) -> Result<Vec<serde_json::Value>> {
-        let mut stmt = self.conn.prepare(
+        self.unpushed_reviews_scoped(DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION)
+    }
+
+    pub fn unpushed_reviews_scoped(
+        &self,
+        endpoint: &str,
+        generation: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.unpushed_reviews_query(endpoint, Some(generation))
+    }
+
+    pub fn unpushed_reviews_for_sync(&self, endpoint: &str) -> Result<Vec<serde_json::Value>> {
+        self.claim_unscoped_pending(endpoint)?;
+        self.unpushed_reviews_query(endpoint, None)
+    }
+
+    fn unpushed_reviews_query(
+        &self,
+        endpoint: &str,
+        generation: Option<i64>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let scope = generation
+            .map(|generation| format!(" AND generation={generation}"))
+            .unwrap_or_default();
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT repo, number, head_sha, score, dimensions, summary, flagged_files,
                 reviewed_at, high_value, oversized, files_changed, additions, deletions, size_label,
-                comments
-             FROM reviews WHERE pushed=0",
-        )?;
+                comments, scoring_version, input_hash
+             FROM reviews WHERE pushed=0 AND endpoint=?1{scope} ORDER BY reviewed_at, rowid",
+        ))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![endpoint], |r| {
                 let dims: Option<serde_json::Value> = r
                     .get::<_, Option<String>>(4)?
                     .and_then(|s| serde_json::from_str(&s).ok());
@@ -399,6 +876,8 @@ impl Db {
                     "deletions": r.get::<_, Option<i64>>(12)?,
                     "size_label": r.get::<_, Option<String>>(13)?,
                     "comments": comments,
+                    "scoring_version": r.get::<_, String>(15)?,
+                    "input_hash": r.get::<_, Option<String>>(16)?,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -411,6 +890,58 @@ impl Db {
             self.conn.execute(
                 "UPDATE reviews SET pushed=1 WHERE repo=?1 AND number=?2 AND head_sha=?3",
                 params![repo, number, head_sha],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_reviews_pushed_scoped(
+        &self,
+        endpoint: &str,
+        generation: i64,
+        keys: &[(String, i64, String, String, String, Option<String>)],
+    ) -> Result<()> {
+        for (repo, number, head_sha, input_hash, reviewed_at, summary) in keys {
+            self.conn.execute(
+                "UPDATE reviews SET pushed=1
+                 WHERE repo=?1 AND number=?2 AND head_sha=?3 AND input_hash=?4
+                   AND reviewed_at IS ?5 AND summary IS ?6
+                   AND endpoint=?7 AND generation=?8 AND pushed=0",
+                params![
+                    repo,
+                    number,
+                    head_sha,
+                    input_hash,
+                    reviewed_at,
+                    summary,
+                    endpoint,
+                    generation
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_reviews_pushed_for_sync(
+        &self,
+        endpoint: &str,
+        keys: &[(String, i64, String, String, String, Option<String>)],
+    ) -> Result<()> {
+        for (repo, number, head_sha, input_hash, reviewed_at, summary) in keys {
+            self.conn.execute(
+                "UPDATE reviews SET pushed=1, generation=0
+                 WHERE repo=?1 AND number=?2 AND head_sha=?3 AND input_hash=?4
+                   AND reviewed_at IS ?5 AND summary IS ?6
+                   AND endpoint=?7 AND pushed=0",
+                params![
+                    repo,
+                    number,
+                    head_sha,
+                    input_hash,
+                    reviewed_at,
+                    summary,
+                    endpoint
+                ],
             )?;
         }
         Ok(())
@@ -431,16 +962,16 @@ impl Db {
                 t["number"].as_i64(),
                 t["done"].as_i64().unwrap_or(0),
                 t["priority"].as_i64().unwrap_or(0),
-                t["created_at"].as_str(),
-                t["done_at"].as_str(),
-                t["updated_at"].as_str(),
+                t["created_at"].as_str().map(normalize_timestamp),
+                t["done_at"].as_str().map(normalize_timestamp),
+                t["updated_at"].as_str().map(normalize_timestamp),
             ],
         )?;
         Ok(())
     }
 
     // ── 列表查询 ──
-    /// 列表行：prs + 最近 review 的 score/体量（与插件 list_prs 同语义）。
+    /// 列表行：prs + 当前 head 最近 review 的 score/体量。
     /// `sources` 非空时只返回这些来源的行（sync 模式传 ["server","inbox"]，本地模式传 &[]）。
     /// 显式列名（不用 p.*）：source 列在新库（CREATE 内）与老库（ALTER 追加）位置不同。
     pub fn list_prs(&self, sources: &[&str]) -> Result<Vec<serde_json::Value>> {
@@ -455,19 +986,24 @@ impl Db {
         };
         let sql = format!(
             "SELECT p.repo, p.number, p.title, p.author, p.url, p.status, p.tags, p.role,
-                p.on_board, p.priority, p.pinned, p.ci_status, p.review_decision, p.turn,
+                p.on_board, p.priority, p.pinned,
+                CASE WHEN p.ci_head_sha IS NOT NULL AND p.ci_head_sha<>''
+                          AND p.ci_head_sha=p.head_sha
+                     THEN p.ci_status ELSE NULL END,
+                p.review_decision, p.turn,
                 p.updated_at, p.recent_commits, p.extras_detail, p.source, p.author_orgs,
                 r.score, r.reviewed_at, r.size_label, r.additions, r.deletions,
                 p.additions, p.deletions, p.importance_score, p.importance_factors,
                 p.importance_version, p.importance_updated_at,
-                p.importance_method, p.importance_input_hash, p.assignees
+                p.importance_method, p.importance_input_hash, p.assignees, p.ci_head_sha,
+                p.head_sha, r.head_sha, r.scoring_version
              FROM prs p
              LEFT JOIN reviews r ON r.rowid = (
                 SELECT r2.rowid FROM reviews r2
-                WHERE r2.repo=p.repo AND r2.number=p.number
+                WHERE r2.repo=p.repo AND r2.number=p.number AND r2.head_sha=p.head_sha
                 ORDER BY r2.reviewed_at DESC LIMIT 1)
              {where_clause}
-             ORDER BY p.pinned DESC, p.updated_at DESC"
+             ORDER BY p.pinned DESC, p.updated_at DESC, p.repo, p.number"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -477,6 +1013,27 @@ impl Db {
                         .ok()
                         .filter(|v| v.is_array())
                         .unwrap_or_else(|| serde_json::json!([]));
+                let current_review = row.get::<_, Option<String>>(35)?
+                    == row.get::<_, Option<String>>(34)?
+                    && row.get::<_, Option<String>>(36)?.as_deref() == Some(REVIEW_SCORING_VERSION);
+                let score = if current_review {
+                    row.get::<_, Option<f64>>(19)?
+                } else {
+                    None
+                };
+                let size_label = if current_review {
+                    row.get::<_, Option<String>>(21)?
+                } else {
+                    None
+                };
+                let review_additions = current_review
+                    .then(|| row.get::<_, Option<i64>>(22))
+                    .transpose()?
+                    .flatten();
+                let review_deletions = current_review
+                    .then(|| row.get::<_, Option<i64>>(23))
+                    .transpose()?
+                    .flatten();
                 Ok(serde_json::json!({
                     "repo": row.get::<_, String>(0)?,
                     "number": row.get::<_, i64>(1)?,
@@ -497,11 +1054,11 @@ impl Db {
                     "extras_detail": row.get::<_, Option<String>>(16)?,
                     "source": row.get::<_, String>(17)?,
                     "author_orgs": row.get::<_, String>(18)?,
-                    "score": row.get::<_, Option<f64>>(19)?,
-                    "size_label": row.get::<_, Option<String>>(21)?,
-                    // +/- 列：评审记录的优先，否则用 Files 拉取落库的 PR 级增删（没评审过不再是 0）
-                    "additions": row.get::<_, Option<i64>>(22)?.or(row.get::<_, Option<i64>>(24)?),
-                    "deletions": row.get::<_, Option<i64>>(23)?.or(row.get::<_, Option<i64>>(25)?),
+                    "score": score,
+                    "size_label": size_label,
+                    // +/- 列：当前算法、当前 head 的评审优先，否则用 PR 级增删
+                    "additions": review_additions.or(row.get::<_, Option<i64>>(24)?),
+                    "deletions": review_deletions.or(row.get::<_, Option<i64>>(25)?),
                     "importance_score": row.get::<_, Option<f64>>(26)?,
                     "importance_factors": importance_factors,
                     "importance_version": row.get::<_, Option<String>>(28)?,
@@ -509,6 +1066,10 @@ impl Db {
                     "importance_method": row.get::<_, Option<String>>(30)?,
                     "importance_input_hash": row.get::<_, Option<String>>(31)?,
                     "assignees": row.get::<_, String>(32)?,
+                    "ci_head_sha": row.get::<_, Option<String>>(33)?,
+                    "head_sha": row.get::<_, Option<String>>(34)?,
+                    "review_head_sha": row.get::<_, Option<String>>(35)?,
+                    "scoring_version": row.get::<_, Option<String>>(36)?,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -518,8 +1079,9 @@ impl Db {
     pub fn get_review(&self, repo: &str, number: i64) -> Result<Option<serde_json::Value>> {
         let mut stmt = self.conn.prepare(
             "SELECT score, dimensions, summary, flagged_files, reviewed_at, size_label,
-                    files_changed, additions, deletions, comments
-             FROM reviews WHERE repo=?1 AND number=?2 ORDER BY reviewed_at DESC LIMIT 1",
+                    files_changed, additions, deletions, comments, scoring_version, input_hash, head_sha
+             FROM reviews WHERE repo=?1 AND number=?2
+             ORDER BY reviewed_at DESC, head_sha DESC LIMIT 1",
         )?;
         let mut rows = stmt.query(params![repo, number])?;
         if let Some(r) = rows.next()? {
@@ -540,6 +1102,9 @@ impl Db {
                 "additions": r.get::<_, Option<i64>>(7)?,
                 "deletions": r.get::<_, Option<i64>>(8)?,
                 "comments": comments,
+                "scoring_version": r.get::<_, String>(10)?,
+                "input_hash": r.get::<_, Option<String>>(11)?,
+                "head_sha": r.get::<_, String>(12)?,
             })));
         }
         Ok(None)
@@ -606,11 +1171,13 @@ impl Db {
         Ok(rows)
     }
 
-    /// 全部 diff 缓存（repo, number, diff 文本）：回填 prs.additions/deletions 用。
+    /// 当前 head 的 diff 缓存（repo, number, diff 文本）：回填 prs.additions/deletions 用。
     pub fn list_diff_cache(&self) -> Result<Vec<(String, i64, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT repo, number, diff FROM diff_cache")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT d.repo, d.number, d.diff FROM diff_cache d
+             JOIN prs p ON p.repo=d.repo AND p.number=d.number AND p.head_sha=d.head_sha
+             WHERE d.head_sha IS NOT NULL AND d.head_sha<>''",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -676,11 +1243,43 @@ impl Db {
                 score.score,
                 serde_json::to_string(&score.factors)?,
                 score.scoring_version,
-                updated_at,
+                normalize_timestamp(updated_at),
                 score.method,
                 score.input_hash,
                 repo,
                 number,
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_importance_if_current(
+        &self,
+        repo: &str,
+        number: i64,
+        score: &crate::importance::ImportanceScore,
+        updated_at: &str,
+        expected_input_hash: Option<&str>,
+        expected_method: Option<&str>,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE prs SET importance_score=?1, importance_factors=?2,
+                importance_version=?3, importance_updated_at=?4,
+                importance_method=?5, importance_input_hash=?6
+             WHERE repo=?7 AND number=?8
+               AND (importance_input_hash=?9 OR (?9 IS NULL AND importance_input_hash IS NULL))
+               AND (importance_method=?10 OR (?10 IS NULL AND importance_method IS NULL))",
+            params![
+                score.score,
+                serde_json::to_string(&score.factors)?,
+                score.scoring_version,
+                normalize_timestamp(updated_at),
+                score.method,
+                score.input_hash,
+                repo,
+                number,
+                expected_input_hash,
+                expected_method,
             ],
         )?;
         Ok(n > 0)
@@ -691,6 +1290,29 @@ impl Db {
         let n = self.conn.execute(
             "UPDATE prs SET assignees=?1 WHERE repo=?2 AND number=?3",
             params![serde_json::to_string(assignees)?, repo, number],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_pr_ci_status(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: &str,
+        status: Option<&str>,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE prs SET ci_status=?1, ci_head_sha=?2,
+                updated_at=COALESCE(?3, updated_at)
+             WHERE repo=?4 AND number=?5",
+            params![
+                status,
+                head_sha,
+                updated_at.map(normalize_timestamp),
+                repo,
+                number
+            ],
         )?;
         Ok(n > 0)
     }
@@ -721,6 +1343,25 @@ impl Db {
     // ── 本地改动（立即生效 + 入队 outbox 待推送） ──
     pub fn local_pr_update(
         &self,
+        repo: &str,
+        number: i64,
+        field: &str,
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        self.local_pr_update_scoped(
+            DEFAULT_SYNC_ENDPOINT,
+            DEFAULT_SYNC_GENERATION,
+            repo,
+            number,
+            field,
+            value,
+        )
+    }
+
+    pub fn local_pr_update_scoped(
+        &self,
+        endpoint: &str,
+        generation: i64,
         repo: &str,
         number: i64,
         field: &str,
@@ -761,13 +1402,16 @@ impl Db {
         }
         // 入队待推送
         tx.execute(
-            "INSERT INTO outbox(kind, payload, created_at) VALUES ('pr', ?1, ?2)",
+            "INSERT INTO outbox(kind, payload, created_at, endpoint, generation)
+             VALUES ('pr', ?1, ?2, ?3, ?4)",
             params![
                 serde_json::to_string(&serde_json::json!({
                     "repo": repo, "number": number, field: value,
                     "client_updated_at": now(),
                 }))?,
                 now(),
+                endpoint,
+                generation,
             ],
         )?;
         tx.commit()?;
@@ -777,11 +1421,37 @@ impl Db {
     /// 读取 outbox 全部待推送条目（id 升序）。损坏的 payload（非合法 JSON）
     /// 跳过并告警——unwrap_or_default 的 Null 会推送 repo=""/number=0 的垃圾。
     pub fn outbox_drain(&self) -> Result<Vec<(i64, serde_json::Value)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, payload FROM outbox ORDER BY id")?;
+        self.outbox_drain_scoped(DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION)
+    }
+
+    pub fn outbox_drain_scoped(
+        &self,
+        endpoint: &str,
+        generation: i64,
+    ) -> Result<Vec<(i64, serde_json::Value)>> {
+        self.outbox_drain_query(endpoint, Some(generation))
+    }
+
+    pub fn outbox_drain_for_sync(&self, endpoint: &str) -> Result<Vec<(i64, serde_json::Value)>> {
+        self.claim_unscoped_pending(endpoint)?;
+        self.outbox_drain_query(endpoint, None)
+    }
+
+    fn outbox_drain_query(
+        &self,
+        endpoint: &str,
+        generation: Option<i64>,
+    ) -> Result<Vec<(i64, serde_json::Value)>> {
+        let scope = generation
+            .map(|generation| format!(" AND generation={generation}"))
+            .unwrap_or_default();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, payload FROM outbox WHERE endpoint=?1{scope} ORDER BY id"
+        ))?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .query_map(params![endpoint], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows
             .into_iter()
@@ -796,8 +1466,60 @@ impl Db {
     }
 
     pub fn outbox_remove(&self, id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM outbox WHERE id=?1", params![id])?;
+        self.outbox_remove_scoped(DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION, id)
+    }
+
+    pub fn outbox_remove_scoped(&self, endpoint: &str, generation: i64, id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE id=?1 AND endpoint=?2 AND generation=?3",
+            params![id, endpoint, generation],
+        )?;
+        Ok(())
+    }
+
+    pub fn outbox_remove_for_sync(&self, endpoint: &str, id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE id=?1 AND endpoint=?2",
+            params![id, endpoint],
+        )?;
+        Ok(())
+    }
+
+    pub fn reapply_pending_pr_updates(&self, outbox: &[(i64, serde_json::Value)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (_, payload) in outbox {
+            let repo = payload["repo"].as_str().unwrap_or("");
+            let number = payload["number"].as_i64().unwrap_or(0);
+            if repo.is_empty() || number <= 0 {
+                continue;
+            }
+            for field in ["status", "tags", "priority", "on_board", "pinned"] {
+                if payload.get(field).is_none() {
+                    continue;
+                }
+                match field {
+                    "status" => {
+                        tx.execute(
+                            "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3",
+                            params![payload[field].as_str().unwrap_or("pending"), repo, number],
+                        )?;
+                    }
+                    "tags" => {
+                        tx.execute(
+                            "UPDATE prs SET tags=?1 WHERE repo=?2 AND number=?3",
+                            params![serde_json::to_string(&payload[field])?, repo, number],
+                        )?;
+                    }
+                    _ => {
+                        tx.execute(
+                            &format!("UPDATE prs SET {field}=?1 WHERE repo=?2 AND number=?3"),
+                            params![payload[field].as_i64().unwrap_or(0), repo, number],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -812,7 +1534,7 @@ impl Db {
                 recent_commits, extras_detail, extras_updated_at, source, author_orgs,
                 additions, deletions, importance_score, importance_factors,
                 importance_version, importance_updated_at, importance_method,
-                importance_input_hash, assignees
+                importance_input_hash, assignees, ci_head_sha
              FROM prs WHERE repo=?1 AND number=?2",
         )?;
         let mut rows = stmt.query(params![repo, number])?;
@@ -850,6 +1572,7 @@ impl Db {
             "importance_method": r.get::<_, Option<String>>(27)?,
             "importance_input_hash": r.get::<_, Option<String>>(28)?,
             "assignees": r.get::<_, String>(29)?,
+            "ci_head_sha": r.get::<_, Option<String>>(30)?,
         })))
     }
 
@@ -859,8 +1582,8 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT repo, number, head_sha, score, dimensions, summary, flagged_files,
                 reviewed_at, high_value, oversized, files_changed, additions, deletions,
-                size_label, comments
-             FROM reviews WHERE repo=?1 AND number=?2 ORDER BY reviewed_at",
+                size_label, comments, scoring_version, input_hash
+             FROM reviews WHERE repo=?1 AND number=?2 ORDER BY reviewed_at, head_sha",
         )?;
         let rows = stmt
             .query_map(params![repo, number], |r| {
@@ -880,6 +1603,8 @@ impl Db {
                     "deletions": r.get::<_, Option<i64>>(12)?,
                     "size_label": r.get::<_, Option<String>>(13)?,
                     "comments": r.get::<_, Option<String>>(14)?,
+                    "scoring_version": r.get::<_, String>(15)?,
+                    "input_hash": r.get::<_, Option<String>>(16)?,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -895,15 +1620,20 @@ impl Db {
             serde_json::Value::Array(_) => serde_json::to_string(&p["importance_factors"])?,
             _ => "[]".to_string(),
         };
+        let ci_head_sha = p["ci_head_sha"].as_str().or_else(|| {
+            (!p["ci_status"].is_null())
+                .then(|| p["head_sha"].as_str())
+                .flatten()
+        });
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO prs(repo, number, title, author, url, head_sha, status, tags, role,
                 on_board, priority, pinned, ci_status, review_decision, turn, updated_at,
                 recent_commits, extras_detail, extras_updated_at, source, author_orgs,
                 additions, deletions, importance_score, importance_factors,
                 importance_version, importance_updated_at, importance_method,
-                importance_input_hash, assignees)
+                importance_input_hash, assignees, ci_head_sha)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25,?26,?27,?28,?29,COALESCE(?30, '[]'))",
+                COALESCE(?21, '[]'),?22,?23,?24,?25,?26,?27,?28,?29,COALESCE(?30, '[]'),?31)",
             params![
                 p["repo"].as_str().unwrap_or(""),
                 p["number"].as_i64().unwrap_or(0),
@@ -920,21 +1650,22 @@ impl Db {
                 p["ci_status"].as_str(),
                 p["review_decision"].as_str(),
                 p["turn"].as_str(),
-                p["updated_at"].as_str(),
+                p["updated_at"].as_str().map(normalize_timestamp),
                 p["recent_commits"].as_str().unwrap_or("[]"),
                 p["extras_detail"].as_str(),
-                p["extras_updated_at"].as_str(),
+                p["extras_updated_at"].as_str().map(normalize_timestamp),
                 p["source"].as_str().unwrap_or("github"),
-                p["author_orgs"].as_str().unwrap_or("[]"),
+                json_array_or_str(&p["author_orgs"]),
                 p["additions"].as_i64(),
                 p["deletions"].as_i64(),
                 p["importance_score"].as_f64(),
                 importance_factors,
                 p["importance_version"].as_str(),
-                p["importance_updated_at"].as_str(),
+                p["importance_updated_at"].as_str().map(normalize_timestamp),
                 p["importance_method"].as_str(),
                 p["importance_input_hash"].as_str(),
                 json_array_or_str(&p["assignees"]),
+                ci_head_sha,
             ],
         )?;
         Ok(n > 0)
@@ -942,13 +1673,22 @@ impl Db {
 
     /// 跨档案复制：keys 指定的 PR 行 + 各自全部评审记录写入 dst。
     /// prs 走 insert_pr_if_absent（目标已有行整行跳过，本地策展状态不动）；
-    /// 评审走 upsert_review（同 head_sha 幂等覆盖同内容，comments COALESCE 安全）。
+    /// 评审按目标 endpoint 走 upsert_local_review_scoped（同 head_sha 幂等，comments COALESCE 安全）。
     /// 源库只读；目标库写入包在一个事务里（unchecked_transaction 是连接级事务，
     /// 后续经 self.conn 的写入都在事务内——与 local_pr_update 同款）。
     /// 返回 (新插入 PR 数, 已存在跳过数, 复制评审数)。
     pub fn copy_prs_to(
         src: &Db,
         dst: &Db,
+        keys: &[(String, i64)],
+    ) -> Result<(usize, usize, usize)> {
+        Self::copy_prs_to_scoped(src, dst, DEFAULT_SYNC_ENDPOINT, keys)
+    }
+
+    pub fn copy_prs_to_scoped(
+        src: &Db,
+        dst: &Db,
+        endpoint: &str,
         keys: &[(String, i64)],
     ) -> Result<(usize, usize, usize)> {
         // 先全部从源库读出（纯读，无需事务；复制中途源库变化最多拿到稍旧的行，可接受）
@@ -968,7 +1708,7 @@ impl Db {
             }
         }
         for r in &reviews {
-            dst.upsert_review(r)?;
+            dst.upsert_local_review_scoped(endpoint, DEFAULT_SYNC_GENERATION, r)?;
         }
         _tx.commit()?;
         Ok((inserted, prs.len() - inserted, reviews.len()))
@@ -1059,18 +1799,52 @@ impl Db {
 
     // ── diff 缓存 ──
     pub fn get_diff(&self, repo: &str, number: i64) -> Result<Option<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT diff FROM diff_cache WHERE repo=?1 AND number=?2")?;
-        let mut rows = stmt.query(params![repo, number])?;
+        let Some(head_sha) = self.pr_head_sha(repo, number)?.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        self.get_diff_for_head(repo, number, &head_sha)
+    }
+
+    pub fn get_diff_for_head(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: &str,
+    ) -> Result<Option<String>> {
+        if head_sha.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT diff FROM diff_cache
+             WHERE repo=?1 AND number=?2 AND head_sha=?3",
+        )?;
+        let mut rows = stmt.query(params![repo, number, head_sha])?;
         Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
     }
 
+    /// 兼容入口：写入时绑定 PR 当前 head；网络调用方应在请求前捕获 head 并调用 put_diff_for_head。
     pub fn put_diff(&self, repo: &str, number: i64, diff: &str) -> Result<()> {
+        let head_sha = self
+            .pr_head_sha(repo, number)?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("diff 缓存缺少 PR head_sha：{repo} #{number}"))?;
+        self.put_diff_for_head(repo, number, &head_sha, diff)
+    }
+
+    pub fn put_diff_for_head(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: &str,
+        diff: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(!head_sha.is_empty(), "diff 缓存 head_sha 不能为空");
         self.conn.execute(
-            "INSERT INTO diff_cache(repo, number, diff, fetched_at) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(repo, number) DO UPDATE SET diff=excluded.diff, fetched_at=excluded.fetched_at",
-            params![repo, number, diff, now()],
+            "INSERT INTO diff_cache(repo, number, diff, fetched_at, head_sha)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(repo, number) DO UPDATE SET diff=excluded.diff,
+                fetched_at=excluded.fetched_at, head_sha=excluded.head_sha",
+            params![repo, number, diff, now(), head_sha],
         )?;
         Ok(())
     }
@@ -1101,6 +1875,32 @@ mod tests {
         assert_eq!(rows[0]["title"], "t2");
         // 未带 source 字段 → 默认 'github'
         assert_eq!(rows[0]["source"], "github");
+    }
+
+    #[test]
+    fn author_orgs_roundtrip_and_upsert_merge_semantics() {
+        let db = Db::open_memory().unwrap();
+        let mut array = pr_json("o/r", 1, "array");
+        array["author_orgs"] = serde_json::json!(["moonshot", "rust"]);
+        db.upsert_pr(&array).unwrap();
+        assert_eq!(
+            db.list_prs(&[]).unwrap()[0]["author_orgs"],
+            r#"["moonshot","rust"]"#
+        );
+
+        let mut string = pr_json("o/r", 1, "string");
+        string["author_orgs"] = serde_json::json!(r#"["kimi"]"#);
+        db.upsert_pr(&string).unwrap();
+        db.upsert_pr(&pr_json("o/r", 1, "missing")).unwrap();
+        assert_eq!(
+            db.get_pr_full("o/r", 1).unwrap().unwrap()["author_orgs"],
+            r#"["kimi"]"#
+        );
+
+        let mut empty = pr_json("o/r", 1, "empty");
+        empty["author_orgs"] = serde_json::json!([]);
+        db.upsert_pr(&empty).unwrap();
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["author_orgs"], "[]");
     }
 
     #[test]
@@ -1280,14 +2080,22 @@ mod tests {
                 .unwrap()
         );
         db.upsert_pr(&pr_json("o/r", 1, "t")).unwrap();
-        db.upsert_review(&review_json("o/r", 1, "s", 7.25)).unwrap();
+        let mut review = review_json("o/r", 1, "s", 7.0);
+        review["dimensions"] = serde_json::json!({
+            "readability": 7,
+            "correctness_risk": 7,
+            "test_coverage": 7,
+            "security": 7
+        });
+        review["scoring_version"] = serde_json::json!(REVIEW_SCORING_VERSION);
+        db.upsert_review(&review).unwrap();
         assert!(
             db.set_importance("o/r", 1, &score, "2026-11-27T00:00:00Z")
                 .unwrap()
         );
 
         let row = &db.list_prs(&[]).unwrap()[0];
-        assert_eq!(row["score"], 7.25);
+        assert_eq!(row["score"], 7.0);
         assert_eq!(row["importance_score"], 8.3);
         assert_eq!(row["importance_version"], "test-v1");
         assert_eq!(row["importance_updated_at"], "2026-11-27T00:00:00Z");
@@ -1353,6 +2161,87 @@ mod tests {
     }
 
     #[test]
+    fn migrate_v10_normalizes_existing_cache_scores_ci_and_timestamps() {
+        let dir = std::env::temp_dir().join(format!("prdesk-db-mig-v10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(MIGRATE_V2).unwrap();
+            conn.execute_batch(
+                r#"
+                INSERT INTO prs(repo, number, head_sha, ci_status, updated_at)
+                VALUES ('o/r', 1, 'h1', 'success', '2026-01-01T20:00:00+08:00');
+                INSERT INTO prs(repo, number, head_sha, updated_at)
+                VALUES ('o/r', 2, 'h2', '2026-01-01 12:30:00');
+                INSERT INTO reviews(repo, number, head_sha, score, dimensions, high_value, reviewed_at)
+                VALUES ('o/r', 1, 'h1', 0,
+                    '{"readability":10,"correctness_risk":10,"test_coverage":10,"security":10}',
+                    0, '2026-01-01 12:00:00');
+                INSERT INTO todos(id, text, updated_at) VALUES (1, 'todo', '2026-01-01T12:00:00');
+                INSERT INTO diff_cache(repo, number, diff, fetched_at)
+                VALUES ('o/r', 1, 'legacy diff', '2026-01-01 12:00:00');
+                INSERT INTO outbox(kind, payload, created_at) VALUES (
+                    'pr', '{"repo":"o/r","number":1,"pinned":1}', '2026-01-01 12:00:00');
+                PRAGMA user_version=9;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let prs = db.list_prs(&[]).unwrap();
+        assert_eq!(prs[0]["number"], 2, "归一化后的 UTC 时间必须可排序");
+        let pr = prs.iter().find(|p| p["number"] == 1).unwrap();
+        assert_eq!(pr["updated_at"], "2026-01-01T12:00:00Z");
+        assert_eq!(pr["ci_status"], "success");
+        assert_eq!(pr["ci_head_sha"], "h1");
+        assert!(db.get_diff("o/r", 1).unwrap().is_none());
+        assert!(db.list_diff_cache().unwrap().is_empty());
+        let review = db.get_review("o/r", 1).unwrap().unwrap();
+        assert_eq!(review["score"], 10.0);
+        assert_eq!(review["scoring_version"], REVIEW_SCORING_VERSION);
+        assert_eq!(review["input_hash"].as_str().unwrap().len(), 64);
+        assert_eq!(review["reviewed_at"], "2026-01-01T12:00:00Z");
+        let high_value: i64 = db
+            .conn
+            .query_row("SELECT high_value FROM reviews", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(high_value, 1);
+        let todo_updated: String = db
+            .conn
+            .query_row("SELECT updated_at FROM todos", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(todo_updated, "2026-01-01T12:00:00Z");
+        let diff_fetched: String = db
+            .conn
+            .query_row("SELECT fetched_at FROM diff_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(diff_fetched, "2026-01-01T12:00:00Z");
+        assert_eq!(
+            db.outbox_drain_for_sync("https://a.example").unwrap().len(),
+            1,
+            "v9 unscoped outbox 不得因升级而搁置"
+        );
+        assert_eq!(
+            db.unpushed_reviews_for_sync("https://a.example")
+                .unwrap()
+                .len(),
+            1,
+            "v9 unscoped 评审不得因升级而搁置"
+        );
+        assert!(
+            db.outbox_drain_for_sync("https://b.example")
+                .unwrap()
+                .is_empty()
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn backup_captures_wal_and_never_overwrites() {
         let dir = std::env::temp_dir().join(format!("prdesk-db-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1413,9 +2302,57 @@ mod tests {
     }
 
     #[test]
+    fn open_rejects_future_schema_before_wal_or_migration() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-db-future-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("future.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+
+        assert!(Db::open(&path).is_err());
+        assert!(!dir.join("future.db-wal").exists());
+        let conn = Connection::open(&path).unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_rejects_incomplete_base_schema() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-db-base-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing_table = dir.join("missing-table.db");
+        Connection::open(&missing_table)
+            .unwrap()
+            .execute_batch(&format!("{SCHEMA_V1} DROP TABLE outbox;"))
+            .unwrap();
+        assert!(validate_database(&missing_table).is_err());
+
+        let missing_column = dir.join("missing-column.db");
+        Connection::open(&missing_column)
+            .unwrap()
+            .execute_batch(&format!("{SCHEMA_V1} ALTER TABLE prs DROP COLUMN title;"))
+            .unwrap();
+        assert!(validate_database(&missing_column).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn migrate_adds_source_column_to_old_db() {
         // 模拟老库：prs 表无 source 列（含 v2 extras 列）→ Db::open 迁移后默认 'github'
         let dir = std::env::temp_dir().join(format!("prdesk-db-mig-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.db");
         {
@@ -1517,6 +2454,185 @@ mod tests {
     }
 
     #[test]
+    fn sync_scopes_isolate_cursors_and_outbox() {
+        let db = Db::open_memory().unwrap();
+        db.set_cursor("legacy").unwrap();
+        db.set_cursor_scoped("https://a.example", 2, "a2").unwrap();
+        db.set_cursor_scoped("https://a.example", 3, "a3").unwrap();
+        db.set_cursor_scoped("https://b.example", 2, "b2").unwrap();
+        assert_eq!(db.get_cursor().unwrap().as_deref(), Some("legacy"));
+        assert_eq!(
+            db.get_cursor_scoped("https://a.example", 2)
+                .unwrap()
+                .as_deref(),
+            Some("a2")
+        );
+        assert_eq!(
+            db.get_cursor_scoped("https://a.example", 3)
+                .unwrap()
+                .as_deref(),
+            Some("a3")
+        );
+        assert_eq!(
+            db.get_cursor_scoped("https://b.example", 2)
+                .unwrap()
+                .as_deref(),
+            Some("b2")
+        );
+
+        db.local_pr_update("o/r", 1, "pinned", &serde_json::json!(1))
+            .unwrap();
+        db.local_pr_update_scoped(
+            "https://a.example",
+            2,
+            "o/r",
+            1,
+            "priority",
+            &serde_json::json!(3),
+        )
+        .unwrap();
+        db.local_pr_update_scoped(
+            "https://a.example",
+            3,
+            "o/r",
+            1,
+            "status",
+            &serde_json::json!("reviewed"),
+        )
+        .unwrap();
+        assert_eq!(db.outbox_drain().unwrap().len(), 1);
+        let scoped = db.outbox_drain_scoped("https://a.example", 2).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].1["priority"], 3);
+        db.outbox_remove_scoped("https://a.example", 3, scoped[0].0)
+            .unwrap();
+        assert_eq!(
+            db.outbox_drain_scoped("https://a.example", 2)
+                .unwrap()
+                .len(),
+            1
+        );
+        db.outbox_remove_scoped("https://a.example", 2, scoped[0].0)
+            .unwrap();
+        assert!(
+            db.outbox_drain_scoped("https://a.example", 2)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.outbox_drain_scoped("https://a.example", 3)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(db.outbox_drain().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_pending_drains_old_generations_without_crossing_endpoints() {
+        let db = Db::open_memory().unwrap();
+        for (endpoint, generation, field) in [
+            ("https://a.example", 2, "pinned"),
+            ("https://a.example", 7, "priority"),
+            ("https://b.example", 3, "status"),
+        ] {
+            db.local_pr_update_scoped(endpoint, generation, "o/r", 1, field, &serde_json::json!(1))
+                .unwrap();
+        }
+        for (endpoint, generation, head) in [
+            ("https://a.example", 2, "a-old"),
+            ("https://a.example", 8, "a-new"),
+            ("https://b.example", 4, "b"),
+        ] {
+            db.upsert_local_review_scoped(endpoint, generation, &review_json("o/r", 1, head, 7.0))
+                .unwrap();
+        }
+
+        let outbox = db.outbox_drain_for_sync("https://a.example").unwrap();
+        assert_eq!(outbox.len(), 2);
+        assert_eq!(
+            db.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE endpoint='https://a.example' AND generation<>0",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+        let reviews = db.unpushed_reviews_for_sync("https://a.example").unwrap();
+        assert_eq!(reviews.len(), 2);
+        assert_eq!(
+            db.outbox_drain_for_sync("https://b.example").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.unpushed_reviews_for_sync("https://b.example")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        for (id, _) in outbox {
+            db.outbox_remove_for_sync("https://a.example", id).unwrap();
+        }
+        assert!(
+            db.outbox_drain_for_sync("https://a.example")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.outbox_drain_for_sync("https://b.example").unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unscoped_pending_claim_requires_no_other_endpoint_evidence() {
+        let db = Db::open_memory().unwrap();
+        db.local_pr_update("o/r", 1, "pinned", &serde_json::json!(1))
+            .unwrap();
+        db.upsert_local_review(&review_json("o/r", 1, "legacy", 8.0))
+            .unwrap();
+        db.set_cursor_scoped("https://b.example", 9, "b-cursor")
+            .unwrap();
+
+        assert!(
+            db.outbox_drain_for_sync("https://a.example")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(db.outbox_drain().unwrap().len(), 1);
+        assert!(
+            db.unpushed_reviews_for_sync("https://a.example")
+                .unwrap()
+                .is_empty()
+        );
+
+        db.migrate_unscoped_pending("https://a.example").unwrap();
+        assert_eq!(
+            db.outbox_drain_for_sync("https://a.example").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.unpushed_reviews_for_sync("https://a.example")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            db.outbox_drain_for_sync("https://b.example")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.unpushed_reviews_for_sync("https://b.example")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn outbox_enqueue_drain_remove() {
         let db = Db::open_memory().unwrap();
         db.local_pr_update("o/r", 1, "pinned", &serde_json::json!(1))
@@ -1587,8 +2703,20 @@ mod tests {
             .unwrap();
 
         let keys = vec![("o/r".to_string(), 1), ("o/r".to_string(), 2)];
-        let (inserted, skipped, n_reviews) = Db::copy_prs_to(&src, &dst, &keys).unwrap();
+        let (inserted, skipped, n_reviews) =
+            Db::copy_prs_to_scoped(&src, &dst, "https://target.example", &keys).unwrap();
         assert_eq!((inserted, skipped, n_reviews), (1, 1, 2));
+        assert_eq!(
+            dst.unpushed_reviews_for_sync("https://target.example")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            dst.unpushed_reviews_for_sync("https://other.example")
+                .unwrap()
+                .is_empty()
+        );
 
         // 新插入行全字段带过来（含 list_prs 视图里没有的 head_sha）
         let r1 = dst.get_pr_full("o/r", 1).unwrap().unwrap();
@@ -1689,10 +2817,69 @@ mod tests {
     fn diff_cache_roundtrip() {
         let db = Db::open_memory().unwrap();
         assert!(db.get_diff("o/r", 1).unwrap().is_none());
+        assert!(db.put_diff("o/r", 1, "no head").is_err());
+        db.upsert_pr(&pr_json("o/r", 1, "t")).unwrap();
         db.put_diff("o/r", 1, "diff text").unwrap();
         assert_eq!(db.get_diff("o/r", 1).unwrap().as_deref(), Some("diff text"));
-        db.put_diff("o/r", 1, "v2").unwrap();
-        assert_eq!(db.get_diff("o/r", 1).unwrap().as_deref(), Some("v2"));
+        db.put_diff_for_head("o/r", 1, "new-head", "v2").unwrap();
+        assert!(db.get_diff("o/r", 1).unwrap().is_none());
+        assert_eq!(
+            db.get_diff_for_head("o/r", 1, "new-head")
+                .unwrap()
+                .as_deref(),
+            Some("v2")
+        );
+        assert!(db.get_diff_for_head("o/r", 1, "s").unwrap().is_none());
+    }
+
+    #[test]
+    fn ci_status_is_scoped_to_head_and_legacy_updates_capture_head() {
+        let db = Db::open_memory().unwrap();
+        let mut p = pr_json("o/r", 1, "t");
+        p["head_sha"] = serde_json::json!("h1");
+        p["ci_status"] = serde_json::json!("success");
+        db.upsert_pr(&p).unwrap();
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["ci_status"], "success");
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["ci_head_sha"], "h1");
+
+        db.conn
+            .execute(
+                "UPDATE prs SET head_sha='h2' WHERE repo='o/r' AND number=1",
+                [],
+            )
+            .unwrap();
+        assert!(db.list_prs(&[]).unwrap()[0]["ci_status"].is_null());
+        db.conn
+            .execute(
+                "UPDATE prs SET ci_status='failure' WHERE repo='o/r' AND number=1",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["ci_status"], "failure");
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["ci_head_sha"], "h2");
+
+        assert!(
+            db.set_pr_ci_status(
+                "o/r",
+                1,
+                "h1",
+                Some("pending"),
+                Some("2026-01-01T20:00:00+08:00"),
+            )
+            .unwrap()
+        );
+        assert!(db.list_prs(&[]).unwrap()[0]["ci_status"].is_null());
+        assert_eq!(
+            db.get_pr_full("o/r", 1).unwrap().unwrap()["updated_at"],
+            "2026-01-01T12:00:00Z"
+        );
+
+        p["head_sha"] = serde_json::json!("h3");
+        p["ci_status"] = serde_json::json!("success");
+        p["ci_head_sha"] = serde_json::json!("h1");
+        db.upsert_pr(&p).unwrap();
+        assert!(db.list_prs(&[]).unwrap()[0]["ci_status"].is_null());
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["ci_head_sha"], "h1");
     }
 
     fn review_json(repo: &str, n: i64, sha: &str, score: f64) -> serde_json::Value {
@@ -1705,6 +2892,53 @@ mod tests {
             "comments": [{"path": "src/a.rs", "content": "越界风险", "start_line": 10,
                 "end_line": 12, "category": "bug", "severity": "high"}],
         })
+    }
+
+    #[test]
+    fn quality_list_uses_only_reviews_of_the_current_head() {
+        let db = Db::open_memory().unwrap();
+        let mut pr = pr_json("o/r", 1, "current");
+        pr["head_sha"] = serde_json::json!("new-head");
+        db.upsert_pr(&pr).unwrap();
+        let mut old = review_json("o/r", 1, "old-head", 9.5);
+        old["reviewed_at"] = serde_json::json!("2026-02-01T00:00:00Z");
+        old["size_label"] = serde_json::json!("XL");
+        old["additions"] = serde_json::json!(900);
+        db.upsert_review(&old).unwrap();
+
+        let row = &db.list_prs(&[]).unwrap()[0];
+        assert!(row["score"].is_null());
+        assert!(row["size_label"].is_null());
+        assert!(row["review_head_sha"].is_null());
+        assert!(row["additions"].is_null());
+
+        let mut current = review_json("o/r", 1, "new-head", 7.0);
+        current["dimensions"] = serde_json::json!({
+            "readability": 7,
+            "correctness_risk": 7,
+            "test_coverage": 7,
+            "security": 7
+        });
+        current["scoring_version"] = serde_json::json!(REVIEW_SCORING_VERSION);
+        db.upsert_review(&current).unwrap();
+        let row = &db.list_prs(&[]).unwrap()[0];
+        assert_eq!(row["score"], 7.0);
+        assert_eq!(row["size_label"], "S");
+        assert_eq!(row["additions"], 10);
+        assert_eq!(row["review_head_sha"], "new-head");
+
+        let mut legacy = current;
+        legacy["scoring_version"] = serde_json::json!("legacy-algorithm");
+        legacy["score"] = serde_json::json!(9.9);
+        legacy["reviewed_at"] = serde_json::json!("2026-03-01T00:00:00Z");
+        db.upsert_review(&legacy).unwrap();
+        let stored = db.get_review("o/r", 1).unwrap().unwrap();
+        assert_eq!(stored["scoring_version"], "legacy-algorithm");
+        migrate_review_scoring(&db.conn).unwrap();
+        let stored = db.get_review("o/r", 1).unwrap().unwrap();
+        assert_eq!(stored["scoring_version"], "legacy-algorithm");
+        assert_eq!(stored["score"], 9.9);
+        assert!(db.list_prs(&[]).unwrap()[0]["score"].is_null());
     }
 
     #[test]
@@ -1758,6 +2992,58 @@ mod tests {
     }
 
     #[test]
+    fn review_origin_and_scoring_contract_are_explicit() {
+        let db = Db::open_memory().unwrap();
+        let mut current = review_json("o/r", 1, "s1", 0.0);
+        current["dimensions"] = serde_json::json!({
+            "readability": 10,
+            "correctness_risk": 10,
+            "test_coverage": 10,
+            "security": 10
+        });
+        current["high_value"] = serde_json::json!(0);
+        current["reviewed_at"] = serde_json::json!("2026-01-01T20:00:00+08:00");
+        db.upsert_remote_review(&current).unwrap();
+        assert!(db.unpushed_reviews().unwrap().is_empty());
+        let stored = db.get_review("o/r", 1).unwrap().unwrap();
+        assert_eq!(stored["score"], 10.0);
+        assert_eq!(stored["scoring_version"], REVIEW_SCORING_VERSION);
+        assert_eq!(stored["input_hash"].as_str().unwrap().len(), 64);
+        assert_eq!(stored["reviewed_at"], "2026-01-01T12:00:00Z");
+        let high_value: i64 = db
+            .conn
+            .query_row("SELECT high_value FROM reviews", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(high_value, 1);
+
+        current["summary"] = serde_json::json!("local pending");
+        db.upsert_local_review(&current).unwrap();
+        assert_eq!(db.unpushed_reviews().unwrap().len(), 1);
+        current["summary"] = serde_json::json!("remote echo");
+        db.upsert_remote_review(&current).unwrap();
+        assert_eq!(db.unpushed_reviews().unwrap().len(), 1);
+        assert_eq!(
+            db.get_review("o/r", 1).unwrap().unwrap()["summary"],
+            "local pending"
+        );
+        db.mark_reviews_pushed(&[("o/r".to_string(), 1, "s1".to_string())])
+            .unwrap();
+        db.upsert_remote_review(&current).unwrap();
+        assert!(db.unpushed_reviews().unwrap().is_empty());
+        assert_eq!(
+            db.get_review("o/r", 1).unwrap().unwrap()["summary"],
+            "remote echo"
+        );
+
+        let legacy = review_json("o/r", 2, "s2", 1.0);
+        db.upsert_remote_review(&legacy).unwrap();
+        let stored = db.get_review("o/r", 2).unwrap().unwrap();
+        assert_eq!(stored["scoring_version"], LEGACY_SCORING_VERSION);
+        assert_eq!(stored["score"], 1.0);
+        assert_eq!(stored["input_hash"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
     fn get_review_comments_roundtrip() {
         let db = Db::open_memory().unwrap();
         // 无评论（键缺失）→ NULL → 读出 null
@@ -1795,6 +3081,7 @@ mod tests {
     fn migrate_adds_comments_column_to_old_db() {
         // 模拟老库：reviews 表无 comments 列 → Db::open 迁移后可用
         let dir = std::env::temp_dir().join(format!("prdesk-db-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.db");
         {
@@ -2059,5 +3346,124 @@ mod tests {
             .unwrap();
         assert_eq!(new_tables, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn importance_conditional_write_rejects_stale_input_and_model() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_pr(&pr_json("o/r", 1, "t")).unwrap();
+        let mut current = importance_fixture();
+        current.input_hash = "new-input".into();
+        current.method = "llm:new-model".into();
+        current.score = 8.8;
+        db.set_importance("o/r", 1, &current, "2026-01-01T00:00:00Z")
+            .unwrap();
+
+        let mut stale = importance_fixture();
+        stale.input_hash = "old-input".into();
+        stale.method = "llm:old-model".into();
+        stale.score = 1.0;
+        assert!(
+            !db.set_importance_if_current(
+                "o/r",
+                1,
+                &stale,
+                "2026-01-02T00:00:00Z",
+                Some("old-input"),
+                Some("rules"),
+            )
+            .unwrap()
+        );
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["importance_score"], 8.8);
+        assert_eq!(
+            db.list_prs(&[]).unwrap()[0]["importance_method"],
+            "llm:new-model"
+        );
+
+        stale.input_hash = "new-input".into();
+        stale.method = "llm:another-model".into();
+        assert!(
+            !db.set_importance_if_current(
+                "o/r",
+                1,
+                &stale,
+                "2026-01-02T00:00:00Z",
+                Some("new-input"),
+                Some("llm:old-model"),
+            )
+            .unwrap()
+        );
+        assert_eq!(db.list_prs(&[]).unwrap()[0]["importance_score"], 8.8);
+    }
+
+    #[test]
+    fn scoped_review_push_confirmation_does_not_mark_new_revision() {
+        let db = Db::open_memory().unwrap();
+        let review = serde_json::json!({
+            "repo": "o/r", "number": 1, "head_sha": "h1", "summary": "snapshot",
+            "reviewed_at": "2026-01-01T00:00:00Z"
+        });
+        db.upsert_local_review_scoped("https://a.example", 2, &review)
+            .unwrap();
+        let mut other_generation = review.clone();
+        other_generation["head_sha"] = serde_json::json!("h2");
+        db.upsert_local_review_scoped("https://a.example", 3, &other_generation)
+            .unwrap();
+        let pending = db.unpushed_reviews_scoped("https://a.example", 2).unwrap();
+        assert_eq!(pending.len(), 1);
+        let input_hash = pending[0]["input_hash"].as_str().unwrap().to_string();
+
+        let mut newer = review.clone();
+        newer["summary"] = serde_json::json!("new local revision");
+        newer["reviewed_at"] = serde_json::json!("2026-01-02T00:00:00Z");
+        db.upsert_local_review_scoped("https://a.example", 2, &newer)
+            .unwrap();
+        db.mark_reviews_pushed_scoped(
+            "https://a.example",
+            2,
+            &[(
+                "o/r".into(),
+                1,
+                "h1".into(),
+                input_hash,
+                "2026-01-01T00:00:00Z".into(),
+                Some("snapshot".into()),
+            )],
+        )
+        .unwrap();
+        let pending = db.unpushed_reviews_scoped("https://a.example", 2).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["summary"], "new local revision");
+        assert_eq!(
+            db.unpushed_reviews_scoped("https://a.example", 3)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db.unpushed_reviews().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_outbox_replay_restores_local_fields_after_remote_snapshot() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_pr(&serde_json::json!({
+            "repo": "o/r", "number": 1, "priority": 9, "pinned": 0, "status": "reviewed"
+        }))
+        .unwrap();
+        let outbox = vec![
+            (
+                1,
+                serde_json::json!({"repo": "o/r", "number": 1, "priority": 2, "pinned": 1}),
+            ),
+            (
+                2,
+                serde_json::json!({"repo": "o/r", "number": 1, "status": "pending"}),
+            ),
+        ];
+        db.reapply_pending_pr_updates(&outbox).unwrap();
+        let row = &db.list_prs(&[]).unwrap()[0];
+        assert_eq!(row["priority"], 2);
+        assert_eq!(row["pinned"], 1);
+        assert_eq!(row["status"], "pending");
     }
 }

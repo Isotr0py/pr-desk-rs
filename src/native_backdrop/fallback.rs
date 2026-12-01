@@ -23,7 +23,7 @@ impl PlatformBackdrop {
         _visible: bool,
     ) {
         self.mode = match request {
-            BackdropRequest::Disabled => BackdropMode::Opaque,
+            BackdropRequest::Opaque { .. } => BackdropMode::Opaque,
             BackdropRequest::Glass { .. } => BackdropMode::Gradient,
         };
     }
@@ -50,7 +50,7 @@ mod tests {
         let mut backdrop = PlatformBackdrop::default();
         backdrop.sync(None, BackdropRequest::Glass { dark: false }, true, true);
         assert_eq!(backdrop.mode(), BackdropMode::Gradient);
-        backdrop.sync(None, BackdropRequest::Disabled, true, true);
+        backdrop.sync(None, BackdropRequest::Opaque { dark: false }, true, true);
         assert_eq!(backdrop.mode(), BackdropMode::Opaque);
     }
 }

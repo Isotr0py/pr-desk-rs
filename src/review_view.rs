@@ -17,8 +17,8 @@ pub struct OcrCommentRow {
 #[derive(Clone, Default)]
 pub struct ReviewProps {
     pub has: bool,
-    pub score: f32,
-    // 结构化分项（中文标签 + 分数）
+    pub score: Option<f32>,
+    // 结构化分项（当前语言的标签 + 分数）
     pub dimensions: Vec<(String, f32)>,
     pub summary: String,
     // 体量行，如 "XL（+2122/-23，24 个文件）"；缺字段时给空串
@@ -26,12 +26,15 @@ pub struct ReviewProps {
     pub flagged: Vec<String>,
     pub reviewed_at: String,
     pub comments: Vec<OcrCommentRow>,
+    pub head_sha: String,
+    pub scoring_version: String,
 }
 
 #[derive(Clone, Default)]
 pub struct ImportanceFactorProps {
     pub group: String,
     pub label: String,
+    pub label_key: String,
     pub points: i32,
     pub max_points: u32,
     pub evidence: String,
@@ -242,13 +245,15 @@ pub fn review_props(review: Option<&Value>, lang: &str) -> ReviewProps {
         .collect();
     ReviewProps {
         has: true,
-        score: rv["score"].as_f64().unwrap_or(0.0) as f32,
+        score: rv["score"].as_f64().map(|score| score as f32),
         dimensions,
         summary,
         size_line: size_line(rv, lang),
         flagged,
         reviewed_at: rv["reviewed_at"].as_str().unwrap_or("").to_string(),
         comments: ocr_comment_rows(rv),
+        head_sha: rv["head_sha"].as_str().unwrap_or("").to_string(),
+        scoring_version: rv["scoring_version"].as_str().unwrap_or("").to_string(),
     }
 }
 
@@ -293,6 +298,7 @@ pub fn importance_props(row: Option<&Value>, lang: &str) -> ImportanceProps {
             ImportanceFactorProps {
                 group: group.to_string(),
                 label: tr(lang, label_key).to_string(),
+                label_key: label_key.to_string(),
                 points: factor["points"].as_i64().unwrap_or(0) as i32,
                 max_points: factor["max_points"].as_u64().unwrap_or(0) as u32,
                 evidence: reason,
@@ -344,9 +350,13 @@ mod tests {
             "dimensions": "{\"readability\": 8, \"security\": 6}",
             "summary": "## 结论\n整体可用",
             "size_label": "M", "additions": 100, "deletions": 5, "files_changed": 4,
+            "head_sha": "head-1", "scoring_version": "quality-v2"
         });
         let p = review_props(Some(&rv), "zh");
         assert!(p.has);
+        assert_eq!(p.score, Some(8.0));
+        assert_eq!(p.head_sha, "head-1");
+        assert_eq!(p.scoring_version, "quality-v2");
         assert_eq!(p.size_line, "M（+100/-5，4 个文件）");
         assert!(p.dimensions.contains(&("可读性".to_string(), 8.0)));
         assert!(p.dimensions.contains(&("安全".to_string(), 6.0)));
@@ -359,6 +369,16 @@ mod tests {
         assert!(!p0.has);
         assert!(p0.dimensions.is_empty());
         assert_eq!(p0.size_line, "");
+        assert!(p0.score.is_none());
+        assert_eq!(
+            review_props(Some(&serde_json::json!({"score": 0.0})), "zh").score,
+            Some(0.0)
+        );
+        assert!(
+            review_props(Some(&serde_json::json!({"score": null})), "zh")
+                .score
+                .is_none()
+        );
     }
 
     #[test]
@@ -383,6 +403,7 @@ mod tests {
         assert_eq!(props.score, Some(0.0));
         assert_eq!(props.factors.len(), 3);
         assert_eq!(props.factors[0].label, "缺陷严重度");
+        assert_eq!(props.factors[0].label_key, "importance_group_how_bad");
         assert_eq!(props.factors[0].evidence, "calibrated");
         assert_eq!(props.factors[0].rule_evidence, "calibrated");
         assert_eq!(props.factors[1].label, "社区关注");
@@ -390,6 +411,14 @@ mod tests {
         assert_eq!(props.factors[2].evidence, "Model rationale");
         assert_eq!(props.factors[2].rule_evidence, "raw evidence");
         assert_eq!(props.factors[2].points, -5);
+        assert_eq!(
+            props
+                .factors
+                .iter()
+                .map(|factor| factor.max_points)
+                .collect::<Vec<_>>(),
+            [50, 30, 15]
+        );
         assert_eq!(props.version, "v1");
         let english = importance_props(Some(&row), "en");
         assert_eq!(english.factors[0].label, "How bad");
