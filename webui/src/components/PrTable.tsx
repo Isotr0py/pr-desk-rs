@@ -15,6 +15,7 @@ import type { KeyboardEvent, MouseEvent } from 'react';
 import type { PrKey, PrRow } from '../types';
 import type { PrGroup } from '../lib/utils';
 import { formatCompactNumber, formatMetric, formatRelativeTime, importanceScore, isFlagSet, personName, parseFlexibleList, prId, qualityScore, scoreTone } from '../lib/utils';
+import { Avatar } from './Avatar';
 
 interface PrTableProps {
   groups: PrGroup[];
@@ -105,9 +106,9 @@ export function PrTable({ groups, selected, checked, loading, onSelect, onCheck,
                           <td className="pr-main-cell">
                             <div className="pr-title-line">
                               {pinned && <Pin size={12} className="pin-indicator" aria-label="Pinned" />}
-                              <span className="pr-title">{row.title}</span>
+                              <span className="pr-title pr-title--two-line">{row.title}</span>
                             </div>
-                            <div className="pr-meta"><span className="pr-repo-mobile">{row.repo} </span><span className="pr-number">#{row.number}</span><span>by {row.author}</span>{row.role && <span className="role-label">{row.role}</span>}{assignees.length > 0 && <span title={`Assigned to ${assignees.map(personName).join(', ')}`}>→ {assignees.map(personName).join(', ')}</span>}</div>
+                            <div className="pr-meta"><span className="pr-repo pr-repo-mobile"><Avatar name={row.repo.split('/')[0]} kind="org" size="sm" />{row.repo} </span><span className="pr-number">#{row.number}</span><span className="pr-author"><Avatar name={row.author} size="sm" />by {row.author}</span>{row.role && <span className="role-label">{row.role}</span>}{assignees.length > 0 && <span title={`Assigned to ${assignees.map(personName).join(', ')}`}>→ {assignees.map(personName).join(', ')}</span>}</div>
                           </td>
                           <td><span className={`status-badge status-badge--${statusClass(row.status)}`}><CircleDot size={11} />{row.status || 'pending'}</span>{onBoard && <span className="board-label">On board</span>}</td>
                           <td><div className="ci-review"><span className={`ci-label ci-label--${statusClass(row.ci_status)}`}><span className="status-dot" />{row.ci_status || 'No CI'}</span><span className={`review-label review-label--${statusClass(row.review_decision)}`}>{row.review_decision || 'No review'}</span></div></td>

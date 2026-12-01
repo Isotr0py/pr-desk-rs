@@ -10,6 +10,7 @@ import {
   prId,
   qualityScore,
   safeExternalUrl,
+  scorePercent,
   scoreTone,
   sortPrs,
 } from './utils';
@@ -47,9 +48,24 @@ describe('PR selectors', () => {
     expect(formatMetric(qualityScore(row))).toBe('0.0');
     expect(formatMetric(null)).toBe('—');
     expect(formatMetric(undefined)).toBe('—');
+    expect(scoreTone(5.9)).toBe('poor');
+    expect(scoreTone(6)).toBe('low');
+    expect(scoreTone(7)).toBe('medium');
     expect(scoreTone(8)).toBe('high');
-    expect(scoreTone(5)).toBe('medium');
-    expect(scoreTone(4.9)).toBe('low');
+    expect(scoreTone(9)).toBe('excellent');
+  });
+
+  it.each([
+    [0, 0],
+    [10, 100],
+    [-1, 0],
+    [11, 100],
+    [Number.NaN, 0],
+    [Number.POSITIVE_INFINITY, 0],
+    [Number.NEGATIVE_INFINITY, 0],
+    [9, 90],
+  ])('converts score %s to a clamped bar percentage', (score, expected) => {
+    expect(scorePercent(score)).toBe(expected);
   });
 
   it('sorts by quality with zero distinct from missing and missing always last', () => {

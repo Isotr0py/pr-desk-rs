@@ -813,6 +813,55 @@ async fn git_mirror_is_shallow(
     .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
+const SHALLOW_LOCK_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+fn shallow_lock_is_stale(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= SHALLOW_LOCK_STALE_AFTER)
+}
+
+fn recover_stale_shallow_lock(mirror: &Path) -> Result<()> {
+    let lock_path = mirror.join("shallow.lock");
+    let metadata = match std::fs::symlink_metadata(&lock_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("读取 Git shallow.lock 元数据失败: {}", lock_path.display())
+            });
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(());
+    }
+    let modified = metadata.modified().with_context(|| {
+        format!(
+            "读取 Git shallow.lock 修改时间失败: {}",
+            lock_path.display()
+        )
+    })?;
+    let now = SystemTime::now();
+    if !shallow_lock_is_stale(modified, now) {
+        return Ok(());
+    }
+    match std::fs::remove_file(&lock_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("删除过期 Git shallow.lock 失败: {}", lock_path.display())
+            });
+        }
+    }
+    tracing::warn!(
+        mirror = %mirror.display(),
+        lock = %lock_path.display(),
+        age_seconds = now.duration_since(modified).unwrap_or_default().as_secs(),
+        "删除过期 Git shallow.lock"
+    );
+    Ok(())
+}
+
 async fn prepare_git_mirror(
     mirror: &GitMirror,
     shas: &[&str],
@@ -882,6 +931,7 @@ async fn prepare_git_mirror(
         mode = if shallow { "depth64" } else { "full" },
         "OCR Git mirror 下载缺失对象"
     );
+    recover_stale_shallow_lock(&mirror.path)?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     git(&mirror.path, &args, cancel, lang, network).await
 }
@@ -906,6 +956,7 @@ async fn deepen_git_mirror(
     ];
     args.extend(shas.iter().map(|sha| (*sha).to_string()));
     tracing::info!(mirror = %mirror.path.display(), "OCR Git mirror deepen256");
+    recover_stale_shallow_lock(&mirror.path)?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     git(&mirror.path, &args, cancel, lang, network).await
 }
@@ -930,6 +981,7 @@ async fn unshallow_git_mirror(
     ];
     args.extend(shas.iter().map(|sha| (*sha).to_string()));
     tracing::info!(mirror = %mirror.path.display(), "OCR Git mirror unshallow");
+    recover_stale_shallow_lock(&mirror.path)?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     git(&mirror.path, &args, cancel, lang, network).await
 }
@@ -1410,6 +1462,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn shallow_lock_recovery_removes_only_stale_lock() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-shallow-lock-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("shallow.lock");
+        let now = SystemTime::now();
+        assert!(shallow_lock_is_stale(now - SHALLOW_LOCK_STALE_AFTER, now));
+        assert!(!shallow_lock_is_stale(
+            now - SHALLOW_LOCK_STALE_AFTER + Duration::from_secs(1),
+            now
+        ));
+        assert!(!shallow_lock_is_stale(now + SHALLOW_LOCK_STALE_AFTER, now));
+
+        std::fs::write(&lock, []).unwrap();
+        set_test_mtime(&lock, now - SHALLOW_LOCK_STALE_AFTER);
+        recover_stale_shallow_lock(&root).unwrap();
+        assert!(!lock.exists());
+
+        for modified in [
+            now - SHALLOW_LOCK_STALE_AFTER + Duration::from_secs(1),
+            now + SHALLOW_LOCK_STALE_AFTER,
+        ] {
+            std::fs::write(&lock, []).unwrap();
+            set_test_mtime(&lock, modified);
+            recover_stale_shallow_lock(&root).unwrap();
+            assert!(lock.is_file());
+        }
+
+        let other = root.join("other.lock");
+        std::fs::write(&other, []).unwrap();
+        set_test_mtime(&other, now - SHALLOW_LOCK_STALE_AFTER);
+        recover_stale_shallow_lock(&root).unwrap();
+        assert!(other.is_file());
+        std::fs::remove_file(&lock).unwrap();
+        recover_stale_shallow_lock(&root).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn prepare_fetches_after_recovering_stale_shallow_lock() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-stale-lock-fetch-test-{}-{unique}",
+            std::process::id()
+        ));
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        test_git(&seed, &["init", "--quiet"]);
+        std::fs::write(seed.join("file.txt"), "parent\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-m",
+                "parent",
+            ],
+        );
+        std::fs::write(seed.join("file.txt"), "base\n").unwrap();
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-am",
+                "base",
+            ],
+        );
+        let base_sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        let mirror = git_mirror(&root, &test_file_url(&seed));
+        let mirror_parent = mirror.path.parent().unwrap();
+        std::fs::create_dir_all(mirror_parent).unwrap();
+        test_git(
+            mirror_parent,
+            &["init", "--quiet", "--bare", &git_path(&mirror.path)],
+        );
+        test_git(
+            &mirror.path,
+            &["fetch", "--quiet", "--depth=1", &mirror.url, &base_sha],
+        );
+        test_git(
+            &mirror.path,
+            &["update-ref", &format!("refs/pr-desk/{base_sha}"), &base_sha],
+        );
+        assert_eq!(
+            test_git(&mirror.path, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+
+        std::fs::write(seed.join("file.txt"), "head\n").unwrap();
+        test_git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-am",
+                "head",
+            ],
+        );
+        let head_sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        let lock = mirror.path.join("shallow.lock");
+        std::fs::write(&lock, []).unwrap();
+        set_test_mtime(&lock, SystemTime::now() - SHALLOW_LOCK_STALE_AFTER);
+
+        prepare_git_mirror(&mirror, &[&head_sha], None, "zh", &GitNetwork::default())
+            .await
+            .unwrap();
+        assert!(!lock.exists());
+        assert_eq!(
+            test_git(
+                &mirror.path,
+                &["rev-parse", &format!("refs/pr-desk/{head_sha}")],
+            ),
+            head_sha
+        );
+        assert_eq!(
+            test_git(&mirror.path, &["show", &format!("{head_sha}:file.txt")]),
+            "head"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn bare_context_does_not_require_mirror_cache_ref() {
         let unique = SystemTime::now()
@@ -1875,6 +2072,15 @@ mod tests {
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(error.to_string().contains("取消"));
+    }
+
+    fn set_test_mtime(path: &Path, modified: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
     }
 
     fn test_git(cwd: &Path, args: &[&str]) -> String {

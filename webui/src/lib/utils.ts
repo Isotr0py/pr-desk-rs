@@ -194,8 +194,17 @@ export function formatCompactNumber(value: number): string {
   return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(value || 0);
 }
 
-export function scoreTone(score: number): 'high' | 'medium' | 'low' {
+export type ScoreTone = 'excellent' | 'high' | 'medium' | 'low' | 'poor';
+
+export function scoreTone(score: number): ScoreTone {
+  if (score >= 9) return 'excellent';
   if (score >= HIGH_QUALITY_THRESHOLD) return 'high';
-  if (score >= 5) return 'medium';
-  return 'low';
+  if (score >= 7) return 'medium';
+  if (score >= 6) return 'low';
+  return 'poor';
+}
+
+export function scorePercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, value / 10 * 100));
 }

@@ -31,6 +31,7 @@ export default function App() {
   const [sortMode, setSortMode] = useState<SortMode>('updated');
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<DetailTab>('overview');
+  const [detailFocused, setDetailFocused] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [importOpen, setImportOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -45,13 +46,17 @@ export default function App() {
   }, [workbench.bootstrap?.active_profile, workbench.profileRevision]);
 
   useEffect(() => {
+    setDetailFocused(false);
+  }, [workbench.selected]);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === '/' && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) {
         event.preventDefault();
         setView('prs');
         searchRef.current?.focus();
       }
-      if (event.key === 'Escape' && workbench.selected && !importOpen) workbench.closeDetail();
+      if (event.key === 'Escape' && workbench.selected && !importOpen) closeDetail();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -88,6 +93,11 @@ export default function App() {
     if (await workbench.batchUpdate(keys, changes)) setChecked(new Set());
   }
 
+  function closeDetail() {
+    setDetailFocused(false);
+    workbench.closeDetail();
+  }
+
   if (workbench.session === 'loading') {
     return <main className="loading-screen"><Brand /><LoaderCircle className="spin" size={24} /><p>Opening your review workspace…</p></main>;
   }
@@ -98,7 +108,7 @@ export default function App() {
 
   const selected = workbench.selected;
   return (
-    <div className={`app-shell ${selected ? 'has-detail' : ''}`}>
+    <div className={`app-shell ${selected ? 'has-detail' : ''} ${detailFocused ? 'detail-focused' : ''}`}>
       <TopBar
         bootstrap={workbench.bootstrap}
         view={view}
@@ -131,21 +141,24 @@ export default function App() {
               <span className="table-controls__count">{checked.size ? `${checked.size} selected` : `${workbench.rows.length} total`}</span>
             </div>
             {checked.size > 0 && <div className="batch-bar"><span><CheckSquare2 size={15} /><strong>{checked.size}</strong> selected</span><button className="button button--small" onClick={() => void applyBatch({ on_board: true })} disabled={workbench.pending.has('batch')}>Add to board</button><label><span className="sr-only">Set selected status</span><select value="" onChange={(event) => event.target.value && void applyBatch({ status: event.target.value as PrChanges['status'] })} disabled={workbench.pending.has('batch')}><option value="" disabled>Set status</option><option value="pending">Pending</option><option value="reviewed">Reviewed</option><option value="rejected">Rejected</option></select><ChevronDown size={12} /></label><label><span className="sr-only">Set selected priority</span><select value="" onChange={(event) => event.target.value && void applyBatch({ priority: Number(event.target.value) })} disabled={workbench.pending.has('batch')}><option value="" disabled>Priority</option>{PRIORITIES.map((priority) => <option key={priority} value={priority}>P{priority}</option>)}</select><ChevronDown size={12} /></label><button className="icon-button" aria-label="Clear selected pull requests" onClick={() => setChecked(new Set())}><X size={16} /></button></div>}
-            <PrTable groups={groups} selected={selected} checked={checked} loading={workbench.rowsLoading} onSelect={workbench.selectPr} onCheck={toggleRow} onCheckGroup={toggleGroup} onPin={(row) => void workbench.updatePr(row, { pinned: !isFlagSet(row.pinned) })} />
+            <PrTable groups={groups} selected={selected} checked={checked} loading={workbench.rowsLoading} onSelect={(key) => { setDetailFocused(false); workbench.selectPr(key); }} onCheck={toggleRow} onCheckGroup={toggleGroup} onPin={(row) => void workbench.updatePr(row, { pinned: !isFlagSet(row.pinned) })} />
             <footer className="list-footer"><span><span className={`status-dot status-dot--${workbench.connection === 'connected' ? 'good' : 'warn'}`} />{workbench.connection === 'connected' ? 'Live updates on' : 'Live updates reconnecting'}</span><span>v{workbench.bootstrap.version} · {workbench.bootstrap.repos_count} repositories</span></footer>
           </section>
-          <DetailPanel
+          {selected && <DetailPanel
             detail={workbench.detail}
             loading={workbench.detailLoading}
             error={workbench.detailError}
             activeTab={activeTab}
             kimiEnabled={workbench.bootstrap.kimi_enabled}
+            language={workbench.bootstrap.language}
             theme={theme}
             pending={workbench.pending}
             stale={detailStale}
             status={selectedRow?.status ?? 'pending'}
+            focused={detailFocused}
+            onToggleFocus={() => setDetailFocused((current) => !current)}
             onTab={setActiveTab}
-            onClose={workbench.closeDetail}
+            onClose={closeDetail}
             onPatch={(changes) => selected && void workbench.updatePr(selected, changes)}
             onRefresh={() => {
               if (!selected) return;
@@ -153,12 +166,12 @@ export default function App() {
               else void workbench.refreshPr(selected);
             }}
             onReview={() => selected && void workbench.reviewPr(selected)}
-          />
+          />}
         </main>
       )}
       {importOpen && <ImportDialog busy={workbench.pending.has('import')} onClose={() => setImportOpen(false)} onImport={workbench.importPr} />}
       <ToastStack toasts={workbench.toasts} onDismiss={workbench.dismissToast} />
-      <div className="mobile-detail-backdrop" onClick={workbench.closeDetail} aria-hidden="true" />
+      <div className="mobile-detail-backdrop" onClick={closeDetail} aria-hidden="true" />
     </div>
   );
 }

@@ -3,7 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { Plug, RefreshCw, RotateCcw, SquareTerminal, Unplug, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PrKey } from '../types';
-import { KimiClient } from '../lib/kimi';
+import { isValidTerminalSize, KimiClient } from '../lib/kimi';
 import type { KimiStatus } from '../lib/kimi';
 import '@xterm/xterm/css/xterm.css';
 
@@ -26,26 +26,36 @@ export function KimiTerminal({ pr, enabled, theme }: KimiTerminalProps) {
   const [message, setMessage] = useState<string | null>(null);
   const [confirmFresh, setConfirmFresh] = useState(false);
 
+  const fitTerminal = useCallback(() => {
+    const container = containerRef.current;
+    const terminal = terminalRef.current;
+    const fit = fitRef.current;
+    if (!container || !terminal || !fit || container.clientWidth <= 0 || container.clientHeight <= 0) return;
+    const dimensions = fit.proposeDimensions();
+    if (!dimensions || !isValidTerminalSize(dimensions.cols, dimensions.rows)) return;
+    fit.fit();
+    clientRef.current?.resize(terminal.cols, terminal.rows);
+  }, []);
+
   const connect = useCallback((fresh = freshRef.current) => {
     if (!enabled) return;
     freshRef.current = fresh;
     setMessage(null);
     setConfirmFresh(false);
     clientRef.current?.close();
-    terminalRef.current?.reset();
-    terminalRef.current?.writeln('\x1b[2mPR Desk · connecting to the existing session…\x1b[0m\r');
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const repo = pr.repo.split('/').map(encodeURIComponent).join('/');
-    const url = `${protocol}//${window.location.host}/api/v1/prs/${repo}/${pr.number}/kimi?fresh=${fresh ? '1' : '0'}`;
+    const path = `/api/v1/prs/${repo}/${pr.number}/kimi`;
+    const url = `${protocol}//${window.location.host}${path}?fresh=0`;
     const client = new KimiClient({
       url,
+      prepare: { url: `${path}/prepare`, fresh },
       onData: (data) => terminalRef.current?.write(data),
       onControl: (control) => {
         if (control.type === 'ready') {
           setMessage(null);
           requestAnimationFrame(() => {
-            fitRef.current?.fit();
-            if (terminalRef.current) client.resize(terminalRef.current.cols, terminalRef.current.rows);
+            if (clientRef.current === client) fitTerminal();
           });
         } else if (control.type === 'error') {
           setMessage(control.message ?? control.text ?? 'The terminal reported an error.');
@@ -57,7 +67,7 @@ export function KimiTerminal({ pr, enabled, theme }: KimiTerminalProps) {
     });
     clientRef.current = client;
     client.connect();
-  }, [enabled, pr.number, pr.repo]);
+  }, [enabled, fitTerminal, pr.number, pr.repo]);
 
   useEffect(() => {
     if (!containerRef.current || !enabled) return;
@@ -75,9 +85,8 @@ export function KimiTerminal({ pr, enabled, theme }: KimiTerminalProps) {
     terminal.open(container);
     terminalRef.current = terminal;
     fitRef.current = fit;
-    fit.fit();
+    fitTerminal();
     terminal.writeln('\x1b[2mPR Desk · Kimi terminal\x1b[0m');
-    terminal.writeln('\x1b[2mConnecting to the existing session…\x1b[0m\r');
     const input = terminal.onData((data) => clientRef.current?.send(data));
     let resizeFrame = 0;
     let observedWidth = 0;
@@ -91,8 +100,7 @@ export function KimiTerminal({ pr, enabled, theme }: KimiTerminalProps) {
       if (resizeFrame) cancelAnimationFrame(resizeFrame);
       resizeFrame = requestAnimationFrame(() => {
         resizeFrame = 0;
-        fit.fit();
-        clientRef.current?.resize(terminal.cols, terminal.rows);
+        fitTerminal();
       });
     });
     resizeObserver.observe(container);
@@ -107,7 +115,7 @@ export function KimiTerminal({ pr, enabled, theme }: KimiTerminalProps) {
       terminalRef.current = null;
       fitRef.current = null;
     };
-  }, [connect, enabled]);
+  }, [connect, enabled, fitTerminal]);
 
   useEffect(() => {
     if (terminalRef.current) terminalRef.current.options.theme = theme === 'dark' ? darkTheme : lightTheme;

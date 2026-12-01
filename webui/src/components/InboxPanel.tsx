@@ -8,7 +8,7 @@ import {
   ListPlus,
   RefreshCw,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { InboxPage, InboxRow } from '../types';
 import { formatRelativeTime, safeExternalUrl } from '../lib/utils';
 
@@ -22,15 +22,30 @@ interface InboxPanelProps {
   onAddReview: (row: InboxRow) => void;
 }
 
+const ALL_REPOSITORIES = '';
+
 export function InboxPanel({ inbox, loading, pending, onRefresh, onRead, onReadAll, onAddReview }: InboxPanelProps) {
   const [modeOverride, setModeOverride] = useState<boolean | null>(null);
+  const [repository, setRepository] = useState(ALL_REPOSITORIES);
   const unreadOnly = modeOverride ?? (inbox ? !inbox.all : false);
-  const rows = (inbox?.rows ?? []).filter((row) => !unreadOnly || row.unread);
-  const unread = (inbox?.rows ?? []).filter((row) => row.unread).length;
+  const allRows = useMemo(() => inbox?.rows ?? [], [inbox?.rows]);
+  const repositories = useMemo(
+    () => [...new Set(allRows.map((row) => row.repo))].sort((a, b) => a.localeCompare(b)),
+    [allRows],
+  );
+  const repositoryRows = repository === ALL_REPOSITORIES ? allRows : allRows.filter((row) => row.repo === repository);
+  const rows = repositoryRows.filter((row) => !unreadOnly || row.unread);
+  const unread = repositoryRows.filter((row) => row.unread).length;
 
   useEffect(() => {
     setModeOverride(null);
   }, [inbox?.all]);
+
+  useEffect(() => {
+    if (repository !== ALL_REPOSITORIES && !repositories.includes(repository)) {
+      setRepository(ALL_REPOSITORIES);
+    }
+  }, [repositories, repository]);
 
   function selectMode(nextUnreadOnly: boolean) {
     if (nextUnreadOnly === unreadOnly) return;
@@ -43,9 +58,9 @@ export function InboxPanel({ inbox, loading, pending, onRefresh, onRead, onReadA
         <div><span className="eyebrow">GitHub notifications</span><h1>Your inbox</h1><p>Keep up with review requests, mentions, and updates without losing your place.</p></div>
         <div className="inbox-view__actions"><button className="button" onClick={onReadAll} disabled={!unread || pending.has('inbox-read-all')}><CheckCheck size={16} /> Mark all read</button><button className="button button--primary" onClick={() => onRefresh({ all: !unreadOnly })} disabled={pending.has('inbox-refresh')}><RefreshCw size={16} className={pending.has('inbox-refresh') || inbox?.loading ? 'spin' : ''} /> Refresh</button></div>
       </div>
-      <div className="inbox-toolbar"><div className="segmented"><button className={!unreadOnly ? 'is-active' : ''} aria-pressed={!unreadOnly} onClick={() => selectMode(false)}>All <span>{inbox?.rows.length ?? 0}</span></button><button className={unreadOnly ? 'is-active' : ''} aria-pressed={unreadOnly} onClick={() => selectMode(true)}>Unread <span>{unread}</span></button></div><span className="muted">Page {inbox?.page ?? 1}</span></div>
+      <div className="inbox-toolbar"><div className="segmented"><button className={!unreadOnly ? 'is-active' : ''} aria-pressed={!unreadOnly} onClick={() => selectMode(false)}>All <span>{repositoryRows.length}</span></button><button className={unreadOnly ? 'is-active' : ''} aria-pressed={unreadOnly} onClick={() => selectMode(true)}>Unread <span>{unread}</span></button></div><select className="inbox-repo-filter" aria-label="Filter by repository" value={repository} onChange={(event) => setRepository(event.target.value)}><option value={ALL_REPOSITORIES}>All repositories</option>{repositories.map((repo) => <option key={repo} value={repo}>{repo}</option>)}</select><span className="muted">Page {inbox?.page ?? 1}</span></div>
       <section className="inbox-list" aria-label="Notifications">
-        {loading && !inbox ? <div className="centered-state"><RefreshCw className="spin" size={24} /><p>Loading notifications…</p></div> : rows.length === 0 ? <div className="empty-state empty-state--large"><span className="empty-state__icon">{unreadOnly ? <BellOff size={28} /> : <Inbox size={28} />}</span><h3>{unreadOnly ? 'You’re all caught up' : 'Your inbox is empty'}</h3><p>{unreadOnly ? 'No unread notifications in this view.' : 'Refresh to fetch your latest GitHub notifications.'}</p></div> : rows.map((row) => {
+        {loading && !inbox ? <div className="centered-state"><RefreshCw className="spin" size={24} /><p>Loading notifications…</p></div> : rows.length === 0 ? <div className="empty-state empty-state--large"><span className="empty-state__icon">{unreadOnly ? <BellOff size={28} /> : <Inbox size={28} />}</span><h3>{repository !== ALL_REPOSITORIES ? `No notifications in ${repository}` : unreadOnly ? 'You’re all caught up' : 'Your inbox is empty'}</h3><p>{repository !== ALL_REPOSITORIES ? unreadOnly ? 'There are no unread notifications for this repository.' : 'There are no notifications for this repository in the loaded results.' : unreadOnly ? 'No unread notifications in this view.' : 'Refresh to fetch your latest GitHub notifications.'}</p></div> : rows.map((row) => {
           const url = safeExternalUrl(row.url);
           return (
             <article className={`inbox-row ${row.unread ? 'is-unread' : ''}`} key={String(row.id)}>

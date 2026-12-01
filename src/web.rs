@@ -1548,7 +1548,8 @@ fn run_pty(
             return;
         }
     };
-    let mut ready = false;
+    hub.lock_recover().ready();
+    let mut swarm_startup_sent = false;
     let mut recent_text = String::new();
     let mut buffer = [0_u8; 16 * 1024];
     let exit_code = 'session: loop {
@@ -1583,13 +1584,12 @@ fn run_pty(
                     recent_text.drain(..boundary);
                 }
                 hub.lock_recover().output(bytes);
-                if !ready && kimi_terminal::kimi_cli_is_ready(&recent_text) {
-                    ready = true;
+                if !swarm_startup_sent && kimi_terminal::kimi_cli_is_ready(&recent_text) {
+                    swarm_startup_sent = true;
                     if let Err(error) = backend.write_bytes(kimi_terminal::KIMI_SWARM_STARTUP_INPUT)
                     {
                         hub.lock_recover().error(error.to_string());
                     }
-                    hub.lock_recover().ready();
                 }
             }
             Err(error) if error.is_closed() => break backend.try_wait().ok().flatten(),
@@ -1723,9 +1723,58 @@ impl KimiRegistry {
     }
 }
 
+async fn prepare_kimi_session(
+    state: &WebState,
+    owner: &str,
+    repo: &str,
+    number: i64,
+    fresh: bool,
+) -> ApiResult<(KimiKey, Arc<KimiSession>)> {
+    if !state.kimi_enabled {
+        return Err(ApiError::not_found("Web Kimi is disabled"));
+    }
+    let repo = repo_name(owner, repo)?;
+    ensure_pr_exists(&state.app, &repo, number)?;
+    let key = {
+        let app = state.app.lock_recover();
+        KimiKey::new(
+            app.cfg.active_profile.clone(),
+            repo,
+            number,
+            0,
+            &app.cfg.kimi_workspace_root_path(),
+        )
+    };
+    let session = state.kimi.session(&state.app, key.clone(), fresh).await?;
+    Ok((key, session))
+}
+
 #[derive(Debug, Deserialize)]
 struct KimiQuery {
     fresh: Option<String>,
+}
+
+fn kimi_fresh(value: Option<&str>) -> ApiResult<bool> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(ApiError::bad_request("fresh must be 0 or 1")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct KimiPrepareRequest {
+    fresh: bool,
+}
+
+async fn kimi_prepare(
+    State(state): State<WebState>,
+    Path((owner, repo, number)): Path<(String, String, i64)>,
+    body: Result<Json<KimiPrepareRequest>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<StatusCode> {
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    prepare_kimi_session(&state, &owner, &repo, number, body.fresh).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn kimi_ws(
@@ -1741,24 +1790,8 @@ async fn kimi_ws(
     if !same_origin(&headers) {
         return Err(ApiError::forbidden("cross-origin WebSocket rejected"));
     }
-    let fresh = match query.fresh.as_deref() {
-        None | Some("0") => false,
-        Some("1") => true,
-        _ => return Err(ApiError::bad_request("fresh must be 0 or 1")),
-    };
-    let repo = repo_name(&owner, &repo)?;
-    ensure_pr_exists(&state.app, &repo, number)?;
-    let key = {
-        let app = state.app.lock_recover();
-        KimiKey::new(
-            app.cfg.active_profile.clone(),
-            repo,
-            number,
-            0,
-            &app.cfg.kimi_workspace_root_path(),
-        )
-    };
-    let session = state.kimi.session(&state.app, key.clone(), fresh).await?;
+    let fresh = kimi_fresh(query.fresh.as_deref())?;
+    let (key, session) = prepare_kimi_session(&state, &owner, &repo, number, fresh).await?;
     Ok(upgrade
         .max_message_size(MAX_BODY_BYTES)
         .max_frame_size(MAX_KIMI_INPUT)
@@ -1907,6 +1940,10 @@ fn router(state: WebState, dist: Option<PathBuf>) -> Router {
             get(pr_diff),
         )
         .route("/api/v1/prs/{owner}/{repo}/{number}/kimi", get(kimi_ws))
+        .route(
+            "/api/v1/prs/{owner}/{repo}/{number}/kimi/prepare",
+            post(kimi_prepare),
+        )
         .route("/api/v1/refresh", post(refresh_all))
         .route("/api/v1/sync", post(sync))
         .route("/api/v1/sync-assigned", post(sync_assigned))
@@ -2252,6 +2289,151 @@ mod tests {
                 "source": "inbox"
             }))
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn kimi_prepare_requires_authentication_and_same_origin() {
+        let fixture = test_fixture();
+        let app = router(fixture.state.clone(), None);
+        let path = "/api/v1/prs/o/r/1/kimi/prepare";
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                path,
+                json!({"fresh": false}).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(unauthenticated).await["code"], "unauthorized");
+
+        let mut cross_origin = authenticated(&fixture, Method::POST, path, json!({"fresh": false}));
+        cross_origin
+            .headers_mut()
+            .insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        let cross_origin = app.oneshot(cross_origin).await.unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response_json(cross_origin).await["code"], "forbidden");
+    }
+
+    #[tokio::test]
+    async fn kimi_prepare_rejects_disabled_and_invalid_bodies() {
+        let fixture = test_fixture();
+        let app = router(fixture.state.clone(), None);
+        let path = "/api/v1/prs/o/r/1/kimi/prepare";
+
+        let disabled = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                path,
+                json!({"fresh": false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+        let disabled = response_json(disabled).await;
+        assert_eq!(disabled["code"], "not_found");
+        assert_eq!(disabled["error"], "Web Kimi is disabled");
+
+        for body in [json!({"fresh": 1}), json!({"fresh": "0"}), json!({})] {
+            let response = app
+                .clone()
+                .oneshot(authenticated(&fixture, Method::POST, path, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response_json(response).await["code"], "bad_request");
+        }
+
+        let mut malformed = request(Method::POST, path, "{\"fresh\":".into());
+        let headers = malformed.headers_mut();
+        headers.insert(COOKIE, HeaderValue::from_str(&fixture.cookie).unwrap());
+        headers.insert(ORIGIN, HeaderValue::from_static("http://localhost"));
+        let malformed = app.oneshot(malformed).await.unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(malformed).await["code"], "bad_request");
+    }
+
+    #[tokio::test]
+    async fn kimi_prepare_validates_pr_and_reuses_profile_workspace_session() {
+        let mut fixture = test_fixture();
+        fixture.state.kimi_enabled = true;
+        insert_pr(&fixture, 68886);
+        let key = {
+            let mut app = fixture.state.app.lock_recover();
+            app.cfg.active_profile = "test-profile".into();
+            app.cfg.kimi_workspace_root = std::env::temp_dir()
+                .join("pr-desk-web-prepare-test")
+                .to_string_lossy()
+                .into_owned();
+            KimiKey::new(
+                app.cfg.active_profile.clone(),
+                "o/r".into(),
+                68886,
+                0,
+                &app.cfg.kimi_workspace_root_path(),
+            )
+        };
+        let existing = inert_kimi_session(false);
+        fixture
+            .state
+            .kimi
+            .sessions
+            .lock_recover()
+            .insert(key.clone(), existing.clone());
+        let app = router(fixture.state.clone(), None);
+
+        let prepared = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                "/api/v1/prs/o/r/68886/kimi/prepare",
+                json!({"fresh": false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::NO_CONTENT);
+        assert!(
+            axum::body::to_bytes(prepared.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(Arc::ptr_eq(
+            &fixture.state.kimi.lookup_live(&key).unwrap(),
+            &existing
+        ));
+
+        for (path, status) in [
+            ("/api/v1/prs/o/r/999/kimi/prepare", StatusCode::NOT_FOUND),
+            ("/api/v1/prs/o/r/0/kimi/prepare", StatusCode::BAD_REQUEST),
+            (
+                "/api/v1/prs/bad!/r/68886/kimi/prepare",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(authenticated(
+                    &fixture,
+                    Method::POST,
+                    path,
+                    json!({"fresh": false}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+        }
+
+        assert_eq!(kimi_fresh(None).unwrap(), false);
+        assert_eq!(kimi_fresh(Some("0")).unwrap(), false);
+        assert_eq!(kimi_fresh(Some("1")).unwrap(), true);
+        assert!(kimi_fresh(Some("true")).is_err());
     }
 
     #[test]
@@ -3243,7 +3425,10 @@ mod tests {
             initial_size: TerminalSize::new(100, 32),
         })
         .unwrap();
-        let (mut events, _, _) = session.attach();
+        let (mut events, _, initial_status) = session.attach();
+        let mut received_ready = initial_status
+            .iter()
+            .any(|event| matches!(event, PtyEvent::Ready));
         session.resize(TerminalSize::new(80, 24)).unwrap();
         session
             .input(b"echo PR_DESK_WEB_PTY_OK\r".to_vec())
@@ -3255,16 +3440,25 @@ mod tests {
         {
             match tokio::time::timeout(Duration::from_millis(250), events.recv()).await {
                 Ok(Ok(PtyEvent::Output(bytes))) => output.extend(bytes),
+                Ok(Ok(PtyEvent::Ready)) => received_ready = true,
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => panic!("PTY receive failed: {error}"),
                 Err(_) => panic!("timed out waiting for PTY output"),
             }
         }
         assert!(String::from_utf8_lossy(&output).contains("PR_DESK_WEB_PTY_OK"));
+        assert!(
+            received_ready,
+            "plain shell must become ready without Kimi CLI welcome or MCP output"
+        );
         session.close();
         assert!(session.is_exited());
         let (_, replay, status) = session.attach();
         assert!(String::from_utf8_lossy(&replay.concat()).contains("PR_DESK_WEB_PTY_OK"));
+        assert!(
+            status.iter().any(|event| matches!(event, PtyEvent::Ready)),
+            "replay attach must restore the transport-ready state"
+        );
         assert!(
             status
                 .iter()
