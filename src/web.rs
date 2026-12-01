@@ -125,6 +125,7 @@ type ApiResult<T> = Result<T, ApiError>;
 struct EventHub {
     tx: broadcast::Sender<WebEvent>,
     sequence: Arc<AtomicU64>,
+    emit_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -150,6 +151,7 @@ impl EventHub {
         Self {
             tx,
             sequence: Arc::new(AtomicU64::new(0)),
+            emit_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -162,6 +164,7 @@ impl EventHub {
         text: Option<String>,
         status: Option<String>,
     ) {
+        let _guard = self.emit_lock.lock_recover();
         let event = WebEvent {
             seq: self.sequence.fetch_add(1, Ordering::SeqCst) + 1,
             kind: kind.into(),
@@ -347,9 +350,6 @@ fn process_worker_message(state: &WebState, msg: Msg) {
             );
             worker::reload_rows_global(&state.app);
             let head_sha = current_head(&state.app, &repo, number);
-            state
-                .events
-                .pr("rows_changed", repo.clone(), number, head_sha.clone());
             state.events.emit(
                 "review_done",
                 Some(repo),
@@ -879,10 +879,10 @@ fn diff_page(
     offset: usize,
     limit: usize,
 ) -> Option<Value> {
-    let file = crate::state::parse_diff(diff).into_iter().nth(file_index)?;
-    let total = file.lines.len();
-    let lines = file
-        .lines
+    let (path, text) = diffview::split_files(diff).into_iter().nth(file_index)?;
+    let parsed_lines = diffview::numbered_lines(&text);
+    let total = parsed_lines.len();
+    let lines = parsed_lines
         .into_iter()
         .skip(offset)
         .take(limit)
@@ -898,7 +898,7 @@ fn diff_page(
         })
         .collect::<Vec<_>>();
     Some(json!({
-        "path": file.path,
+        "path": path,
         "offset": offset,
         "limit": limit,
         "total": total,
@@ -920,17 +920,25 @@ async fn pr_diff(
     let file_index = file_index
         .parse::<usize>()
         .map_err(|_| ApiError::not_found("diff file not found"))?;
-    let app = state.app.lock_recover();
-    let head_sha = app
-        .db
-        .pr_head_sha(&repo, number)
-        .map_err(ApiError::internal)?
-        .unwrap_or_default();
-    let diff = app.db.get_diff(&repo, number).map_err(ApiError::internal)?;
-    let page = diff
-        .as_deref()
-        .and_then(|diff| diff_page(diff, head_sha, file_index, query.offset, query.limit))
-        .ok_or_else(|| ApiError::not_found("diff file not found"))?;
+    let (head_sha, diff) = {
+        let app = state.app.lock_recover();
+        let head_sha = app
+            .db
+            .pr_head_sha(&repo, number)
+            .map_err(ApiError::internal)?
+            .unwrap_or_default();
+        let diff = app.db.get_diff(&repo, number).map_err(ApiError::internal)?;
+        (head_sha, diff)
+    };
+    let Some(diff) = diff else {
+        return Err(ApiError::not_found("diff file not found"));
+    };
+    let page = tokio::task::spawn_blocking(move || {
+        diff_page(&diff, head_sha, file_index, query.offset, query.limit)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::not_found("diff file not found"))?;
     Ok(Json(page))
 }
 
@@ -1050,7 +1058,6 @@ fn apply_changes(state: &WebState, keys: &[(String, i64)], changes: &PrChanges) 
             current_head(&state.app, repo, *number),
         );
     }
-    state.events.simple("rows_changed");
     Ok(())
 }
 
@@ -1603,9 +1610,18 @@ fn run_pty(
     hub.lock_recover().exit(exit_code);
 }
 
-#[derive(Default)]
 struct KimiRegistry {
     sessions: Mutex<HashMap<KimiKey, Arc<KimiSession>>>,
+    creation: tokio::sync::Mutex<()>,
+}
+
+impl Default for KimiRegistry {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            creation: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 impl KimiRegistry {
@@ -1627,53 +1643,70 @@ impl KimiRegistry {
         self.sessions.lock_recover().remove(key)
     }
 
+    async fn session_with_factory<F>(
+        &self,
+        key: KimiKey,
+        fresh: bool,
+        factory: F,
+    ) -> ApiResult<Arc<KimiSession>>
+    where
+        F: std::future::Future<Output = ApiResult<Arc<KimiSession>>>,
+    {
+        let _creation = self.creation.lock().await;
+        if !fresh && let Some(session) = self.lookup_live(&key) {
+            return Ok(session);
+        }
+        if !self.has_capacity(&key) {
+            return Err(ApiError::too_many("at most four Kimi sessions are allowed"));
+        }
+        if fresh && let Some(session) = self.take(&key) {
+            session.close();
+        }
+        let session = factory.await?;
+        if !fresh && let Some(session) = self.lookup_live(&key) {
+            return Ok(session);
+        }
+        if fresh && let Some(session) = self.take(&key) {
+            session.close();
+        }
+        if !self.has_capacity(&key) {
+            return Err(ApiError::too_many("at most four Kimi sessions are allowed"));
+        }
+        self.sessions.lock_recover().insert(key, session.clone());
+        Ok(session)
+    }
+
     async fn session(
         &self,
         app: &Arc<Mutex<App>>,
         key: KimiKey,
         fresh: bool,
     ) -> ApiResult<Arc<KimiSession>> {
-        if !fresh && let Some(session) = self.lookup_live(&key) {
-            return Ok(session);
-        }
-        if !self.has_capacity(&key) {
-            return Err(ApiError::too_many("at most four Kimi sessions are allowed"));
-        }
-        if fresh && let Some(session) = self.take(&key) {
-            session.close();
-        }
-        let context = worker::prepare_kimi_context(app, key.clone())
-            .await
-            .map_err(|error| {
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "kimi_context_failed",
-                    error.to_string(),
+        let context_key = key.clone();
+        self.session_with_factory(key.clone(), fresh, async move {
+            let context = worker::prepare_kimi_context(app, context_key.clone())
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "kimi_context_failed",
+                        error.to_string(),
+                    )
+                })?;
+            let config = {
+                let app = app.lock_recover();
+                kimi_terminal::kimi_pty_config(
+                    &app.cfg,
+                    &context,
+                    &key.workspace_root,
+                    fresh,
+                    TerminalSize::new(100, 32),
                 )
-            })?;
-        let config = {
-            let app = app.lock_recover();
-            kimi_terminal::kimi_pty_config(
-                &app.cfg,
-                &context,
-                &key.workspace_root,
-                fresh,
-                TerminalSize::new(100, 32),
-            )
-            .map_err(ApiError::internal)?
-        };
-        if !fresh && let Some(session) = self.lookup_live(&key) {
-            return Ok(session);
-        }
-        if fresh && let Some(session) = self.take(&key) {
-            session.close();
-        }
-        if !self.has_capacity(&key) {
-            return Err(ApiError::too_many("at most four Kimi sessions are allowed"));
-        }
-        let session = KimiSession::start(config).map_err(ApiError::internal)?;
-        self.sessions.lock_recover().insert(key, session.clone());
-        Ok(session)
+                .map_err(ApiError::internal)?
+            };
+            KimiSession::start(config).map_err(ApiError::internal)
+        })
+        .await
     }
 
     fn close(&self, key: &KimiKey) {
@@ -2569,6 +2602,30 @@ mod tests {
         assert_eq!(invalid_limit.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[test]
+    fn large_diff_page_numbers_only_the_selected_file() {
+        let mut diff = String::new();
+        for file in 0..40 {
+            diff.push_str(&format!(
+                "diff --git a/file-{file} b/file-{file}\n--- a/file-{file}\n+++ b/file-{file}\n@@ -1,2000 +1,2000 @@\n"
+            ));
+            for line in 0..2000 {
+                diff.push_str(&format!("+file-{file}-line-{line}\n"));
+            }
+        }
+        let page = diff_page(&diff, "head-large".into(), 39, 1504, 25).unwrap();
+        assert_eq!(page["path"], "file-39");
+        assert_eq!(page["head_sha"], "head-large");
+        assert_eq!(page["total"], 2004);
+        assert_eq!(page["offset"], 1504);
+        assert_eq!(page["limit"], 25);
+        assert_eq!(page["lines"].as_array().unwrap().len(), 25);
+        assert_eq!(page["lines"][0]["kind"], "add");
+        assert_eq!(page["lines"][0]["text"], "+file-39-line-1500");
+        assert_eq!(page["lines"][0]["number"], 1501);
+        assert_eq!(page["lines"][24]["text"], "+file-39-line-1524");
+    }
+
     #[tokio::test]
     async fn mutations_update_real_db_outbox_and_emit_invalidation() {
         let fixture = test_fixture();
@@ -2604,6 +2661,9 @@ mod tests {
         let first = events.try_recv().unwrap();
         assert_eq!(first.kind, "pr_changed");
         assert_eq!(first.repo.as_deref(), Some("o/r"));
+        assert!(events.try_recv().is_err());
+        let rows = fixture.state.app.lock_recover().rows.clone();
+        process_worker_message(&fixture.state, Msg::Rows(rows));
         let second = events.try_recv().unwrap();
         assert_eq!(second.kind, "rows_changed");
         assert!(second.seq > first.seq);
@@ -2797,6 +2857,37 @@ mod tests {
         assert_eq!(newer.kind, "rows_changed");
     }
 
+    #[test]
+    fn concurrent_event_emitters_preserve_gapless_broadcast_sequence() {
+        const THREADS: usize = 8;
+        const EVENTS_PER_THREAD: usize = 100;
+        const TOTAL: usize = THREADS * EVENTS_PER_THREAD;
+        let hub = EventHub::new(TOTAL);
+        let mut receiver = hub.tx.subscribe();
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let hub = hub.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..EVENTS_PER_THREAD {
+                        hub.simple("operation_status");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        for expected in 1..=TOTAL as u64 {
+            let event = receiver.try_recv().unwrap();
+            assert_eq!(event.seq, expected);
+        }
+        assert_eq!(hub.current_sequence(), TOTAL as u64);
+        assert!(receiver.try_recv().is_err());
+    }
+
     fn inert_kimi_session(exited: bool) -> Arc<KimiSession> {
         let (commands, receiver) = std_mpsc::sync_channel(1);
         drop(receiver);
@@ -2819,6 +2910,109 @@ mod tests {
             0,
             &std::env::temp_dir(),
         )
+    }
+
+    fn tracked_kimi_session() -> Arc<KimiSession> {
+        let (commands, receiver) = std_mpsc::sync_channel(1);
+        let hub = Arc::new(Mutex::new(SessionHub::new()));
+        let thread_hub = hub.clone();
+        let thread = std::thread::spawn(move || {
+            while let Ok(command) = receiver.recv() {
+                if matches!(command, PtyCommand::Close) {
+                    thread_hub.lock_recover().exit(None);
+                    break;
+                }
+            }
+        });
+        Arc::new(KimiSession {
+            commands,
+            hub,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn duplicate_kimi_creation_is_serialized_to_one_session() {
+        let registry = Arc::new(KimiRegistry::default());
+        let key = test_kimi_key(99);
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let registry = registry.clone();
+            let key = key.clone();
+            let starts = starts.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                barrier.wait().await;
+                registry
+                    .session_with_factory(key, false, async move {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        Ok(tracked_kimi_session())
+                    })
+                    .await
+                    .unwrap()
+            });
+        }
+        barrier.wait().await;
+        let first = tasks.join_next().await.unwrap().unwrap();
+        let second = tasks.join_next().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.sessions.lock_recover().len(), 1);
+        registry.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_kimi_creation_never_exceeds_capacity() {
+        let registry = Arc::new(KimiRegistry::default());
+        let mut tasks = tokio::task::JoinSet::new();
+        for number in 0..(MAX_KIMI_SESSIONS + 4) as i64 {
+            let registry = registry.clone();
+            tasks.spawn(async move {
+                registry
+                    .session_with_factory(test_kimi_key(number), false, async {
+                        tokio::task::yield_now().await;
+                        Ok(inert_kimi_session(false))
+                    })
+                    .await
+            });
+        }
+        let mut accepted = 0;
+        let mut rejected = 0;
+        while let Some(result) = tasks.join_next().await {
+            match result.unwrap() {
+                Ok(_) => accepted += 1,
+                Err(_) => rejected += 1,
+            }
+        }
+        assert_eq!(accepted, MAX_KIMI_SESSIONS);
+        assert_eq!(rejected, 4);
+        assert_eq!(registry.sessions.lock_recover().len(), MAX_KIMI_SESSIONS);
+        registry.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fresh_kimi_replacement_closes_the_previous_session() {
+        let registry = KimiRegistry::default();
+        let key = test_kimi_key(100);
+        let original = registry
+            .session_with_factory(key.clone(), false, async { Ok(tracked_kimi_session()) })
+            .await
+            .unwrap();
+        let replacement = registry
+            .session_with_factory(key.clone(), true, async { Ok(tracked_kimi_session()) })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        assert!(original.is_exited());
+        assert!(Arc::ptr_eq(
+            &registry.lookup_live(&key).unwrap(),
+            &replacement
+        ));
+        registry.shutdown();
+        assert!(replacement.is_exited());
     }
 
     #[test]

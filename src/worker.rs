@@ -400,7 +400,7 @@ pub fn copy_links_text(app: &Arc<Mutex<App>>) -> Option<String> {
 }
 
 /// 重载列表行（UI 线程同步路径：local_update / 批量操作后）。
-pub fn reload_rows_global(app: &Arc<Mutex<App>>) {
+fn reload_rows_global_impl(app: &Arc<Mutex<App>>, emit: impl Fn(Msg)) {
     let rows = {
         let a = app.lock_recover();
         match a.db.list_prs(list_sources(&a.cfg)) {
@@ -410,7 +410,7 @@ pub fn reload_rows_global(app: &Arc<Mutex<App>>) {
                 tracing::warn!("列表加载失败: {e}");
                 let lang = a.cfg.language.clone();
                 drop(a);
-                send_msg(Msg::Status(trf(
+                emit(Msg::Status(trf(
                     &lang,
                     "list_load_failed",
                     &[&e.to_string()],
@@ -422,10 +422,14 @@ pub fn reload_rows_global(app: &Arc<Mutex<App>>) {
     {
         let mut a = app.lock_recover();
         a.total = rows.len();
-        a.rows = rows;
+        a.rows = rows.clone();
         recompute_flat(&mut a);
     }
-    send_msg(Msg::StatusBarRefresh);
+    emit(Msg::Rows(rows));
+}
+
+pub fn reload_rows_global(app: &Arc<Mutex<App>>) {
+    reload_rows_global_impl(app, send_msg);
 }
 
 /// 重载列表行（worker 侧：DB 读 + App 更新 + 回送 + 头像预取）。
@@ -4571,6 +4575,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn global_reload_invalidates_rows_without_forcing_detail_open() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        {
+            let mut a = app.lock_recover();
+            a.db.upsert_pr(&serde_json::json!({
+                "repo": "o/r", "number": 7, "title": "local edit", "author": "a",
+                "head_sha": "h1", "priority": 3, "pinned": 1, "status": "reviewed"
+            }))
+            .unwrap();
+            a.db.put_diff_for_head(
+                "o/r",
+                7,
+                "h1",
+                "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            )
+            .unwrap();
+            a.selected = Some(("o/r".into(), 7));
+        }
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        reload_rows_global_impl(&app, |msg| send(&msg_tx, msg));
+        let Msg::Rows(rows) = msg_rx.try_recv().unwrap() else {
+            panic!("global reload must emit Rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["priority"], 3);
+        assert_eq!(rows[0]["pinned"], 1);
+        assert!(msg_rx.try_recv().is_err());
+
+        open_drawer_work(&app, &msg_tx, &cmd_tx, "o/r".into(), 7, false);
+        assert!(cmd_rx.try_recv().is_err());
+        let Msg::Panel(panel) = msg_rx.try_recv().unwrap() else {
+            panic!("refetch=false must reassemble the native panel");
+        };
+        assert_eq!(panel.priority, 3);
+        assert!(panel.pinned);
+        assert_eq!(panel.head_sha, "h1");
+        assert!(matches!(msg_rx.try_recv().unwrap(), Msg::DiffParsed { .. }));
     }
 
     #[test]

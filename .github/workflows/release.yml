@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -125,9 +125,24 @@ jobs:
           name: pr-desk-rs-${{ matrix.name }}
           path: dist/pr-desk-rs-${{ matrix.name }}.*
 
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pr-desk-rs-*
+          path: dist
+          merge-multiple: true
+
       - name: Create GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/pr-desk-rs-${{ matrix.name }}.*
+          files: |
+            dist/pr-desk-rs-*.zip
+            dist/pr-desk-rs-*.tar.gz
           generate_release_notes: true

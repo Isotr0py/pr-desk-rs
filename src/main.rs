@@ -1167,7 +1167,18 @@ impl EguiApp {
                 recompute_flat(&mut a);
             }
             Msg::Rows(_) => {
-                // worker 已把行写进 App 并 recompute_flat；这里无需动作
+                // worker 已把行写进 App 并 recompute_flat；仅已打开的详情需要重建，
+                // 选中/多选/右键/键盘导航本身不应触发面板打开。
+                if self.panel.is_some() {
+                    let sel = self.app.lock_recover().selected.clone();
+                    if let Some((repo, number)) = sel {
+                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                            repo,
+                            number,
+                            refetch: false,
+                        });
+                    }
+                }
             }
             Msg::Panel(pd) => {
                 self.diff_requested = None;
@@ -1209,8 +1220,10 @@ impl EguiApp {
             Msg::ReviewDone { repo, number } => {
                 let lang = self.lang();
                 self.set_transient_status(trf(&lang, "review_done", &[&repo, &number.to_string()]));
-                // 评审分数进列表 Rev 列：重载行
-                worker::reload_rows_global(&self.app);
+                // 评审分数进列表 Rev 列：重载行；内嵌 Web 已在转发阶段重载，避免重复事件
+                if self.web_server.is_none() {
+                    worker::reload_rows_global(&self.app);
+                }
                 if panel_matches(&self.app, &repo, number) {
                     self.review_run_started = None;
                     let rv = {
