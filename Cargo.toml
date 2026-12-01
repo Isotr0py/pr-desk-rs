@@ -20,7 +20,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # socks feature：支持 socks5:// 代理（Clash 等常见代理同时提供 http/socks5 端口）；
 # 注意没开 system-proxy——系统代理/环境变量一律不生效，只认配置里的显式 proxy 字段
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "io-util", "net", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs"] }
+subtle = "2.6"
+getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hmac = "0.12"
@@ -40,6 +44,9 @@ egui_xterm = { version = "0.2", features = ["pty", "native-clipboard"] }
 egui_xterm_pty = "0.2"
 # 数据库导入/导出的系统原生文件选择器
 rfd = "0.18"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 # Windows 托盘（Shell_NotifyIconW + 消息专用窗口；纯 FFI 绑定，MinGW 可编）
 [target.'cfg(windows)'.dependencies]

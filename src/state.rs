@@ -143,6 +143,7 @@ pub fn lang_of(app: &Arc<Mutex<App>>) -> String {
     app.lock_recover().cfg.language.clone()
 }
 
+#[derive(Clone)]
 pub enum Msg {
     Status(String),
     Rows(Vec<Value>),
@@ -263,6 +264,7 @@ pub struct DiffFileData {
 }
 
 /// 详情面板一次装配的全部数据（Msg::Panel 负载）。
+#[derive(Clone)]
 pub struct PanelData {
     pub repo: String,
     pub number: i64,

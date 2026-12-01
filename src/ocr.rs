@@ -361,6 +361,55 @@ async fn git(
         .map(|_| ())
 }
 
+async fn check_context(
+    path: &Path,
+    identity: &ContextIdentity,
+    cancel: Option<&Arc<AtomicBool>>,
+    lang: &str,
+    network: &GitNetwork,
+) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink());
+    let manifest = std::fs::read_to_string(path.join("context.json"))?;
+    let actual = serde_json::from_str::<Value>(&manifest)?;
+    anyhow::ensure!(actual == identity.manifest(), "context.json 身份不匹配");
+    let repository = path.join("repository");
+    let metadata = std::fs::symlink_metadata(&repository)?;
+    anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink());
+    let mirror_path = read_gitdir_pointer(&repository)?;
+    let Some(root) = path.parent() else {
+        anyhow::bail!("上下文缺少父目录");
+    };
+    let expected_mirror = git_mirror(root, &git_repository_url(&identity.base_repo));
+    anyhow::ensure!(
+        git_path(&mirror_path) == git_path(&expected_mirror.path),
+        "Git 指针与 mirror 不匹配：{} != {}",
+        git_path(&mirror_path),
+        git_path(&expected_mirror.path)
+    );
+    for sha in [&identity.base_sha, &identity.head_sha] {
+        let object = format!("{sha}^{{commit}}");
+        git_output(
+            &mirror_path,
+            &["cat-file", "-e", &object],
+            cancel,
+            lang,
+            network,
+        )
+        .await?;
+    }
+    let output = git_output(
+        &mirror_path,
+        &["merge-base", &identity.base_sha, &identity.head_sha],
+        cancel,
+        lang,
+        network,
+    )
+    .await?;
+    anyhow::ensure!(!output.stdout.is_empty(), "base/head 没有 merge-base");
+    Ok(())
+}
+
 async fn valid_context(
     path: &Path,
     identity: &ContextIdentity,
@@ -368,62 +417,9 @@ async fn valid_context(
     lang: &str,
     network: &GitNetwork,
 ) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    let Ok(manifest) = std::fs::read_to_string(path.join("context.json")) else {
-        return false;
-    };
-    let Ok(actual) = serde_json::from_str::<Value>(&manifest) else {
-        return false;
-    };
-    if actual != identity.manifest() {
-        return false;
-    }
-    let repository = path.join("repository");
-    let Ok(metadata) = std::fs::symlink_metadata(&repository) else {
-        return false;
-    };
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    let Ok(mirror_path) = read_gitdir_pointer(&repository) else {
-        return false;
-    };
-    let Some(root) = path.parent() else {
-        return false;
-    };
-    let expected_mirror = git_mirror(root, &git_repository_url(&identity.base_repo));
-    if git_path(&mirror_path) != git_path(&expected_mirror.path) {
-        return false;
-    }
-    for sha in [&identity.base_sha, &identity.head_sha] {
-        let object = format!("{sha}^{{commit}}");
-        if git_output(
-            &mirror_path,
-            &["cat-file", "-e", &object],
-            cancel,
-            lang,
-            network,
-        )
+    check_context(path, identity, cancel, lang, network)
         .await
-        .is_err()
-        {
-            return false;
-        }
-    }
-    git_output(
-        &mirror_path,
-        &["merge-base", &identity.base_sha, &identity.head_sha],
-        cancel,
-        lang,
-        network,
-    )
-    .await
-    .is_ok_and(|output| !output.stdout.is_empty())
+        .is_ok()
 }
 
 /// 解析 ocr 的 result.json：status=failed 报错；comments 原样收集；
@@ -1202,10 +1198,9 @@ pub async fn build_ocr_git_snapshot(
         &final_path.join("context.json"),
         &serde_json::to_vec_pretty(&identity.manifest())?,
     )?;
-    anyhow::ensure!(
-        valid_context(&final_path, &identity, cancel.as_ref(), lang, &network,).await,
-        "轻量 Git 上下文校验失败"
-    );
+    check_context(&final_path, &identity, cancel.as_ref(), lang, &network)
+        .await
+        .context("轻量 Git 上下文校验失败")?;
     Ok(snapshot(final_path))
 }
 

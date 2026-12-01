@@ -17,6 +17,7 @@ mod ui_detail;
 mod ui_inbox;
 mod ui_list;
 mod ui_settings;
+mod web;
 mod worker;
 
 use std::collections::HashMap;
@@ -246,6 +247,11 @@ pub struct EguiApp {
     pub s_auto_review_on_insert: bool,
     pub s_kimi_cli_path: String,
     pub s_kimi_workspace_root: String,
+    pub s_web_bind: String,
+    pub s_web_port: u16,
+    pub s_web_token: String,
+    pub s_web_kimi: bool,
+    pub(crate) web_server: Option<web::EmbeddedServer>,
     pub s_review_prompt: String,
     pub s_prompt_loading: bool,
     pub dialog_error: String,
@@ -1161,7 +1167,18 @@ impl EguiApp {
                 recompute_flat(&mut a);
             }
             Msg::Rows(_) => {
-                // worker 已把行写进 App 并 recompute_flat；这里无需动作
+                // worker 已把行写进 App 并 recompute_flat；仅已打开的详情需要重建，
+                // 选中/多选/右键/键盘导航本身不应触发面板打开。
+                if self.panel.is_some() {
+                    let sel = self.app.lock_recover().selected.clone();
+                    if let Some((repo, number)) = sel {
+                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                            repo,
+                            number,
+                            refetch: false,
+                        });
+                    }
+                }
             }
             Msg::Panel(pd) => {
                 self.diff_requested = None;
@@ -1203,8 +1220,10 @@ impl EguiApp {
             Msg::ReviewDone { repo, number } => {
                 let lang = self.lang();
                 self.set_transient_status(trf(&lang, "review_done", &[&repo, &number.to_string()]));
-                // 评审分数进列表 Rev 列：重载行
-                worker::reload_rows_global(&self.app);
+                // 评审分数进列表 Rev 列：重载行；内嵌 Web 已在转发阶段重载，避免重复事件
+                if self.web_server.is_none() {
+                    worker::reload_rows_global(&self.app);
+                }
                 if panel_matches(&self.app, &repo, number) {
                     self.review_run_started = None;
                     let rv = {
@@ -1946,6 +1965,13 @@ impl EguiApp {
             "import_url_open": self.import_url_open,
             "import_url_buf": self.import_url_buf,
             "dialog_error": self.dialog_error,
+            "settings_tab": self.settings_tab,
+            "web_bind": self.s_web_bind,
+            "web_port": self.s_web_port,
+            "web_kimi": self.s_web_kimi,
+            "web_running": self.web_server.as_ref().is_some_and(|server| server.is_running()),
+            "web_url": self.web_server.as_ref().map(|server| server.url()),
+            "web_error": self.web_server.as_ref().and_then(|server| server.error()),
             "profile_names": self.profile_names,
             "active_profile": a.cfg.active_profile,
             "copy_picker_open": self.copy_picker_open,
@@ -2150,6 +2176,9 @@ impl eframe::App for EguiApp {
         }
         // ── 消息落地 ──
         while let Ok(msg) = self.msg_rx.try_recv() {
+            if let Some(server) = self.web_server.as_ref() {
+                server.forward(msg.clone());
+            }
             self.apply_msg(ctx, msg);
         }
         // F12 = 视口截图存 %TEMP%/prdesk-shot.png（自动化验证读屏用：
@@ -2221,6 +2250,9 @@ impl eframe::App for EguiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(server) = self.web_server.take() {
+            let _ = server.stop();
+        }
         let _ = self.cmd_tx.send(Cmd::Shutdown);
         #[cfg(windows)]
         if let Some(t) = self.tray.as_mut() {
@@ -2258,25 +2290,26 @@ pub fn apply_font_scale(ctx: &egui::Context, scale: f32) {
     });
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_e| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+struct LoadedRuntime {
+    cfg: Config,
+    db: Db,
+    cfg_path: PathBuf,
+}
 
+fn load_runtime(config_override: Option<PathBuf>) -> anyhow::Result<LoadedRuntime> {
     // 配置锚定：cwd 里的 config.toml 优先（开发期从仓库根跑 exe 时，配置+数据都在
     // 仓库根，cargo clean 清 target/ 不会误伤——真实教训）；cwd 没有则用 exe 旁的
     //（便携分发场景：双击 exe 时配置+数据在 exe 旁，行为不变）。
     let exe_dir = pr_desk_rs::exe_dir();
     let exe_cfg = exe_dir.join("config.toml");
     let cwd_cfg = PathBuf::from("config.toml");
-    let cfg_path = if cwd_cfg.exists() && cwd_cfg != exe_cfg {
-        cwd_cfg
-    } else {
-        exe_cfg
-    };
+    let cfg_path = config_override.unwrap_or_else(|| {
+        if cwd_cfg.exists() && cwd_cfg != exe_cfg {
+            cwd_cfg
+        } else {
+            exe_cfg
+        }
+    });
     let cfg = Config::load(&cfg_path)?;
     // 数据目录跟随配置目录（同上：防 cargo clean 误伤）
     let data_dir = cfg_path.parent().unwrap_or(&exe_dir).join("data");
@@ -2297,6 +2330,83 @@ fn main() -> anyhow::Result<()> {
         active_profile: active_name,
         ..cfg
     };
+    Ok(LoadedRuntime { cfg, db, cfg_path })
+}
+
+struct ServeOptions {
+    config: Option<PathBuf>,
+    bind: std::net::IpAddr,
+    port: u16,
+    enable_web_kimi: bool,
+}
+
+fn parse_serve_options(args: &[std::ffi::OsString]) -> anyhow::Result<ServeOptions> {
+    let mut options = ServeOptions {
+        config: None,
+        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port: 8787,
+        enable_web_kimi: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index]
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("serve options must be valid UTF-8"))?;
+        if flag == "--enable-web-kimi" {
+            options.enable_web_kimi = true;
+            index += 1;
+            continue;
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))?;
+        match flag {
+            "--config" => options.config = Some(PathBuf::from(value)),
+            "--bind" => {
+                options.bind = value
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("bind address must be valid UTF-8"))?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid bind IP address"))?;
+            }
+            "--port" => {
+                options.port = value
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("port must be valid UTF-8"))?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| anyhow::anyhow!("port must be between 1 and 65535"))?;
+            }
+            _ => anyhow::bail!("unknown serve option: {flag}"),
+        }
+        index += 2;
+    }
+    Ok(options)
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_e| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "serve") {
+        let options = parse_serve_options(&args[2..])?;
+        let LoadedRuntime { cfg, db, cfg_path } = load_runtime(options.config)?;
+        return web::run(
+            cfg,
+            db,
+            cfg_path,
+            options.bind,
+            options.port,
+            options.enable_web_kimi,
+        );
+    }
+    let LoadedRuntime { cfg, db, cfg_path } = load_runtime(None)?;
 
     // 窗口几何记忆：配置里有记录才应用（首启不覆盖默认值；小于最小值视为垃圾忽略）
     let (w, h) = match (cfg.window_width, cfg.window_height) {
@@ -2459,6 +2569,11 @@ fn main() -> anyhow::Result<()> {
                 s_auto_review_on_insert: Default::default(),
                 s_kimi_cli_path: String::new(),
                 s_kimi_workspace_root: String::new(),
+                s_web_bind: cfg.web_bind.clone(),
+                s_web_port: cfg.web_port,
+                s_web_token: cfg.web_token.clone(),
+                s_web_kimi: cfg.web_kimi_enabled,
+                web_server: None,
                 s_review_prompt: String::new(),
                 s_prompt_loading: false,
                 dialog_error: String::new(),

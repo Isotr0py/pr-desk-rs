@@ -39,6 +39,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
       - name: Add MinGW to PATH (windows-gnu linker)
         if: runner.os == 'Windows'
         run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
@@ -63,15 +70,22 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Fetch ocr sidecar (bin/)
-        run: python scripts/fetch_ocr.py
+      - name: Test frontend
+        run: |
+          npm --prefix webui ci
+          npm --prefix webui test
+          npm --prefix webui run typecheck
+          npm --prefix webui run build
 
-      - name: Test
+      - name: Test Rust
         env:
           GIT_CONFIG_COUNT: 1
           GIT_CONFIG_KEY_0: init.defaultBranch
           GIT_CONFIG_VALUE_0: main
         run: cargo test --all-targets --locked --target ${{ matrix.target }}
+
+      - name: Fetch ocr sidecar (bin/)
+        run: python scripts/fetch_ocr.py
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -82,14 +96,35 @@ jobs:
           bin="target/${{ matrix.target }}/release/pr-desk-rs"
           test -s "$bin" || test -s "$bin.exe"
 
+      - name: Smoke test headless server (macOS ARM64)
+        if: runner.os == 'macOS'
+        env:
+          PR_DESK_WEB_TOKEN: ci-webui-smoke-token-32-bytes-minimum
+        run: |
+          test "$(uname -m)" = "arm64"
+          mkdir -p "$RUNNER_TEMP/pr-desk-web"
+          target/aarch64-apple-darwin/release/pr-desk-rs serve --config "$RUNNER_TEMP/pr-desk-web/config.toml" --bind 127.0.0.1 --port 18787 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in {1..30}; do
+            curl -fsS http://127.0.0.1:18787/ >/dev/null && break
+            sleep 1
+          done
+          curl -fsS -c "$RUNNER_TEMP/pr-desk-web/cookies" -X POST -H "Authorization: Bearer $PR_DESK_WEB_TOKEN" -H "Origin: http://127.0.0.1:18787" http://127.0.0.1:18787/api/v1/session
+          curl -fsS -b "$RUNNER_TEMP/pr-desk-web/cookies" http://127.0.0.1:18787/api/v1/bootstrap
+          kill -TERM "$pid"
+          wait "$pid"
+          trap - EXIT
+
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $pkg = "dist\pr-desk-rs"
-          New-Item -ItemType Directory -Force "$pkg\bin" | Out-Null
+          New-Item -ItemType Directory -Force "$pkg\bin", "$pkg\webui" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\pr-desk-rs.exe" $pkg
           Copy-Item bin\ocr.exe "$pkg\bin\"
+          Copy-Item webui\dist\* "$pkg\webui" -Recurse
           Copy-Item README.md, LICENSE $pkg
           Compress-Archive -Path $pkg -DestinationPath "dist\pr-desk-rs-${{ matrix.name }}.zip"
 
@@ -99,6 +134,7 @@ jobs:
           mkdir -p dist/pr-desk-rs/bin
           cp target/${{ matrix.target }}/release/pr-desk-rs dist/pr-desk-rs/
           cp bin/ocr dist/pr-desk-rs/bin/
+          cp -R webui/dist dist/pr-desk-rs/webui
           cp README.md LICENSE dist/pr-desk-rs/
           tar -C dist -czf dist/pr-desk-rs-${{ matrix.name }}.tar.gz pr-desk-rs
 
@@ -115,16 +151,17 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download platform artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: pr-desk-rs-*
           path: dist
+          merge-multiple: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/**/*.zip
-            dist/**/*.tar.gz
+            dist/pr-desk-rs-*.zip
+            dist/pr-desk-rs-*.tar.gz
           generate_release_notes: true
