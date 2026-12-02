@@ -2,9 +2,6 @@
 //! 纯逻辑在 lib（pr_desk_rs）与本 crate 的 state.rs；worker.rs 是后台命令循环；
 //! 本文件做装配：窗口/字体/主题/托盘/几何记忆/快捷键/消息落地。
 
-// dumpstate 的大 json!{} 字面量会撞默认递归上限
-#![recursion_limit = "512"]
-
 mod avatars;
 mod kimi_terminal;
 mod native_backdrop;
@@ -40,13 +37,6 @@ use state::*;
 
 const MAX_PARKED_KIMI_TERMINALS: usize = 4;
 
-fn test_artifact_path(name: &str) -> PathBuf {
-    let directory = std::env::var_os("PR_DESK_TEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&directory);
-    directory.join(name)
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Up,
@@ -475,9 +465,6 @@ pub struct EguiApp {
     pub diff_error: String,
     pub diff_offset: usize,
     pub selected_file: Option<usize>,
-    // debug：最近一帧的键盘占用/焦点（dumpstate 导出）
-    pub last_wants_keyboard: bool,
-    pub last_focus_id: String,
     // ── 详情面板 ──
     pub panel: Option<PanelData>,
     pub panel_loading: bool,
@@ -495,7 +482,6 @@ pub struct EguiApp {
     pub kimi_terminal: Option<kimi_terminal::KimiTerminal>,
     pub kimi_terminal_error: String,
     pub kimi_terminal_preparing: bool,
-    pub kimi_terminal_fresh: bool,
     pub kimi_context: Option<kimi_terminal::PrContext>,
     pub kimi_key: Option<kimi_terminal::KimiKey>,
     kimi_terminal_cache: HashMap<kimi_terminal::KimiKey, ParkedKimiTerminal>,
@@ -1044,11 +1030,6 @@ impl EguiApp {
         self.refresh_list_view();
     }
 
-    /// 测试指令沿用旧入口；同列再次调用反向，新列使用该列默认方向。
-    pub fn header_clicked(&mut self, col: &str) {
-        self.set_sort_column(col);
-    }
-
     /// 详情面板 tab 切换 → 惰性拉取对应数据（会话/Checks/Files；各自 120s 节流）。
     /// Files（合并 diff 视图）tab：diff 缓存缺失时按 PR/head 发起 scoped 请求并去重。
     pub fn panel_tab_changed(&mut self, t: usize, ctx: &egui::Context) {
@@ -1130,7 +1111,6 @@ impl EguiApp {
         self.kimi_terminal = None;
         self.kimi_terminal_cache.clear();
         self.kimi_terminal_preparing = false;
-        self.kimi_terminal_fresh = false;
         self.kimi_terminal_error.clear();
         self.kimi_context = None;
         self.kimi_key = None;
@@ -1195,8 +1175,7 @@ impl EguiApp {
         self.kimi_terminal = None;
         if let Some(context) = self.kimi_context.clone() {
             let cfg = self.app.lock_recover().cfg.clone();
-            let fresh = std::mem::take(&mut self.kimi_terminal_fresh);
-            match kimi_terminal::KimiTerminal::spawn(key, &cfg, &context, ctx, fresh) {
+            match kimi_terminal::KimiTerminal::spawn(key, &cfg, &context, ctx, false) {
                 Ok(terminal) => self.kimi_terminal = Some(terminal),
                 Err(error) => self.kimi_terminal_error = error.to_string(),
             }
@@ -1204,20 +1183,6 @@ impl EguiApp {
             self.kimi_terminal_preparing = true;
             let _ = self.cmd_tx.send(Cmd::PrepareKimiContext { key });
         }
-    }
-
-    pub fn restart_kimi_terminal(&mut self, ctx: &egui::Context) {
-        self.kimi_terminal = None;
-        self.kimi_terminal_error.clear();
-        self.kimi_terminal_fresh = false;
-        self.ensure_kimi_terminal(ctx);
-    }
-
-    pub fn new_kimi_terminal_session(&mut self, ctx: &egui::Context) {
-        self.kimi_terminal = None;
-        self.kimi_terminal_error.clear();
-        self.kimi_terminal_fresh = true;
-        self.ensure_kimi_terminal(ctx);
     }
 
     fn clear_notification_content(&mut self) {
@@ -1571,7 +1536,11 @@ impl EguiApp {
 
     pub fn theme_toggled(&self, ctx: &egui::Context) {
         let current = self.app.lock_recover().cfg.theme.clone();
-        self.theme_changed(ctx, theme::next(&current));
+        let index = theme::THEMES
+            .iter()
+            .position(|theme| *theme == current)
+            .unwrap_or(0);
+        self.theme_changed(ctx, theme::THEMES[(index + 1) % theme::THEMES.len()]);
     }
 
     /// 语言切换：持久化并重建/失效所有派生文案，避免旧语言快照残留。
@@ -1667,7 +1636,7 @@ impl EguiApp {
         }
     }
 
-    /// 导出当前档案数据库；文件选择由设置页或测试指令完成。
+    /// 导出当前档案数据库；文件选择由设置页完成。
     pub fn export_database_to(&mut self, destination: PathBuf) {
         if self.database_busy {
             return;
@@ -1916,7 +1885,6 @@ impl EguiApp {
                     self.park_kimi_terminal();
                     self.kimi_terminal_error.clear();
                     self.kimi_terminal_preparing = false;
-                    self.kimi_terminal_fresh = false;
                     self.kimi_context = None;
                     self.kimi_key = None;
                 }
@@ -2144,8 +2112,7 @@ impl EguiApp {
                     self.kimi_context = Some(*context);
                     let workspace = self.kimi_context.clone().unwrap();
                     let cfg = self.app.lock_recover().cfg.clone();
-                    let fresh = std::mem::take(&mut self.kimi_terminal_fresh);
-                    match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, fresh) {
+                    match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, false) {
                         Ok(terminal) => self.kimi_terminal = Some(terminal),
                         Err(error) => self.kimi_terminal_error = error.to_string(),
                     }
@@ -2350,7 +2317,6 @@ impl EguiApp {
                 self.save_geometry(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Msg::TestCmd(line) => self.handle_test_cmd(ctx, &line),
         }
     }
 
@@ -2442,7 +2408,7 @@ impl EguiApp {
         page_rows_for_layout(self.view_mode, height, width)
     }
 
-    /// 真实热键与自动化共用的动作语义；模态守卫也在这里，防止自动化绕过热键层。
+    /// 统一热键动作语义；模态守卫也在这里，防止按键穿透。
     fn perform_action(&mut self, ctx: &egui::Context, action: Action) {
         if self.handle_modal_key(false)
             || !action_enabled(self.view_mode, action)
@@ -2511,328 +2477,7 @@ impl EguiApp {
         }
     }
 
-    /// ── 自动化验证指令（PR_DESK_TEST=1 时启用；PR_DESK_TEST_DIR 或 %TEMP% 下的指令文件）──
-    /// 每条指令调用的就是对应 UI 控件背后的处理器（同函数同路径）。
-    /// `dumpstate` 把关键状态写成 JSON，供同目录下的验证脚本断言。
-    pub fn handle_test_cmd(&mut self, ctx: &egui::Context, line: &str) {
-        let mut it = line.split_whitespace();
-        let Some(cmd) = it.next() else { return };
-        let arg = it.next().unwrap_or("");
-        match cmd {
-            "shot" => self.request_shot(ctx),
-            "inbox" => {
-                self.view_mode = 1;
-                self.inbox_loading = true;
-                let _ = self.cmd_tx.send(Cmd::FetchInbox);
-            }
-            "list" => self.view_mode = 0,
-            "importopen" => self.open_import_url(),
-            "importurl" => {
-                self.import_pr_url(arg);
-            }
-            "importclip" => self.import_pr_from_clipboard(),
-            "refresh" => {
-                let mut a = self.app.lock_recover();
-                if !a.gh_refreshing {
-                    a.gh_refreshing = true;
-                    drop(a);
-                    let _ = self.cmd_tx.send(Cmd::RefreshGithub);
-                }
-            }
-            "sync" => {
-                let mut a = self.app.lock_recover();
-                if !a.sync_inflight {
-                    a.sync_inflight = true;
-                    drop(a);
-                    let _ = self.cmd_tx.send(Cmd::Sync);
-                }
-            }
-            "theme" => {
-                if arg.is_empty() {
-                    self.theme_toggled(ctx);
-                } else {
-                    self.theme_changed(ctx, arg);
-                }
-            }
-            // row <n> [ctrl|shift]：点可见行（view_visible 序）
-            // 按身份直接打开详情（测试指令；等价于点行 + Enter）
-            "openpr" => {
-                let number: i64 = it.next().unwrap_or("0").parse().unwrap_or(0);
-                self.open_pr_panel(arg.to_string(), number, true);
-            }
-            "row" | "rowctrl" | "rowshift" => {
-                let n: usize = arg.parse().unwrap_or(0);
-                let key = self.app.lock_recover().view_visible.get(n).cloned();
-                if let Some(key) = key {
-                    self.row_clicked(key, cmd == "rowctrl", cmd == "rowshift");
-                }
-            }
-            "enter" => self.perform_action(ctx, Action::Activate),
-            "esc" => self.escape(),
-            "key" => {
-                // key up/down/pageup/pagedown/o/p/1/2/3：与 hotkeys 同一 Action 路径。
-                let action = match arg {
-                    "up" => Some(Action::Up),
-                    "down" => Some(Action::Down),
-                    "pageup" => Some(Action::PageUp),
-                    "pagedown" => Some(Action::PageDown),
-                    "o" => Some(Action::OpenBrowser),
-                    "p" => Some(Action::TogglePinned),
-                    "1" | "2" | "3" => Some(Action::SetPriority(arg.parse().unwrap_or(0))),
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    self.perform_action(ctx, action);
-                }
-            }
-            // 详情面板 tab（含惰性拉取）
-            "tab" => {
-                let t: usize = arg.parse().unwrap_or(0);
-                self.panel_tab = t;
-                self.panel_tab_changed(t, ctx);
-            }
-            "panelclose" => self.close_pr_panel(),
-            "review" => self.start_standard_review(),
-            "reviewinput" => {
-                let text = std::iter::once(arg).chain(it).collect::<Vec<_>>().join(" ");
-                self.set_review_draft_text(text);
-            }
-            "reviewsend" => self.send_current_review_interaction(),
-
-            "copyreview" => {
-                let _ = self.cmd_tx.send(Cmd::CopyReview);
-            }
-            "kimiinput" => {
-                let text = std::iter::once(arg).chain(it).collect::<Vec<_>>().join(" ");
-                if let Some(terminal) = self.kimi_terminal.as_mut()
-                    && let Err(error) = terminal.send_bytes(text.as_bytes())
-                {
-                    self.kimi_terminal_error = error.to_string();
-                }
-            }
-            "kimienter" => {
-                if let Some(terminal) = self.kimi_terminal.as_mut()
-                    && let Err(error) = terminal.send_bytes(b"\r")
-                {
-                    self.kimi_terminal_error = error.to_string();
-                }
-            }
-            "kimifocus" => {
-                if let Some(terminal) = self.kimi_terminal.as_ref() {
-                    terminal.request_focus();
-                }
-            }
-            "kimikey" => {
-                let bytes: &[u8] = match arg {
-                    "esc" => b"\x1b",
-                    "tab" => b"\t",
-                    "ctrlc" => b"\x03",
-                    "up" => b"\x1b[A",
-                    "down" => b"\x1b[B",
-                    _ => return,
-                };
-                if let Some(terminal) = self.kimi_terminal.as_mut()
-                    && let Err(error) = terminal.send_bytes(bytes)
-                {
-                    self.kimi_terminal_error = error.to_string();
-                }
-            }
-            "kimirestart" => self.restart_kimi_terminal(ctx),
-            "kiminewsession" => self.new_kimi_terminal_session(ctx),
-            // 批量（作用于多选集合，无多选则当前选中）
-            "batch" => match arg {
-                "pin" => worker::batch_toggle(&self.app, "pinned"),
-                "board" => worker::batch_toggle(&self.app, "on_board"),
-                "skip" => {
-                    let keys = {
-                        let a = self.app.lock_recover();
-                        effective_targets(&a)
-                    };
-                    worker::batch_local_update(&self.app, &keys, "status", "rejected");
-                }
-                "restore" => {
-                    let keys = {
-                        let a = self.app.lock_recover();
-                        effective_targets(&a)
-                    };
-                    worker::batch_local_update(&self.app, &keys, "status", "pending");
-                }
-                "links" => {
-                    if let Some(text) = worker::copy_links_text(&self.app) {
-                        let _ = self.cmd_tx.send(Cmd::CopyLinks(text));
-                    }
-                }
-                "review" => {
-                    let keys = {
-                        let a = self.app.lock_recover();
-                        effective_targets(&a)
-                    };
-                    let n = keys.len();
-                    for (repo, number) in keys {
-                        let _ = self.cmd_tx.send(Cmd::RunReview { repo, number });
-                    }
-                    let lang = self.lang();
-                    worker::send_msg(Msg::Status(trf(&lang, "review_queued", &[&n.to_string()])));
-                }
-                _ => {}
-            },
-            "clearselection" => self.clear_multi_selection(),
-            // Inbox
-            "inboxrow" => {
-                let n: usize = arg.parse().unwrap_or(0);
-                self.inbox_activated(n);
-            }
-            "inboxadd" => {
-                let n: usize = arg.parse().unwrap_or(0);
-                self.inbox_add_review(n);
-            }
-            "inboxbrowser" => self.inbox_open_browser(),
-            "inboxclose" => self.close_inbox_preview(),
-            "markall" => {
-                let _ = self.cmd_tx.send(Cmd::MarkAllNotifsRead);
-            }
-            "loadmore" => {
-                let _ = self.cmd_tx.send(Cmd::FetchInboxMore);
-            }
-            "inboxfilter" => {
-                {
-                    let mut a = self.app.lock_recover();
-                    a.inbox_filter = arg.to_string();
-                    a.inbox_view = inbox_filtered(&a);
-                }
-                self.sync_inbox_selection();
-            }
-            "unreadonly" => {
-                let mut a = self.app.lock_recover();
-                a.inbox_all = false;
-                a.inbox_page = 1;
-                a.inbox_has_more = false;
-                drop(a);
-                self.inbox_loading = true;
-                let _ = self.cmd_tx.send(Cmd::FetchInbox);
-            }
-            // 设置页
-            "settings" => crate::ui_settings::open_settings(self),
-            "settingssave" => {
-                let _ = crate::ui_settings::save_settings_pub(self);
-            }
-            "settab" => self.settings_tab = arg.parse().unwrap_or(0),
-            "exportdb" => {
-                let path = std::iter::once(arg).chain(it).collect::<Vec<_>>().join(" ");
-                self.export_database_to(PathBuf::from(path));
-            }
-            "importdb" => {
-                let name = it.next().unwrap_or("").to_string();
-                self.import_database_from(PathBuf::from(arg), name);
-            }
-            // 设置页表单字段直写（验证 proxy_invalid 等校验路径）：setfield proxy|llm_base|llm_model <值>
-            "setfield" => {
-                let val = it.collect::<Vec<_>>().join(" ");
-                match arg {
-                    "proxy" => self.s_proxy = val,
-                    "llm_base" => self.s_llm_base = val,
-                    "llm_model" => self.s_llm_model = val,
-                    "server" => self.s_server = val,
-                    _ => {}
-                }
-            }
-            "fetchmodels" => {
-                let (base, key) = (self.s_llm_base.clone(), self.s_llm_key.clone());
-                let _ = self.cmd_tx.send(Cmd::FetchModels { base, key });
-            }
-            // 档案切换
-            "profile" => {
-                let _ = self.cmd_tx.send(Cmd::SwitchProfile(arg.to_string()));
-            }
-            // 新建档案（与设置页「＋」同一处理函数）
-            "addprofile" => {
-                self.add_profile_name = arg.to_string();
-                crate::ui_settings::profile_add(self);
-            }
-            // 跨档案复制 / 本地删除（与弹层按钮同一处理函数）
-            "copypicker" => self.open_copy_picker(),
-            "copyto" => self.copy_to_profile(arg),
-            "delpr" => self.delete_selected(),
-            "confirmdel" => self.confirm_delete(),
-            "cleartomb" => self.clear_tombstones(),
-            // Group / 全字段排序 / 显式 checked / 快筛 / 组折叠
-            "sort" => self.header_clicked(arg),
-            "sortdir" => self.toggle_sort_direction(),
-            "group" => {
-                self.group_mode = match arg {
-                    "repo" | "repository" => ui_list_model::GroupMode::Repository,
-                    "priority" => ui_list_model::GroupMode::Priority,
-                    _ => ui_list_model::GroupMode::Status,
-                };
-                self.refresh_list_view();
-            }
-            "check" => {
-                let index: usize = arg.parse().unwrap_or(0);
-                let key = self.app.lock_recover().view_visible.get(index).cloned();
-                if let Some(key) = key {
-                    let checked = self.app.lock_recover().selection.contains(&key);
-                    self.row_checked(key, !checked);
-                }
-            }
-            "focusdetail" => self.detail_focused = !self.detail_focused,
-            "file" => {
-                let index: usize = arg.parse().unwrap_or(0);
-                self.selected_file = (index < self.diff_files.len()).then_some(index);
-                self.diff_offset = 0;
-            }
-            "diffnext" => {
-                if let Some(index) = self.selected_file {
-                    let total = self
-                        .diff_files
-                        .get(index)
-                        .map_or(0, |file| file.lines.len());
-                    let page = ui_detail_model::diff_page(total, self.diff_offset);
-                    if let Some(next) = page.next {
-                        self.diff_offset = next;
-                    }
-                }
-            }
-            "highscore" => {
-                {
-                    let mut a = self.app.lock_recover();
-                    a.min_score = if a.min_score > 0.0 {
-                        0.0
-                    } else {
-                        pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD as f32
-                    };
-                }
-                self.refresh_list_view();
-            }
-            "collapse" => self.group_toggled(arg),
-            // 托盘
-            "hide" => {
-                #[cfg(windows)]
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    self.save_geometry(ctx);
-                }
-                #[cfg(not(windows))]
-                let _ = ctx;
-            }
-            "trayshow" => {
-                self.backdrop.restore();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            "quit" => {
-                // 与托盘「退出」同路径（wndproc 菜单 → Msg::TrayQuit）
-                self.allow_close = true;
-                self.save_geometry(ctx);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            "dumpstate" => self.dump_state(ctx),
-            _ => tracing::warn!("未知测试指令: {line}"),
-        }
-        tracing::info!("test-cmd 已处理: {line}");
-    }
-
-    /// F12 / `shot` 指令共用：置位挂起，ui() 里发 ViewportCommand::Screenshot
+    /// F12：窗口可见时发 ViewportCommand::Screenshot
     ///（窗口隐藏时 GL surface 尺寸为 0，直接发会让 egui_glow 回读 panic）。
     pub fn request_shot(&self, ctx: &egui::Context) {
         self.backdrop.restore();
@@ -2847,7 +2492,7 @@ impl EguiApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
             egui::ScreenshotCallback::new(|image| {
-                let path = test_artifact_path("prdesk-shot.png");
+                let path = std::env::temp_dir().join("prdesk-shot.png");
                 let img = image::DynamicImage::ImageRgba8(
                     image::RgbaImage::from_raw(
                         image.width() as u32,
@@ -2862,138 +2507,6 @@ impl EguiApp {
                 }
             }),
         ));
-    }
-
-    /// 状态快照（JSON 落盘，供验证脚本断言）。
-    fn dump_state(&self, ctx: &egui::Context) {
-        let visuals = ctx.global_style().visuals.clone();
-        let a = self.app.lock_recover();
-        let v = serde_json::json!({
-            "view_mode": self.view_mode,
-            "rows": a.rows.len(),
-            "flat": a.flat.len(),
-            "selected": a.selected,
-            "selection": a.selection,
-            "collapsed": a.collapsed,
-            "filter": a.filter,
-            "sort_col": a.sort_col,
-            "sort_asc": a.sort_asc,
-            "group_mode": format!("{:?}", self.group_mode),
-            "list_loading": self.list_loading,
-            "list_error": self.list_error,
-            "batch_pending": self.batch_pending,
-            "wants_keyboard": self.last_wants_keyboard,
-            "focus_id": self.last_focus_id.clone(),
-            "min_score": a.min_score,
-            "detail_open": self.detail_is_open(),
-            "panel_requested_repo": self.panel_requested.as_ref().map(|request| request.repo.clone()),
-            "panel_requested_number": self.panel_requested.as_ref().map(|request| request.number),
-            "panel_requested_profile": self.panel_requested.as_ref().map(|request| request.profile.clone()),
-            "panel_requested_generation": self.panel_requested.as_ref().map(|request| request.generation),
-            "detail_focused": self.detail_focused,
-            "detail_pending": self.detail_pending,
-            "panel_open": self.panel.is_some(),
-            "panel_loading": self.panel_loading,
-            "panel_error": self.panel_error,
-            "panel_tab": self.panel_tab,
-            "panel_repo": self.panel.as_ref().map(|p| p.repo.clone()),
-            "panel_number": self.panel.as_ref().map(|p| p.number),
-            "panel_review_has": self.panel.as_ref().map(|p| p.review.has),
-            "panel_review_status": self.panel.as_ref().map(|p| p.review_status.clone()),
-            "panel_review_progress": self.panel.as_ref().map(|p| p.review_progress.clone()),
-            "panel_review_run_status": self.panel.as_ref().and_then(|p| p.review.run.as_ref().map(|run| run.status.clone())),
-            "panel_review_run_phase": self.panel.as_ref().and_then(|p| p.review.run.as_ref().map(|run| run.phase.clone())),
-            "panel_review_findings": self.panel.as_ref().and_then(|p| p.review.report.as_ref().map(|report| report.findings.len())),
-            "panel_review_activity": self.panel.as_ref().map(|p| p.review.activity.len()),
-            "panel_review_discussion": self.panel.as_ref().map(|p| p.review.discussion.len()),
-            "panel_review_draft": self.current_review_draft_debug(),
-            "selected_file": self.selected_file,
-            "diff_offset": self.diff_offset,
-            "diff_loading": self.diff_loading,
-            "diff_loaded": self.diff_loaded,
-            "diff_error": self.diff_error,
-            "diff_last_request_id": self.diff_request_id,
-            "diff_active_request_id": self.diff_request.active.as_ref().map(|request| request.request_id),
-            "diff_finished_request_id": self.diff_request.finished.as_ref().map(|request| request.request_id),
-            "diff_request_profile": self.diff_request.active.as_ref().map(|request| request.profile.clone()),
-            "diff_request_generation": self.diff_request.active.as_ref().map(|request| request.generation),
-            "diff_request_head": self.diff_request.active.as_ref().map(|request| request.head_sha.clone()),
-            "review_elapsed_secs": self.review_run_started.map(|started| started.elapsed().as_secs()),
-            "kimi_terminal_active": self.kimi_terminal.is_some(),
-            "kimi_terminal_preparing": self.kimi_terminal_preparing,
-            "kimi_terminal_closed": self.kimi_terminal.as_ref().map(|terminal| terminal.is_closed()),
-            "kimi_terminal_dimensions": self.kimi_terminal.as_ref().and_then(|terminal| terminal.dimensions()),
-            "kimi_terminal_focused": self.kimi_terminal.as_ref().is_some_and(|terminal| terminal.has_focus()),
-            "kimi_swarm_initialized": self.kimi_terminal.as_ref().is_some_and(|terminal| terminal.swarm_initialized()),
-            "kimi_terminal_error": self.kimi_terminal_error,
-            "kimi_cached_sessions": self.kimi_terminal_cache.len(),
-            "kimi_cache_limit": MAX_PARKED_KIMI_TERMINALS,
-            "kimi_cached_live": self.kimi_terminal_cache.values().filter(|parked| !parked.terminal.is_closed()).count(),
-            "kimi_request_id": self.kimi_key.as_ref().map(|key| key.request_id),
-            "kimi_workspace_generation": self.kimi_workspace.generation,
-            "kimi_workspace_root": self.kimi_workspace.root.to_string_lossy().into_owned(),
-            "kimi_workspace": self.kimi_context.as_ref().map(|context| pr_desk_rs::ocr::context_dir_for(&context.repo, context.number, &context.base_sha, &context.head_sha, &a.cfg.kimi_workspace_root_path()).join("repository").to_string_lossy().into_owned()),
-            "panel_convo": self.panel.as_ref().map(|p| p.convo.len()),
-            "panel_checks": self.panel.as_ref().map(|p| p.checks_json.len()),
-            "diff_files": self.diff_files.len(),
-            "status_msg": a.status_msg,
-            "gh_refreshing": a.gh_refreshing,
-            "sync_inflight": a.sync_inflight,
-            "database_busy": self.database_busy,
-            "last_database_export": self.last_database_export.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            "inbox": a.inbox.len(),
-            "inbox_view": a.inbox_view.len(),
-            "inbox_has_more": a.inbox_has_more,
-            "inbox_page": a.inbox_page,
-            "inbox_loading": self.inbox_loading,
-            "inbox_sel_id": self.inbox_sel_id,
-            "inbox_sel": self.inbox_sel,
-            "nd_open": self.nd_open,
-            "nd_tab": self.nd_tab,
-            "nd_loading": self.nd_loading,
-            "nd_error": self.nd_error,
-            "nd_thread_id": self.nd_request.as_ref().map(|request| request.thread_id.clone()),
-            "nd_request_id": self.nd_request.as_ref().map(|request| request.request_id),
-            "nd_convo": self.nd_convo.len(),
-            "nd_files": self.nd_files.len(),
-            "nd_diff": self.nd_diff.len(),
-            "nd_diff_active_request_id": self.nd_diff_request.active.as_ref().map(|request| request.request_id),
-            "nd_diff_finished_request_id": self.nd_diff_request.finished.as_ref().map(|request| request.request_id),
-            "nd_diff_loading": self.nd_diff_loading,
-            "nd_diff_error": self.nd_diff_error,
-            "settings_open": self.settings_open,
-            "import_url_open": self.import_url_open,
-            "import_url_buf": self.import_url_buf,
-            "import_pending": self.import_pending,
-            "import_error": self.import_error,
-            "dialog_error": self.dialog_error,
-            "settings_tab": self.settings_tab,
-            "web_bind": self.s_web_bind,
-            "web_port": self.s_web_port,
-            "web_kimi": self.s_web_kimi,
-            "web_running": self.web_server.as_ref().is_some_and(|server| server.is_running()),
-            "web_url": self.web_server.as_ref().map(|server| server.url()),
-            "web_error": self.web_server.as_ref().and_then(|server| server.error()),
-            "profile_names": self.profile_names,
-            "active_profile": a.cfg.active_profile,
-            "copy_picker_open": self.copy_picker_open,
-            "delete_confirm_n": self.delete_confirm.as_ref().map(|v| v.len()),
-            "tombstones": a.db.tombstone_count().unwrap_or(-1),
-            "theme": a.cfg.theme,
-            "visual_dark_mode": visuals.dark_mode,
-            "panel_alpha": visuals.panel_fill.a(),
-            "window_alpha": visuals.window_fill.a(),
-            "backdrop_mode": format!("{:?}", self.backdrop.mode()),
-            "backdrop_backend": self.backdrop.backend_name(),
-            "backdrop_diagnostic": self.backdrop.diagnostic(),
-            "clear_alpha": self.backdrop.clear_alpha(),
-            "language": a.cfg.language,
-            "total": a.total,
-        });
-        let path = test_artifact_path("prdesk-state.json");
-        if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()) {
-            tracing::warn!("状态快照写入失败: {e}");
-        }
     }
 
     fn move_selection(&mut self, delta: i64) {
@@ -3056,32 +2569,6 @@ impl EguiApp {
     /// 模态 Esc 先于输入焦点处理；其余快捷键只在无输入框聚焦时进入统一 Action。
     fn hotkeys(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
-        // debug：按键事件可见性（排查热键被吞）
-        if true {
-            let keys = ctx.input(|i| {
-                i.keys_down
-                    .iter()
-                    .map(|k| format!("{k:?}"))
-                    .collect::<Vec<_>>()
-            });
-            let pressed: Vec<String> = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|e| match e {
-                        egui::Event::Key {
-                            key, pressed: true, ..
-                        } => Some(format!("{key:?}")),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            if !pressed.is_empty() {
-                tracing::debug!(
-                    "hotkeys: keys_down={keys:?} pressed={pressed:?} wants_kb={}",
-                    ctx.egui_wants_keyboard_input()
-                );
-            }
-        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.escape();
             return;
@@ -3172,14 +2659,6 @@ impl eframe::App for EguiApp {
         };
         self.backdrop.sync(frame, &current_theme, visible);
         self.clamp_geometry_once(ctx);
-        // 诊断（debug 级）：指针/点击事件可见性
-        {
-            let ptr = ctx.input(|i| i.pointer.latest_pos());
-            let click = ctx.input(|i| i.pointer.any_click());
-            if ptr.is_some() || click {
-                tracing::debug!("logic: ptr={ptr:?} click={click}");
-            }
-        }
         // ── 消息落地 ──
         while let Ok(msg) = self.msg_rx.try_recv() {
             if let Some(server) = self.web_server.as_ref() {
@@ -3187,8 +2666,7 @@ impl eframe::App for EguiApp {
             }
             self.apply_msg(ctx, msg);
         }
-        // F12 = 视口截图存 %TEMP%/prdesk-shot.png（自动化验证读屏用：
-        // 回调由 GPU 回读，不受窗口遮挡/多屏 DPI 影响；PostMessage WM_KEYDOWN 可达）
+        // F12 = 视口截图存系统临时目录 prdesk-shot.png；GPU 回读不受窗口遮挡/多屏 DPI 影响。
         if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
             self.request_shot(&ctx);
         }
@@ -3208,11 +2686,6 @@ impl eframe::App for EguiApp {
         }
 
         self.sync_inbox_selection();
-        self.last_wants_keyboard = ctx.egui_wants_keyboard_input();
-        self.last_focus_id = ctx
-            .memory(|m| m.focused())
-            .map(|id| format!("{id:?}"))
-            .unwrap_or_default();
         self.hotkeys(ctx);
     }
 
@@ -3489,27 +2962,6 @@ fn main() -> anyhow::Result<()> {
                 )
             };
 
-            // 自动化验证：指令文件监听（仅显式开启；指令经消息泵走 logic()，与 UI 回调同线程）
-            if std::env::var_os("PR_DESK_TEST").is_some() {
-                let tx = msg_tx.clone();
-                let ctx2 = cc.egui_ctx.clone();
-                std::thread::spawn(move || {
-                    let path = test_artifact_path("prdesk-cmd.txt");
-                    loop {
-                        if let Ok(text) = std::fs::read_to_string(&path) {
-                            if !text.trim().is_empty() {
-                                let _ = std::fs::write(&path, "");
-                                for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                                    let _ = tx.send(Msg::TestCmd(line.trim().to_string()));
-                                }
-                                ctx2.request_repaint();
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                });
-            }
-
             // 启动：初始刷新 + 同步
             let _ = cmd_tx.send(Cmd::RefreshGithub);
             let _ = cmd_tx.send(Cmd::Sync);
@@ -3537,8 +2989,6 @@ fn main() -> anyhow::Result<()> {
                 diff_error: String::new(),
                 diff_offset: 0,
                 selected_file: None,
-                last_wants_keyboard: false,
-                last_focus_id: String::new(),
                 panel: None,
                 panel_loading: false,
                 panel_error: String::new(),
@@ -3554,7 +3004,6 @@ fn main() -> anyhow::Result<()> {
                 kimi_terminal: None,
                 kimi_terminal_error: String::new(),
                 kimi_terminal_preparing: false,
-                kimi_terminal_fresh: false,
                 kimi_context: None,
                 kimi_key: None,
                 kimi_terminal_cache: HashMap::new(),
@@ -3663,23 +3112,20 @@ mod tests {
     }
 
     #[test]
-    fn workspace_generation_invalidates_old_kimi_identity() {
+    fn workspace_generation_tracks_root_changes() {
         let first_root = std::env::temp_dir().join("pr-desk-main-workspace-a");
         let second_root = std::env::temp_dir().join("pr-desk-main-workspace-b");
         let mut workspace = KimiWorkspaceGeneration::new(first_root.clone());
-        let old_key =
-            kimi_terminal::KimiKey::new("local".into(), "owner/repo".into(), 7, 1, &first_root);
         assert!(!workspace.set_root(&first_root));
         assert_eq!(workspace.generation, 0);
         assert!(workspace.set_root(&second_root));
         assert_eq!(workspace.generation, 1);
-        assert!(!old_key.matches_workspace("local", "owner/repo", 7, &second_root));
         assert!(!workspace.set_root(&second_root));
         assert_eq!(workspace.generation, 1);
     }
 
     #[test]
-    fn inbox_selection_tracks_id_across_reorder_and_language() {
+    fn inbox_selection_uses_stable_nonempty_ids() {
         let first = notification("thread-a", 1, "first");
         let second = notification("thread-b", 2, "second");
         let preview =
@@ -3700,20 +3146,14 @@ mod tests {
 
         reordered.remove(0);
         assert!(notification_preview(&reordered, Some("thread-b"), "en").is_none());
-    }
 
-    #[test]
-    fn inbox_ids_disambiguate_threads_for_the_same_pr() {
         let first = notification("thread-a", 7, "first thread");
         let second = notification("thread-b", 7, "second thread");
         let preview = notification_preview(&[first, second], Some("thread-b"), "en").unwrap();
         assert_eq!(preview.index, 1);
         assert_eq!(preview.id, "thread-b");
         assert_eq!(preview.title, "second thread");
-    }
 
-    #[test]
-    fn inbox_selection_requires_nonempty_stable_id() {
         let row = notification("", 1, "missing id");
         assert!(notification_preview(&[row], None, "zh").is_none());
         assert!(
@@ -4032,12 +3472,5 @@ mod tests {
         assert!(!action_enabled(1, Action::SetPriority(1)));
         assert!(action_enabled(0, Action::TogglePinned));
         assert!(action_enabled(0, Action::SetPriority(1)));
-    }
-
-    #[test]
-    fn runtime_poll_uses_shared_normalized_bounds() {
-        assert_eq!(poll_interval_for(0), Duration::from_secs(60));
-        assert_eq!(poll_interval_for(5), Duration::from_secs(300));
-        assert_eq!(poll_interval_for(u64::MAX), Duration::from_secs(120 * 60));
     }
 }

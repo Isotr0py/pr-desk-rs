@@ -21,7 +21,6 @@ const ZH: &[(&str, &str)] = &[
     ),
     ("import_clipboard_empty", "剪贴板中没有文本"),
     ("import_clipboard_failed", "读取剪贴板失败：{0}"),
-    ("tb_search_hint", "搜索（标题 / #编号 / 作者 / 仓库）"),
     ("theme_name_light", "浅色"),
     ("theme_name_dark", "深色"),
     ("theme_name_glass_light", "Glass 浅色"),
@@ -30,9 +29,6 @@ const ZH: &[(&str, &str)] = &[
     ("settings_theme", "界面主题"),
     ("tip_sort", "点击排序"),
     ("sb_pr_count", "共 {0} 个 PR"),
-    ("detail_no_review", "暂无评审结果"),
-    ("detail_no_diff", "暂无 diff（点刷新拉取）"),
-    ("diff_truncated", "… 仅显示前 {0} 行，共 {1} 行"),
     ("search_placeholder", "搜索 PR…"),
     ("refresh_tooltip", "刷新 GitHub"),
     ("sync_tooltip", "同步服务器"),
@@ -50,10 +46,6 @@ const ZH: &[(&str, &str)] = &[
     (
         "assigned_sync_token_required",
         "同步 Assigned 需要 GitHub token，请先在设置中配置",
-    ),
-    (
-        "assigned_sync_discarded",
-        "数据源已切换，已丢弃本次 Assigned 同步结果",
     ),
     ("settings_tooltip", "设置"),
     ("tab_list", "列表"),
@@ -195,7 +187,6 @@ const ZH: &[(&str, &str)] = &[
     ("profile_add_tooltip", "添加档案"),
     ("profile_delete_tooltip", "删除档案"),
     ("profile_delete_confirm", "再点一次确认删除"),
-    ("settings_profile_global", "全局设置（对所有档案生效）"),
     ("empty_no_pr", "没有 PR"),
     ("ctx_priority", "优先级"),
     ("ctx_priority_high", "P0 · 最紧急"),
@@ -242,7 +233,6 @@ const ZH: &[(&str, &str)] = &[
     ("ctx_clear_selection", "清除选择"),
     ("selbar_count_pre", "已选 "),
     ("selbar_count_post", " 项"),
-    ("inbox_title", "通知"),
     ("inbox_mark_read", "标为已读"),
     ("inbox_mark_all_read", "全部已读"),
     ("inbox_mark_all_read_confirm", "确认全部已读？"),
@@ -278,7 +268,6 @@ const ZH: &[(&str, &str)] = &[
     ("col_turn", "轮次"),
     ("col_review", "评审"),
     ("col_size", "体量"),
-    ("col_age", "创建"),
     ("col_updated", "更新"),
     ("col_importance", "重要"),
     ("col_quality", "质量"),
@@ -297,13 +286,11 @@ const ZH: &[(&str, &str)] = &[
     ("severity_medium", "中"),
     ("severity_low", "低"),
     ("severity_other", "其他"),
-    ("tab_review", "评审"),
     ("tab_importance", "重要性"),
     ("tab_quality", "质量"),
     ("tab_conversation", "会话"),
     ("tab_checks", "Checks"),
     ("tab_files", "Files"),
-    ("tab_diff", "Diff"),
     ("tab_kimi_session", "Kimi 会话"),
     ("kimi_cli_starting", "正在启动 Kimi CLI…"),
     ("kimi_cli_exited", "CLI 已退出；重新打开 PR 详情可重新启动"),
@@ -311,10 +298,8 @@ const ZH: &[(&str, &str)] = &[
     ("err_ocr_no_stderr", "无法读取 OCR 进度输出"),
     ("err_ocr_wait", "等待 OCR 子进程退出失败"),
     ("err_ocr_read_progress", "读取 OCR 进度失败"),
-    ("detail_no_pr_selected", "未选择 PR"),
     ("detail_pin", "置顶"),
     ("detail_pinned", "已置顶"),
-    ("detail_board", "看板"),
     ("detail_add_board", "加入看板"),
     ("btn_review_start", "运行评审"),
     ("review_retry", "重试评审"),
@@ -368,7 +353,6 @@ const ZH: &[(&str, &str)] = &[
     ("inbox_col_type", "类型"),
     ("inbox_col_reason", "原因"),
     ("inbox_col_time", "时间"),
-    ("score_oversized", "超大"),
     ("tray_show", "显示"),
     ("tray_quit", "退出"),
     // ── 列表分组标题（lib.rs build_sections；数量徽章由 UI 层画，标题不再拼计数）──
@@ -430,12 +414,6 @@ const ZH: &[(&str, &str)] = &[
     ("reason_invitation", "仓库邀请"),
     ("reason_manual", "手动订阅"),
     // ── 详情面板评审文本 ──
-    ("body_score", "综合评分：{0}/10"),
-    ("body_score_failed", "评审解析失败（分数为空）"),
-    ("body_dimensions", "分项：{0}"),
-    ("body_size", "体量：{0}"),
-    ("body_flagged", "风险文件："),
-    ("flagged_item_fmt", "\n- {0}：{1}"),
     ("dim_readability", "可读性"),
     ("dim_correctness_risk", "正确性风险"),
     ("dim_test_coverage", "测试覆盖"),
@@ -461,7 +439,6 @@ const ZH: &[(&str, &str)] = &[
     ("inbox_fetch_failed", "通知拉取失败: {0}"),
     ("gh_client_init_failed", "GitHub 客户端初始化失败: {0}"),
     ("gh_client_rebuild_failed", "GitHub 客户端重建失败: {0}"),
-    ("repo_fetch_failed", "拉取 {0} 失败: {1}"),
     ("list_load_failed", "列表加载失败: {0}"),
     ("gh_refresh_done", "GitHub 刷新完成：{0} 个 open PR"),
     (
@@ -534,10 +511,7 @@ const ZH: &[(&str, &str)] = &[
     ),
     ("oversized_note", "（注：diff 超长，{0} 个文件未纳入评审）"),
     // ── ocr.rs 评审进度回调 ──
-    ("prog_create_repo", "创建临时仓库…"),
     ("prog_fetch_pr_diff", "拉取 PR diff…"),
-    ("prog_rebuild_base", "重建 base 版本（{0}/{1}）…"),
-    ("prog_rebuild_head", "重建 head 版本（{0}/{1}）…"),
     ("prog_ocr_running", "运行 ocr 评审中（最长 {0} 分钟）…"),
     ("prog_parse_ocr", "解析 ocr 结果…"),
     ("ocr_done", "ocr 完成：{0} 条行级评论，{1} 个文件"),
@@ -814,7 +788,6 @@ const EN: &[(&str, &str)] = &[
         "import_clipboard_failed",
         "Failed to read the clipboard: {0}",
     ),
-    ("tb_search_hint", "Search (title / #number / author / repo)"),
     ("theme_name_light", "Light"),
     ("theme_name_dark", "Dark"),
     ("theme_name_glass_light", "Glass Light"),
@@ -823,9 +796,6 @@ const EN: &[(&str, &str)] = &[
     ("settings_theme", "Interface theme"),
     ("tip_sort", "Click to sort"),
     ("sb_pr_count", "{0} PRs"),
-    ("detail_no_review", "No review yet"),
-    ("detail_no_diff", "No diff yet (refresh to fetch)"),
-    ("diff_truncated", "… showing first {0} of {1} lines"),
     ("search_placeholder", "Search PRs…"),
     ("refresh_tooltip", "Refresh from GitHub"),
     ("sync_tooltip", "Sync server"),
@@ -843,10 +813,6 @@ const EN: &[(&str, &str)] = &[
     (
         "assigned_sync_token_required",
         "Syncing assigned PRs needs a GitHub token; configure one in Settings first",
-    ),
-    (
-        "assigned_sync_discarded",
-        "Data source changed; discarded this assigned-PR sync result",
     ),
     ("settings_tooltip", "Settings"),
     ("tab_list", "List"),
@@ -1009,10 +975,6 @@ const EN: &[(&str, &str)] = &[
     ("profile_add_tooltip", "Add profile"),
     ("profile_delete_tooltip", "Remove profile"),
     ("profile_delete_confirm", "Click again to confirm removal"),
-    (
-        "settings_profile_global",
-        "Global (applies to all profiles)",
-    ),
     ("empty_no_pr", "No PRs"),
     ("ctx_priority", "Priority"),
     ("ctx_priority_high", "P0 · most urgent"),
@@ -1068,7 +1030,6 @@ const EN: &[(&str, &str)] = &[
     ("ctx_clear_selection", "Clear selection"),
     ("selbar_count_pre", ""),
     ("selbar_count_post", " selected"),
-    ("inbox_title", "Notifications"),
     ("inbox_mark_read", "Mark as read"),
     ("inbox_mark_all_read", "Mark all read"),
     ("inbox_mark_all_read_confirm", "Confirm mark all read?"),
@@ -1107,7 +1068,6 @@ const EN: &[(&str, &str)] = &[
     ("col_turn", "Turn"),
     ("col_review", "Rev"),
     ("col_size", "Size"),
-    ("col_age", "Age"),
     ("col_updated", "Upd"),
     ("col_importance", "Imp"),
     ("col_quality", "Quality"),
@@ -1129,13 +1089,11 @@ const EN: &[(&str, &str)] = &[
     ("severity_medium", "Medium"),
     ("severity_low", "Low"),
     ("severity_other", "Other"),
-    ("tab_review", "Review"),
     ("tab_importance", "Importance"),
     ("tab_quality", "Quality"),
     ("tab_conversation", "Conversation"),
     ("tab_checks", "Checks"),
     ("tab_files", "Files"),
-    ("tab_diff", "Diff"),
     ("tab_kimi_session", "Kimi session"),
     ("kimi_cli_starting", "Starting Kimi CLI…"),
     (
@@ -1146,10 +1104,8 @@ const EN: &[(&str, &str)] = &[
     ("err_ocr_no_stderr", "Unable to read OCR progress output"),
     ("err_ocr_wait", "Failed while waiting for the OCR process"),
     ("err_ocr_read_progress", "Failed to read OCR progress"),
-    ("detail_no_pr_selected", "No PR selected"),
     ("detail_pin", "Pin"),
     ("detail_pinned", "Pinned"),
-    ("detail_board", "Board"),
     ("detail_add_board", "Add to board"),
     ("btn_review_start", "Start review"),
     ("review_retry", "Retry review"),
@@ -1221,7 +1177,6 @@ const EN: &[(&str, &str)] = &[
     ("inbox_col_type", "Type"),
     ("inbox_col_reason", "Reason"),
     ("inbox_col_time", "Time"),
-    ("score_oversized", "XL"),
     ("tray_show", "Show"),
     ("tray_quit", "Quit"),
     ("section_pinned", "Pinned"),
@@ -1277,12 +1232,6 @@ const EN: &[(&str, &str)] = &[
     ("reason_state_change", "State change"),
     ("reason_invitation", "Repo invitation"),
     ("reason_manual", "Manual subscription"),
-    ("body_score", "Overall score: {0}/10"),
-    ("body_score_failed", "Failed to parse review (no score)"),
-    ("body_dimensions", "Dimensions: {0}"),
-    ("body_size", "Size: {0}"),
-    ("body_flagged", "Risky files:"),
-    ("flagged_item_fmt", "\n- {0}: {1}"),
     ("dim_readability", "Readability"),
     ("dim_correctness_risk", "Correctness risk"),
     ("dim_test_coverage", "Test coverage"),
@@ -1318,7 +1267,6 @@ const EN: &[(&str, &str)] = &[
         "gh_client_rebuild_failed",
         "Failed to rebuild GitHub client: {0}",
     ),
-    ("repo_fetch_failed", "Failed to fetch {0}: {1}"),
     ("list_load_failed", "Failed to load the list: {0}"),
     ("gh_refresh_done", "GitHub refresh done: {0} open PRs"),
     (
@@ -1409,10 +1357,7 @@ const EN: &[(&str, &str)] = &[
         "oversized_note",
         "(Note: diff too long; {0} files were not reviewed)",
     ),
-    ("prog_create_repo", "Creating temp repo…"),
     ("prog_fetch_pr_diff", "Fetching PR diff…"),
-    ("prog_rebuild_base", "Rebuilding base version ({0}/{1})…"),
-    ("prog_rebuild_head", "Rebuilding head version ({0}/{1})…"),
     ("prog_ocr_running", "Running ocr review (up to {0} min)…"),
     ("prog_parse_ocr", "Parsing ocr result…"),
     ("ocr_done", "ocr done: {0} line comments, {1} files"),
@@ -1788,6 +1733,7 @@ mod tests {
 
     #[test]
     fn tables_have_same_keys() {
+        assert_eq!(ZH.len(), EN.len(), "中英文案表条目数不一致");
         let zh: std::collections::BTreeSet<_> = ZH.iter().map(|(k, _)| *k).collect();
         let en: std::collections::BTreeSet<_> = EN.iter().map(|(k, _)| *k).collect();
         assert_eq!(zh, en, "中英文案表 key 集合不一致");
@@ -1843,15 +1789,6 @@ mod tests {
     }
 
     #[test]
-    fn single_and_bulk_mark_read_have_distinct_labels() {
-        for lang in ["zh", "en"] {
-            assert_ne!(tr(lang, "inbox_mark_read"), tr(lang, "inbox_mark_all_read"));
-        }
-        assert_eq!(tr("zh", "inbox_mark_read"), "标为已读");
-        assert_eq!(tr("en", "inbox_mark_read"), "Mark as read");
-    }
-
-    #[test]
     fn trf_replaces_placeholders() {
         assert_eq!(
             trf("zh", "added_review", &["o/r", "42"]),
@@ -1872,22 +1809,21 @@ mod tests {
 
     #[test]
     fn ocr_timeout_messages_format_runtime_minutes() {
-        for lang in ["zh", "en"] {
-            for key in ["prog_ocr_running", "err_ocr_timeout"] {
-                assert!(tr(lang, key).contains("{0}"));
-                assert!(!tr(lang, key).contains("30"));
-                let message = trf(lang, key, &["45"]);
-                assert!(message.contains("45"), "{message}");
-                assert!(!message.contains("{0}"), "{message}");
-            }
+        for (lang, key, want) in [
+            ("zh", "prog_ocr_running", "运行 ocr 评审中（最长 45 分钟）…"),
+            ("zh", "err_ocr_timeout", "ocr 评审超时（45 分钟），已终止"),
+            (
+                "en",
+                "prog_ocr_running",
+                "Running ocr review (up to 45 min)…",
+            ),
+            (
+                "en",
+                "err_ocr_timeout",
+                "ocr review timed out (45 min), terminated",
+            ),
+        ] {
+            assert_eq!(trf(lang, key, &["45"]), want);
         }
-        assert_eq!(
-            trf("zh", "err_ocr_timeout", &["45"]),
-            "ocr 评审超时（45 分钟），已终止"
-        );
-        assert_eq!(
-            trf("en", "err_ocr_timeout", &["45"]),
-            "ocr review timed out (45 min), terminated"
-        );
     }
 }

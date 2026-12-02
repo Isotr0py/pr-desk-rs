@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { ApiClient, ApiError } from '../lib/api';
+import { deferred } from '../test/deferred';
 import { makeBootstrap, makeDetail, makeInbox, makeRichReview, makeRow } from '../test/fixtures';
 import { useWorkbench } from './useWorkbench';
 import { loadingView, readyView } from './viewState';
@@ -8,8 +9,6 @@ import type { InboxRow, NotificationPreview, ReviewInteractionRequest, ReviewMes
 class MockEventsSocket {
   static instances: MockEventsSocket[] = [];
   readonly url: string;
-  readyState = 0;
-  binaryType = 'blob';
   onopen: ((event: Event) => void) | null = null;
   onclose: ((event: CloseEvent) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
@@ -20,24 +19,11 @@ class MockEventsSocket {
     MockEventsSocket.instances.push(this);
   }
 
-  send() {}
-  close() {
-    this.readyState = 3;
-  }
+  close() {}
 
   message(event: ServerEvent) {
     this.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
   }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolver, rejecter) => {
-    resolve = resolver;
-    reject = rejecter;
-  });
-  return { promise, resolve, reject };
 }
 
 function clientWithRows(rows = [makeRow()]) {
@@ -517,8 +503,11 @@ describe('workbench review interactions', () => {
     let aDetail = makeDetail();
     const client = clientWithRows([makeRow(), makeRow({ repo: otherKey.repo, number: otherKey.number })]);
     vi.spyOn(client, 'pr').mockImplementation((key) => Promise.resolve(key.repo === otherKey.repo ? makeDetail({ repo: otherKey.repo, number: otherKey.number }) : aDetail));
-    const failure = deferred<Awaited<ReturnType<ApiClient['reviewInteraction']>>>();
-    vi.spyOn(client, 'reviewInteraction').mockReturnValue(failure.promise);
+    let rejectFailure!: (reason?: unknown) => void;
+    const failure = new Promise<Awaited<ReturnType<ApiClient['reviewInteraction']>>>((_resolve, reject) => {
+      rejectFailure = reject;
+    });
+    vi.spyOn(client, 'reviewInteraction').mockReturnValue(failure);
     const { result } = renderHook(() => useWorkbench(client));
     act(() => result.current.selectPr(key));
     await waitFor(() => expect(result.current.detail?.repo).toBe(key.repo));
@@ -528,7 +517,7 @@ describe('workbench review interactions', () => {
     await waitFor(() => expect(result.current.detail?.repo).toBe(otherKey.repo));
 
     await act(async () => {
-      failure.reject(new Error('A network failed'));
+      rejectFailure(new Error('A network failed'));
       expect(await sent).toBe(false);
     });
     expect(result.current.reviewError).toBeNull();

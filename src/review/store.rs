@@ -1349,8 +1349,8 @@ mod tests {
                 params![source_message.id],
             )
             .unwrap();
-        Db::copy_prs_to(&src, &dst, &[("o/r".into(), 7)]).unwrap();
-        Db::copy_prs_to(&src, &dst, &[("o/r".into(), 7)]).unwrap();
+        Db::copy_prs_to_scoped(&src, &dst, "", &[("o/r".into(), 7)]).unwrap();
+        Db::copy_prs_to_scoped(&src, &dst, "", &[("o/r".into(), 7)]).unwrap();
         assert!(load_run(&dst, &run.id).unwrap().is_some());
         assert_eq!(load_activity(&dst, &run.id).unwrap().len(), 1);
         let copied_messages = load_messages(&dst, "o/r", 7).unwrap();
@@ -1413,16 +1413,20 @@ mod tests {
             let db = Db::open(&path).unwrap();
             db.upsert_pr(&json!({"repo": "o/r", "number": 7, "head_sha": "head"}))
                 .unwrap();
-            db.upsert_local_review(&json!({
-                "repo": "o/r", "number": 7, "head_sha": "head",
-                "summary": "[partial] incomplete", "status": "partial",
-                "scoring_version": crate::reviewer::QUALITY_SCORING_VERSION,
-                "dimensions": {
-                    "readability": 9, "correctness_risk": 9,
-                    "test_coverage": 9, "security": 9,
-                },
-                "reviewed_at": "2026-01-01T00:00:00Z"
-            }))
+            db.upsert_local_review_scoped(
+                "",
+                0,
+                &json!({
+                    "repo": "o/r", "number": 7, "head_sha": "head",
+                    "summary": "[partial] incomplete", "status": "partial",
+                    "scoring_version": crate::reviewer::QUALITY_SCORING_VERSION,
+                    "dimensions": {
+                        "readability": 9, "correctness_risk": 9,
+                        "test_coverage": 9, "security": 9,
+                    },
+                    "reviewed_at": "2026-01-01T00:00:00Z"
+                }),
+            )
             .unwrap();
             db.conn
                 .execute_batch("ALTER TABLE reviews DROP COLUMN status; PRAGMA user_version=13;")
@@ -1485,10 +1489,10 @@ mod tests {
         assert_partial_projection(&db);
 
         let copied = Db::open_memory().unwrap();
-        Db::copy_prs_to(&db, &copied, &[("o/r".into(), 7)]).unwrap();
+        Db::copy_prs_to_scoped(&db, &copied, "", &[("o/r".into(), 7)]).unwrap();
         assert_partial_projection(&copied);
 
-        let pending = db.unpushed_reviews().unwrap();
+        let pending = db.unpushed_reviews_for_sync("").unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0]["status"], "partial");
         let synced = Db::open_memory().unwrap();

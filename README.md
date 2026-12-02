@@ -23,9 +23,10 @@ real, embedded Kimi CLI.
   and persistent follow-up feedback.
 - Embeds the full Kimi CLI, including plugins, MCP tools, slash commands and
   resumable sessions. Multiple PR sessions can stay open at once.
-- Gives each PR a persistent Git worktree with base/head history, the PR body
-  and diff. New commits do not force a session reset, and `git pull` follows the
-  current PR ref without downloading tags.
+- Gives each PR a lightweight bare context with base/head history, the PR body
+  and diff, backed by one shared bare mirror per remote repository. Updates fetch
+  only the current PR ref without a persistent worktree, duplicate pack files or
+  `git pull`, and new commits do not force a session reset.
 - Includes GitHub notifications, local/remote data-source profiles, database
   export, and database import as a copy in a new profile.
 - Supports Chinese and English, light/dark and Glass themes, font scaling and
@@ -42,12 +43,13 @@ cargo run --release
 
 # Build the browser client and a lower-memory desktop/server release
 # (CARGO_INCREMENTAL=0, -j2; requires Bash)
-scripts/build-release.sh
+bash scripts/build-release.sh --locked
 ```
 
-Windows is the primary desktop development target. CI tests and packages
-Windows x86_64 and macOS ARM64. A `v*` tag publishes both platform packages in
-one GitHub Release.
+Windows is the primary desktop development target. CI tests Windows x86_64,
+Linux x86_64 and macOS ARM64 on pull requests, main and tags. Main/tag pushes
+and manual workflow runs also package all three platforms; a `v*` tag publishes
+the three packages in one GitHub Release.
 
 Optional runtime tools:
 
@@ -190,12 +192,20 @@ read-only fallback, with legacy scores labelled separately.
 
 ## Testing
 
+Run `npm --prefix webui ci` in a fresh checkout or after frontend lockfile
+changes. For daily iteration:
+
 ```sh
-cargo test --all-targets
-cargo check --all-targets
-npm --prefix webui ci
+cargo test --lib --locked
 npm --prefix webui test
-npm --prefix webui run typecheck
+```
+
+Before finalizing a change, run the complete Rust target set and frontend
+production build (which includes TypeScript checking):
+
+```sh
+cargo test --all-targets --locked
+npm --prefix webui test
 npm --prefix webui run build
 ```
 
@@ -206,8 +216,7 @@ fixtures, review and sync logic, configuration, database migration and backup,
 deep Git history, shared mirror reuse, offline bare-context rebuilding,
 concurrent context creation, real terminal I/O, the authenticated Web API and
 React client behavior. Model orchestration tests use mocks; they do not certify a
-real provider or Desktop/Web visual behavior. Windows desktop verification
-scripts are in `scripts/`.
+real provider or Desktop/Web visual behavior.
 
 ## Third-party
 

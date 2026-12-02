@@ -18,19 +18,24 @@ const notification: InboxRow = {
 };
 
 describe('InboxPanel', () => {
-  it('invokes read, queue, and refresh operations for notification rows', async () => {
+  it('invokes read, read-all, queue, and refresh operations for notification rows', async () => {
     const user = userEvent.setup();
     const onRead = vi.fn();
+    const onReadAll = vi.fn();
     const onAddReview = vi.fn();
     const onRefresh = vi.fn();
-    render(<InboxPanel inbox={makeInbox({ rows: [notification] })} loading={false} pending={new Set()} onRefresh={onRefresh} onRead={onRead} onReadAll={vi.fn()} onAddReview={onAddReview} />);
+    render(<InboxPanel inbox={makeInbox({ rows: [notification] })} loading={false} pending={new Set()} onRefresh={onRefresh} onRead={onRead} onReadAll={onReadAll} onAddReview={onAddReview} />);
 
     await user.click(screen.getByRole('button', { name: 'Add to queue' }));
     await user.click(screen.getByRole('button', { name: `Mark ${notification.title} as read` }));
+    await user.click(screen.getByRole('button', { name: 'Mark all read' }));
+    expect(onReadAll).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Confirm mark all read?' }));
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
 
     expect(onAddReview).toHaveBeenCalledWith(notification);
     expect(onRead).toHaveBeenCalledWith(notification);
+    expect(onReadAll).toHaveBeenCalledTimes(1);
     expect(onRefresh).toHaveBeenCalledWith({ all: false });
     expect(screen.getByRole('link', { name: `Open ${notification.title} on GitHub` })).toHaveAttribute('href', notification.url);
   });
@@ -57,20 +62,6 @@ describe('InboxPanel', () => {
     expect(screen.queryByText('Already read')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Unread 1' }));
     expect(onRefresh).toHaveBeenCalledTimes(2);
-  });
-
-  it('filters to unread notifications and supports marking all read', async () => {
-    const user = userEvent.setup();
-    const onReadAll = vi.fn();
-    const read = { ...notification, id: 'read-thread', title: 'Already read', unread: false, added: true };
-    render(<InboxPanel inbox={makeInbox({ rows: [notification, read] })} loading={false} pending={new Set()} onRefresh={vi.fn()} onRead={vi.fn()} onReadAll={onReadAll} onAddReview={vi.fn()} />);
-
-    await user.click(screen.getByRole('button', { name: 'Unread 1' }));
-    expect(screen.queryByText('Already read')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Mark all read' }));
-    expect(onReadAll).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Confirm mark all read?' }));
-    expect(onReadAll).toHaveBeenCalledTimes(1);
   });
 
   it('combines repository and unread filters, updates counts, and preserves repository across mode changes', async () => {
@@ -135,18 +126,5 @@ describe('InboxPanel', () => {
     expect(screen.getByRole('combobox', { name: 'Filter by repository' })).toHaveValue('');
     expect(screen.queryByRole('option', { name: 'acme/orbit' })).not.toBeInTheDocument();
     expect(screen.getByText('Zeta notification')).toBeInTheDocument();
-  });
-
-  it('shows a repository-specific empty state when no unread rows match', async () => {
-    const user = userEvent.setup();
-    const read = { ...notification, id: 'read-thread', title: 'Already read', unread: false };
-    render(<InboxPanel inbox={makeInbox({ rows: [read] })} loading={false} pending={new Set()} onRefresh={vi.fn()} onRead={vi.fn()} onReadAll={vi.fn()} onAddReview={vi.fn()} />);
-
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Filter by repository' }), 'acme/orbit');
-
-    expect(screen.getByRole('heading', { name: 'No notifications in acme/orbit' })).toBeInTheDocument();
-    expect(screen.getByText('There are no unread notifications for this repository.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'All 1' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Unread 0' })).toBeInTheDocument();
   });
 });

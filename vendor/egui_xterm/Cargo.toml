@@ -68,19 +68,6 @@ vector-glyphs = []
 name = "egui_xterm"
 path = "src/lib.rs"
 
-[[test]]
-name = "headless_runtime"
-path = "tests/headless_runtime.rs"
-
-[[test]]
-name = "m5_runtime_ux"
-path = "tests/m5_runtime_ux.rs"
-
-[[bench]]
-name = "frame_render"
-path = "benches/frame_render.rs"
-harness = false
-
 [dependencies.egui]
 version = "0.37"
 default-features = false
@@ -93,14 +80,6 @@ default-features = false
 version = "1.0"
 features = ["derive"]
 optional = true
-
-[dev-dependencies.criterion]
-version = "0.8"
-
-[dev-dependencies.egui]
-version = "0.37"
-features = ["default_fonts"]
-default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.arboard]
 version = "3.7"

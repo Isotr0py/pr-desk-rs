@@ -245,21 +245,6 @@ impl EguiApp {
         }
     }
 
-    pub(crate) fn current_review_draft_debug(
-        &self,
-    ) -> (usize, Option<String>, Option<String>, usize) {
-        let Some(key) = self.review_draft_key() else {
-            return (0, None, None, 0);
-        };
-        let draft = self.review_ui.draft(&key);
-        (
-            draft.text.chars().count(),
-            draft.anchor.finding_id,
-            draft.anchor.hunk_id,
-            self.review_ui.drafts.len(),
-        )
-    }
-
     pub(crate) fn send_current_review_interaction(&mut self) {
         let Some(key) = self.review_draft_key() else {
             return;

@@ -13,7 +13,6 @@ eframe = { version = "0.37", default-features = false, features = [
 egui = "0.37"
 raw-window-handle = "0.6"
 fontique = "0.11"
-egui_extras = "0.37"
 # 评审摘要的 markdown 渲染（egui 0.37 兼容版本）
 egui_commonmark = "0.26"
 rusqlite = { version = "0.32", features = ["bundled"] }

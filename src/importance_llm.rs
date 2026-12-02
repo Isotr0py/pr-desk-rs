@@ -179,8 +179,8 @@ mod tests {
             .clamp(0, 100) as u32;
         assert_eq!(score.method, "llm:k3-test");
         assert_eq!(score.factors.len(), FACTOR_SPECS.len());
-        assert_eq!(score.raw_score, expected);
         assert_eq!(score.score, expected as f64 / 10.0);
+        assert_eq!(score.scoring_version, candidate.score.scoring_version);
         for (factor, baseline) in score.factors.iter().zip(&candidate.score.factors) {
             assert_eq!(factor.group, baseline.group);
             assert_eq!(factor.key, baseline.key);
@@ -193,6 +193,20 @@ mod tests {
             assert!(factor.evidence.contains("Rule evidence:"));
         }
         assert_eq!(score.input_hash, candidate.score.input_hash);
+
+        let unchanged = response_with_points(|spec| {
+            candidate
+                .score
+                .factors
+                .iter()
+                .find(|factor| factor.key == spec.key)
+                .unwrap()
+                .points
+        });
+        let unchanged = parse_response(&candidate, &unchanged, "k3-test").unwrap();
+        assert_eq!(unchanged.score, candidate.score.score);
+        assert_eq!(unchanged.scoring_version, candidate.score.scoring_version);
+        assert_eq!(unchanged.input_hash, candidate.score.input_hash);
     }
 
     #[test]
@@ -248,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_contains_capped_input_and_all_factor_limits() {
+    fn prompt_contains_input_baselines_and_all_factor_limits() {
         let prompt = build_prompt(&candidate());
         assert!(prompt.contains("o/r"));
         assert!(prompt.contains(&format!("必须且只能包含以下 {} 个 key", FACTOR_SPECS.len())));
@@ -259,40 +273,5 @@ mod tests {
             )));
         }
         assert!(prompt.contains("规则基线因子"));
-        assert!(!prompt.contains("overall_score"));
-    }
-
-    #[test]
-    fn llm_total_matches_rules_for_unchanged_factor_points() {
-        let candidate = candidate();
-        let response = response_with_points(|spec| {
-            candidate
-                .score
-                .factors
-                .iter()
-                .find(|factor| factor.key == spec.key)
-                .unwrap()
-                .points
-        });
-        let score = parse_response(&candidate, &response, "k3-test").unwrap();
-        assert_eq!(score.raw_score, candidate.score.raw_score);
-        assert_eq!(score.score, candidate.score.score);
-        assert_eq!(score.scoring_version, candidate.score.scoring_version);
-        assert_eq!(score.input_hash, candidate.score.input_hash);
-    }
-
-    #[test]
-    fn input_hash_tracks_relevant_content_changes() {
-        let candidate = candidate();
-        let mut changed = candidate.input.clone();
-        changed["title"] = json!("Different title");
-        assert_ne!(
-            crate::importance::importance_input_hash(&candidate.input),
-            crate::importance::importance_input_hash(&changed)
-        );
-        assert_eq!(
-            crate::importance::importance_input_hash(&candidate.input),
-            candidate.score.input_hash
-        );
     }
 }

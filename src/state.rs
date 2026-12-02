@@ -339,9 +339,6 @@ pub enum Msg {
     // 托盘：左键还原窗口 / 右键菜单「退出」
     TrayShow,
     TrayQuit,
-    // 自动化验证指令（仅 PR_DESK_TEST=1 时由指令文件监听线程投递；
-    // 经消息泵走 logic()，与 UI 回调同线程同路径调用处理器）
-    TestCmd(String),
 }
 
 pub use pr_desk_rs::review_view::{
@@ -433,10 +430,6 @@ impl ReviewSlots {
     pub fn is_running(&self, profile: &str, repo: &str, number: i64) -> bool {
         self.standard_inflight
             .contains(&(profile.to_string(), repo.to_string(), number))
-    }
-
-    pub fn is_standard_review_running(&self, profile: &str, repo: &str, number: i64) -> bool {
-        self.is_running(profile, repo, number)
     }
 
     /// 设置页调整并发数（不影响已占用的槽位）。
@@ -1086,29 +1079,18 @@ mod tests {
     }
 
     #[test]
-    fn review_slots_acquire_and_release() {
-        let mut s = ReviewSlots::new(2);
-        assert!(s.try_acquire("local", "o/r", 1).is_ok());
-        assert!(s.is_running("local", "o/r", 1));
-        s.release("local", "o/r", 1);
-        assert!(!s.is_running("local", "o/r", 1));
-        assert!(s.try_acquire("local", "o/r", 1).is_ok());
-    }
-
-    #[test]
-    fn review_slots_track_standard_running_status() {
+    fn review_slots_acquire_track_and_release() {
         let mut s = ReviewSlots::new(2);
         assert!(!s.is_running("local", "o/r", 1));
-        assert!(!s.is_standard_review_running("local", "o/r", 1));
-
-        s.try_acquire("local", "o/r", 1).unwrap();
+        assert!(s.try_acquire("local", "o/r", 1).is_ok());
         assert!(s.is_running("local", "o/r", 1));
-        assert!(s.is_standard_review_running("local", "o/r", 1));
         assert!(!s.is_running("local", "o/r", 2));
 
+        s.release("local", "o/r", 99);
+        assert!(s.is_running("local", "o/r", 1));
         s.release("local", "o/r", 1);
         assert!(!s.is_running("local", "o/r", 1));
-        assert!(!s.is_standard_review_running("local", "o/r", 1));
+        assert!(s.try_acquire("local", "o/r", 1).is_ok());
     }
 
     #[test]
@@ -1129,27 +1111,14 @@ mod tests {
         s.try_acquire("local", "o/r", 1).unwrap();
         s.try_acquire("local", "o/r", 2).unwrap();
         s.try_acquire("local", "o/r", 3).unwrap();
-        assert_eq!(s.try_acquire("local", "o/r", 4), Err(SlotError::AtCapacity));
-        s.release("local", "o/r", 2);
-        assert!(s.try_acquire("local", "o/r", 4).is_ok());
-        assert_eq!(s.try_acquire("local", "o/r", 5), Err(SlotError::AtCapacity));
-    }
-
-    #[test]
-    fn review_slots_release_unknown_is_noop() {
-        let mut s = ReviewSlots::new(1);
-        s.release("local", "o/r", 99);
-        assert!(s.try_acquire("local", "o/r", 1).is_ok());
-    }
-
-    #[test]
-    fn review_slots_duplicate_check_beats_capacity() {
-        let mut s = ReviewSlots::new(1);
-        s.try_acquire("local", "o/r", 1).unwrap();
         assert_eq!(
             s.try_acquire("local", "o/r", 1),
             Err(SlotError::AlreadyRunning)
         );
+        assert_eq!(s.try_acquire("local", "o/r", 4), Err(SlotError::AtCapacity));
+        s.release("local", "o/r", 2);
+        assert!(s.try_acquire("local", "o/r", 4).is_ok());
+        assert_eq!(s.try_acquire("local", "o/r", 5), Err(SlotError::AtCapacity));
     }
 
     #[test]
@@ -1384,49 +1353,41 @@ mod tests {
     }
 
     #[test]
-    fn author_orgs_parses_both_shapes() {
-        let arr = serde_json::json!({"author_orgs": ["acme", "oss "]});
+    fn author_orgs_and_assignees_parse_string_lists() {
+        let arr = serde_json::json!({
+            "author_orgs": ["acme", "oss "],
+            "assignees": ["alice", " bob ", ""]
+        });
         assert_eq!(
             author_orgs(&arr),
             vec!["acme".to_string(), "oss".to_string()]
         );
-        let s = serde_json::json!({"author_orgs": "[\"acme\"]"});
-        assert_eq!(author_orgs(&s), vec!["acme".to_string()]);
-        assert!(author_orgs(&serde_json::json!({})).is_empty());
-    }
-
-    #[test]
-    fn assignees_parse_both_shapes() {
-        let arr = serde_json::json!({"assignees": ["alice", " bob ", ""]});
         assert_eq!(
             assignees(&arr),
             vec!["alice".to_string(), "bob".to_string()]
         );
-        let s = serde_json::json!({"assignees": "[\"carol\"]"});
+
+        let s = serde_json::json!({
+            "author_orgs": "[\"acme\"]",
+            "assignees": "[\"carol\"]"
+        });
+        assert_eq!(author_orgs(&s), vec!["acme".to_string()]);
         assert_eq!(assignees(&s), vec!["carol".to_string()]);
+        assert!(author_orgs(&serde_json::json!({})).is_empty());
         assert!(assignees(&serde_json::json!({})).is_empty());
     }
 
     #[test]
     fn activity_text_shows_review_count_only() {
-        use chrono::Duration;
-        let recent = (chrono::Local::now().naive_local() - Duration::minutes(27))
-            .format("%Y-%m-%dT%H:%M:%S")
-            .to_string();
         let r = serde_json::json!({
-            "updated_at": recent,
             "extras_detail": serde_json::to_string(&serde_json::json!({
                 "reviews": [{"author": "a"}, {"author": "b"}, {"author": "c"}]
             })).unwrap(),
         });
         assert_eq!(activity_text(&r, "zh"), "3 条评审");
         assert_eq!(activity_text(&r, "en"), "3 reviews");
-        let r2 = serde_json::json!({"updated_at": recent, "reviews": 2});
+        let r2 = serde_json::json!({"reviews": 2});
         assert_eq!(activity_text(&r2, "zh"), "2 条评审");
-        assert_eq!(
-            activity_text(&serde_json::json!({"updated_at": recent}), "zh"),
-            ""
-        );
         assert_eq!(activity_text(&serde_json::json!({}), "zh"), "");
     }
 

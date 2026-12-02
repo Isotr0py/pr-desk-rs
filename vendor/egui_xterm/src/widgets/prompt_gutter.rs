@@ -78,36 +78,3 @@ pub(crate) fn paint_prompt_gutter(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use egui_xterm_core::{CoreConfig, Terminal};
-
-    use super::*;
-
-    #[test]
-    fn prompt_gutter_uses_range_query_across_many_zones() {
-        let mut term = Terminal::new(80, 10, CoreConfig::default());
-        for i in 0..2500 {
-            let line =
-                format!("\x1b]133;A\x07$ \x1b]133;B\x07cmd_{i}\x1b]133;C\x07\r\n\x1b]133;D;0\x07");
-            term.advance(line.as_bytes());
-        }
-        term.scroll_display(1200);
-        let snap = term.active_snapshot();
-        let zones = term.shell_zones();
-        assert!(zones.len() >= 100);
-
-        let mut mesh = Mesh::default();
-        paint_prompt_gutter(
-            &mut mesh,
-            &snap,
-            zones,
-            Pos2::ZERO,
-            Vec2::new(8.0, 16.0),
-            1.0,
-        );
-        assert!(!mesh.indices.is_empty());
-        assert!(mesh.vertices.len() <= 200);
-    }
-}

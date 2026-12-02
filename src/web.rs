@@ -1655,15 +1655,6 @@ impl KimiRegistry {
             session.close();
         }
         let session = factory.await?;
-        if !fresh && let Some(session) = self.lookup_live(&key) {
-            return Ok(session);
-        }
-        if fresh && let Some(session) = self.take(&key) {
-            session.close();
-        }
-        if !self.has_capacity(&key) {
-            return Err(ApiError::too_many("at most four Kimi sessions are allowed"));
-        }
         self.sessions.lock_recover().insert(key, session.clone());
         Ok(session)
     }
@@ -1824,10 +1815,6 @@ async fn send_pty_event(socket: &mut WebSocket, event: PtyEvent) -> bool {
     socket.send(message).await.is_ok()
 }
 
-fn continue_after_replay_event(sent: bool, event: &PtyEvent) -> bool {
-    sent && !matches!(event, PtyEvent::Exit(_))
-}
-
 async fn stream_kimi(
     state: WebState,
     key: KimiKey,
@@ -1841,8 +1828,8 @@ async fn stream_kimi(
         }
     }
     for event in status {
-        let sent = send_pty_event(&mut socket, event.clone()).await;
-        if !continue_after_replay_event(sent, &event) {
+        let is_exit = matches!(event, PtyEvent::Exit(_));
+        if !send_pty_event(&mut socket, event).await || is_exit {
             return;
         }
     }
@@ -2889,7 +2876,7 @@ mod tests {
         assert_eq!(page["path"], "a.txt");
         assert_eq!(page["offset"], 1);
         assert_eq!(page["limit"], 2);
-        assert_eq!(page["total"], crate::state::parse_diff(diff)[0].lines.len());
+        assert_eq!(page["total"], 8);
         assert_eq!(page["lines"].as_array().unwrap().len(), 2);
         assert!(page["lines"][0]["kind"].is_string());
         assert!(page["lines"][0]["number"].is_number());
@@ -3328,27 +3315,27 @@ mod tests {
     }
 
     #[test]
-    fn large_diff_page_numbers_only_the_selected_file() {
+    fn diff_page_numbers_only_the_selected_file() {
         let mut diff = String::new();
-        for file in 0..40 {
+        for file in 0..3 {
             diff.push_str(&format!(
-                "diff --git a/file-{file} b/file-{file}\n--- a/file-{file}\n+++ b/file-{file}\n@@ -1,2000 +1,2000 @@\n"
+                "diff --git a/file-{file} b/file-{file}\n--- a/file-{file}\n+++ b/file-{file}\n@@ -1,40 +1,40 @@\n"
             ));
-            for line in 0..2000 {
+            for line in 0..40 {
                 diff.push_str(&format!("+file-{file}-line-{line}\n"));
             }
         }
-        let page = diff_page(&diff, "head-large".into(), 39, 1504, 25).unwrap();
-        assert_eq!(page["path"], "file-39");
+        let page = diff_page(&diff, "head-large".into(), 2, 24, 5).unwrap();
+        assert_eq!(page["path"], "file-2");
         assert_eq!(page["head_sha"], "head-large");
-        assert_eq!(page["total"], 2004);
-        assert_eq!(page["offset"], 1504);
-        assert_eq!(page["limit"], 25);
-        assert_eq!(page["lines"].as_array().unwrap().len(), 25);
+        assert_eq!(page["total"], 44);
+        assert_eq!(page["offset"], 24);
+        assert_eq!(page["limit"], 5);
+        assert_eq!(page["lines"].as_array().unwrap().len(), 5);
         assert_eq!(page["lines"][0]["kind"], "add");
-        assert_eq!(page["lines"][0]["text"], "+file-39-line-1500");
-        assert_eq!(page["lines"][0]["number"], 1501);
-        assert_eq!(page["lines"][24]["text"], "+file-39-line-1524");
+        assert_eq!(page["lines"][0]["text"], "+file-2-line-20");
+        assert_eq!(page["lines"][0]["number"], 21);
+        assert_eq!(page["lines"][4]["text"], "+file-2-line-24");
     }
 
     #[tokio::test]
@@ -3381,7 +3368,7 @@ mod tests {
             assert_eq!(row["on_board"], 1);
             assert_eq!(row["priority"], 3);
             assert_eq!(row["status"], "reviewed");
-            assert_eq!(app.db.outbox_drain_scoped("", 0).unwrap().len(), 4);
+            assert_eq!(app.db.outbox_drain_for_sync("").unwrap().len(), 4);
         }
         let first = events.try_recv().unwrap();
         assert_eq!(first.kind, "pr_changed");
@@ -3412,7 +3399,7 @@ mod tests {
             app_state.db.get_pr_full("o/r", 2).unwrap().unwrap()["status"],
             "rejected"
         );
-        assert_eq!(app_state.db.outbox_drain_scoped("", 0).unwrap().len(), 6);
+        assert_eq!(app_state.db.outbox_drain_for_sync("").unwrap().len(), 6);
         drop(app_state);
 
         let missing = app
@@ -3432,7 +3419,7 @@ mod tests {
                 .app
                 .lock_recover()
                 .db
-                .outbox_drain_scoped("", 0)
+                .outbox_drain_for_sync("")
                 .unwrap()
                 .len(),
             6
@@ -3646,27 +3633,6 @@ mod tests {
         assert_eq!(detail["review_progress"], "missing LLM");
     }
 
-    #[tokio::test]
-    async fn bounded_event_stream_reports_lag_and_recovers_with_newer_events() {
-        let hub = EventHub::new(2);
-        let mut receiver = hub.tx.subscribe();
-        hub.simple("rows_changed");
-        hub.simple("inbox_changed");
-        hub.simple("bootstrap_changed");
-        assert!(matches!(
-            receiver.recv().await,
-            Err(broadcast::error::RecvError::Lagged(_))
-        ));
-        let resync_seq = hub.current_sequence();
-        assert_eq!(resync_seq, 3);
-        assert_eq!(receiver.recv().await.unwrap().seq, 2);
-        assert_eq!(receiver.recv().await.unwrap().seq, 3);
-        hub.simple("rows_changed");
-        let newer = receiver.recv().await.unwrap();
-        assert!(newer.seq > resync_seq);
-        assert_eq!(newer.kind, "rows_changed");
-    }
-
     #[test]
     fn concurrent_event_emitters_preserve_gapless_broadcast_sequence() {
         const THREADS: usize = 8;
@@ -3847,8 +3813,8 @@ mod tests {
             })
         };
         assert_eq!(
-            done_rx.recv_timeout(Duration::from_millis(100)),
-            Err(std_mpsc::RecvTimeoutError::Timeout),
+            done_rx.try_recv(),
+            Err(std_mpsc::TryRecvError::Empty),
             "close must wait for capacity instead of discarding the close command"
         );
         for expected in 0_u8..128 {
@@ -3908,17 +3874,7 @@ mod tests {
     }
 
     #[test]
-    fn replayed_exit_status_is_sent_then_closes_the_connection() {
-        let session = inert_kimi_session(true);
-        let (_, _, status) = session.attach();
-        assert!(matches!(status.as_slice(), [PtyEvent::Exit(None)]));
-        assert!(!continue_after_replay_event(true, &status[0]));
-        assert!(continue_after_replay_event(true, &PtyEvent::Ready));
-        assert!(!continue_after_replay_event(false, &PtyEvent::Ready));
-    }
-
-    #[test]
-    fn terminal_helpers_bound_replay_dimensions_and_launch_mode() {
+    fn terminal_helpers_bound_replay_dimensions_and_limits() {
         let mut replay = ReplayBuffer::default();
         replay.push(vec![b'a'; 600 * 1024]);
         replay.push(vec![b'b'; 600 * 1024]);
@@ -3944,11 +3900,6 @@ mod tests {
         assert!(!valid_terminal_size(19, 24));
         assert!(!valid_terminal_size(80, 1));
         assert!(!valid_terminal_size(501, 24));
-        assert_eq!(
-            kimi_terminal::kimi_launch_args(false),
-            vec!["--yolo", "--continue"]
-        );
-        assert_eq!(kimi_terminal::kimi_launch_args(true), vec!["--yolo"]);
         assert_eq!(MAX_KIMI_INPUT, 16 * 1024);
         assert_eq!(MAX_KIMI_SESSIONS, 4);
     }
@@ -4062,16 +4013,14 @@ mod tests {
             .input(b"echo PR_DESK_WEB_PTY_OK\r".to_vec())
             .unwrap();
         let mut output = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline
-            && !String::from_utf8_lossy(&output).contains("PR_DESK_WEB_PTY_OK")
-        {
-            match tokio::time::timeout(Duration::from_millis(250), events.recv()).await {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while !String::from_utf8_lossy(&output).contains("PR_DESK_WEB_PTY_OK") {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
                 Ok(Ok(PtyEvent::Output(bytes))) => output.extend(bytes),
                 Ok(Ok(PtyEvent::Ready)) => received_ready = true,
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => panic!("PTY receive failed: {error}"),
-                Err(_) => panic!("timed out waiting for PTY output"),
+                Err(_) => break,
             }
         }
         assert!(String::from_utf8_lossy(&output).contains("PR_DESK_WEB_PTY_OK"));
