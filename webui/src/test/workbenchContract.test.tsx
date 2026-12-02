@@ -23,6 +23,8 @@ function renderDetail(detail: PrDetail, activeTab: DetailTab) {
     language="en"
     theme="dark"
     pending={new Set()}
+    reviewDraft={{ text: '', anchor: {} }}
+    reviewError={null}
     status={detail.status ?? 'pending'}
     focused={false}
     onToggleFocus={vi.fn()}
@@ -31,6 +33,9 @@ function renderDetail(detail: PrDetail, activeTab: DetailTab) {
     onPatch={vi.fn()}
     onRefresh={vi.fn()}
     onReview={vi.fn()}
+    onReviewDraftChange={vi.fn()}
+    onReviewInteraction={vi.fn().mockResolvedValue(true)}
+    onRetryReviewInteraction={vi.fn().mockResolvedValue(true)}
   />);
 }
 
@@ -48,13 +53,30 @@ describe('shared workbench detail fixture', () => {
     expect(conversationTime(detail.convo[0]!)).not.toBe('—');
   });
 
+  it('round-trips and renders dynamic agents, verified hunks, and persistent discussion', async () => {
+    const detail = await sharedDetail();
+    expect(detail.review.run?.id).toBe('review-run-42-old');
+    expect(detail.review.report_run_id).toBe('review-run-42-old');
+    expect(detail.review.report?.findings[0]?.citations[0]?.excerpt).toContain('+refresh();');
+    expect(detail.review.activity?.map((agent) => agent.agent_id)).toEqual(['cache-expert', 'test-expert']);
+    expect(detail.review.discussion?.map((message) => message.role)).toEqual(['user', 'assistant']);
+
+    renderDetail(detail, 'review');
+    expect(screen.getByRole('heading', { name: 'Changes needed' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Invalidation can race a refresh' })).toBeInTheDocument();
+    expect(screen.getAllByText('+notify_waiters();').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Unknown hunk h9999').length).toBeGreaterThan(0);
+    expect(screen.getByText('Explain the cache race')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: 'Reviewed hunk coverage' })).toHaveValue(50);
+  });
+
   it('renders an unscored stale review without turning it into zero', async () => {
     const detail = await sharedDetail();
     const { container } = renderDetail(detail, 'review');
 
     expect(container.querySelector('.review-score')).toHaveClass('review-score--missing');
     expect(screen.getByText('Review of an older head')).toBeInTheDocument();
-    expect(screen.getByText('Legacy score')).toBeInTheDocument();
+    expect(screen.getAllByText('Legacy score').length).toBeGreaterThan(0);
     expect(screen.getByText('Review was generated for an older head.')).toBeInTheDocument();
   });
 

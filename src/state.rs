@@ -105,39 +105,9 @@ pub enum Cmd {
         repo: String,
         number: i64,
     }, // 详情面板「AI 评审」：LLM 评审并入库
-    StartAgentReview {
-        repo: String,
-        number: i64,
-    },
-    RereviewAgent {
-        repo: String,
-        number: i64,
-    },
-    CancelAgentRun {
-        repo: String,
-        number: i64,
-    },
-    AnswerAgentDecision {
-        repo: String,
-        number: i64,
-        decision_id: i64,
-        answer: String,
-        execute: bool,
-    },
-    AcknowledgeAgentReview {
-        repo: String,
-        number: i64,
-    },
-    SetFindingHumanStatus {
-        repo: String,
-        number: i64,
-        finding_id: i64,
-        status: String,
-    },
-    LoadNeedsYou,
-    AgentRunSettled {
-        profile: String,
-        run_id: i64,
+    RunReviewInteraction {
+        request: pr_desk_rs::review::store::ReviewInteraction,
+        preparation: pr_desk_rs::review::store::InteractionPreparation,
     },
     QueueAutoReviews {
         profile: String,
@@ -205,6 +175,33 @@ pub struct ReviewSettlement {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReviewRunEvent {
+    pub profile: String,
+    pub generation: u64,
+    pub run_id: String,
+    pub repo: String,
+    pub number: i64,
+    pub head_sha: String,
+    pub status: String,
+    pub phase: String,
+    pub agent_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReviewInteractionSettlement {
+    pub profile: String,
+    pub generation: u64,
+    pub run_id: Option<String>,
+    pub client_id: String,
+    pub repo: String,
+    pub number: i64,
+    pub head_sha: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub enum Msg {
     Status(String),
@@ -220,6 +217,9 @@ pub enum Msg {
         number: i64,
         text: String,
     },
+    ReviewRunProgress(ReviewRunEvent),
+    ReviewRunFinished(ReviewRunEvent),
+    ReviewInteractionSettled(ReviewInteractionSettlement),
     ReviewDone {
         repo: String,
         number: i64,
@@ -230,12 +230,6 @@ pub enum Msg {
         err: String,
     },
     ReviewSettled(ReviewSettlement),
-    AgentReviewUpdated {
-        profile: String,
-        repo: String,
-        number: i64,
-    },
-    NeedsYouLoaded(Vec<NeedsYouRow>),
     KimiContextReady {
         key: crate::kimi_terminal::KimiKey,
         context: Box<crate::kimi_terminal::PrContext>,
@@ -349,12 +343,11 @@ pub enum Msg {
 
 pub use pr_desk_rs::review_view::{
     ImportanceFactorProps, ImportanceProps, ReviewProps, build_review_markdown, dim_label,
-    importance_props, importance_props_with_error, review_props, review_props_with_error,
+    importance_props, importance_props_with_error, review_props, review_props_from_projection,
 };
 pub use pr_desk_rs::workbench::{
-    AgentDecisionRow, AgentFindingRow, AgentReviewProps, MutationScope, MutationScopeMismatch,
-    NotificationDiffFile, NotificationDiffLine, NotificationPreviewData, PlainConvoEntry,
-    PrDetailData as PanelData, PrDetailErrors, ViewError,
+    MutationScope, MutationScopeMismatch, NotificationDiffFile, NotificationDiffLine,
+    NotificationPreviewData, PlainConvoEntry, PrDetailData as PanelData, PrDetailErrors, ViewError,
 };
 
 /// diff 文件的结构化解析结果（纯 Rust 数据可跨线程）。
@@ -385,98 +378,6 @@ pub fn notification_diff_file(file: DiffFileData) -> NotificationDiffFile {
                 text,
                 number,
             })
-            .collect(),
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct NeedsYouRow {
-    pub kind: String,
-    pub repo: String,
-    pub number: i64,
-    pub title: String,
-    pub detail: String,
-    pub run_id: i64,
-    pub decision_id: i64,
-    pub decision_kind: String,
-    pub options: Vec<(String, String)>,
-}
-
-pub fn agent_finding_row(value: &Value) -> AgentFindingRow {
-    let start = value["start_line"].as_u64().unwrap_or(0);
-    let end = value["end_line"].as_u64().unwrap_or(start);
-    let path = value["path"].as_str().unwrap_or("");
-    AgentFindingRow {
-        id: value["id"].as_i64().unwrap_or(0),
-        severity: value["severity"].as_str().unwrap_or("other").into(),
-        location: if start == 0 {
-            path.into()
-        } else if start == end {
-            format!("{path}:{start}")
-        } else {
-            format!("{path}:{start}-{end}")
-        },
-        title: value["title"].as_str().unwrap_or("").into(),
-        evidence: value["evidence"].as_str().unwrap_or("").into(),
-        suggestion: value["suggestion"].as_str().unwrap_or("").into(),
-        status: value["status"].as_str().unwrap_or("open").into(),
-        human_status: value["human_status"].as_str().unwrap_or("undecided").into(),
-        resolution_note: value["resolution_note"].as_str().unwrap_or("").into(),
-    }
-}
-
-pub fn agent_decision_row(value: &Value) -> AgentDecisionRow {
-    let options = value["options"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(|option| {
-                    (
-                        option["id"].as_str().unwrap_or("").to_string(),
-                        option["label"].as_str().unwrap_or("").to_string(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    AgentDecisionRow {
-        id: value["id"].as_i64().unwrap_or(0),
-        run_id: value["run_id"].as_i64().unwrap_or(0),
-        kind: value["kind"].as_str().unwrap_or("clarification").into(),
-        title: value["title"].as_str().unwrap_or("").into(),
-        context: value["context"].as_str().unwrap_or("").into(),
-        options,
-    }
-}
-
-pub fn agent_review_props(
-    review: Option<&Value>,
-    findings: &[Value],
-    decisions: &[Value],
-    current_head: &str,
-) -> AgentReviewProps {
-    let Some(review) = review else {
-        return AgentReviewProps::default();
-    };
-    let reviewed_head = review["reviewed_head_sha"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    AgentReviewProps {
-        has: true,
-        status: review["status"].as_str().unwrap_or("").into(),
-        reviewed_head_sha: reviewed_head.clone(),
-        verdict: review["verdict"].as_str().unwrap_or("").into(),
-        summary: review["summary"].as_str().unwrap_or("").into(),
-        validation: review["validation"].as_str().unwrap_or("").into(),
-        error: review["error"].as_str().unwrap_or("").into(),
-        stale: pr_desk_rs::workbench::head_is_stale(current_head, &reviewed_head),
-        findings: findings.iter().map(agent_finding_row).collect(),
-        decisions: decisions
-            .iter()
-            .filter(|decision| decision["status"].as_str() == Some("open"))
-            .map(agent_decision_row)
             .collect(),
     }
 }
@@ -603,8 +504,6 @@ pub struct App {
     pub rate_limit: Arc<Mutex<Option<u64>>>, // GitHub X-RateLimit-Remaining 共享状态
     pub last_sync: sync::SharedLastSync, // 最近同步成功时间
     pub review_slots: Arc<Mutex<ReviewSlots>>, // 预评审并发槽（worker 与 UI 侧共享）
-    pub needs_you: Vec<NeedsYouRow>,
-    pub needs_you_loading: bool,
     pub profile_generation: u64, // 单调代际：A→B→A 时旧任务也不能写回
     pub generation_profile: String,
     pub generation_endpoint: String,
@@ -667,8 +566,6 @@ impl App {
             total: 0,
             rate_limit: Arc::new(Mutex::new(None)),
             last_sync: sync::shared_last_sync(),
-            needs_you: Vec::new(),
-            needs_you_loading: false,
         }
     }
 }

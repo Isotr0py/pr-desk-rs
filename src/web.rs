@@ -221,6 +221,14 @@ struct WebEvent {
     thread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
 }
 
 impl WebEvent {
@@ -238,6 +246,10 @@ impl WebEvent {
             generation: None,
             thread_id: None,
             request_id: None,
+            run_id: None,
+            phase: None,
+            agent_id: None,
+            client_id: None,
         }
     }
 }
@@ -249,6 +261,10 @@ pub(super) struct EventMetadata {
     pub generation: Option<u64>,
     pub thread_id: Option<String>,
     pub request_id: Option<u64>,
+    pub run_id: Option<String>,
+    pub phase: Option<String>,
+    pub agent_id: Option<String>,
+    pub client_id: Option<String>,
 }
 
 impl EventHub {
@@ -303,6 +319,10 @@ impl EventHub {
         event.generation = metadata.generation;
         event.thread_id = metadata.thread_id;
         event.request_id = metadata.request_id;
+        event.run_id = metadata.run_id;
+        event.phase = metadata.phase;
+        event.agent_id = metadata.agent_id;
+        event.client_id = metadata.client_id;
         let _ = self.tx.send(event);
     }
 
@@ -323,6 +343,8 @@ impl EventHub {
 struct ReviewView {
     status: String,
     progress: String,
+    run_id: Option<String>,
+    head_sha: Option<String>,
 }
 
 #[derive(Default)]
@@ -423,6 +445,7 @@ impl WebState {
 }
 
 fn process_worker_message(state: &WebState, msg: Msg) {
+    let review_run_finished = matches!(&msg, Msg::ReviewRunFinished(_));
     match msg {
         Msg::Rows(_) => state.events.simple("rows_changed"),
         Msg::Panel(panel) => state.events.pr(
@@ -521,35 +544,46 @@ fn process_worker_message(state: &WebState, msg: Msg) {
         msg @ Msg::NotifDetailScoped { .. } => {
             inbox::process_scoped_message(state, msg);
         }
+        Msg::ReviewRunProgress(event) | Msg::ReviewRunFinished(event) => {
+            review::process_run_event(state, event, review_run_finished);
+        }
+        Msg::ReviewInteractionSettled(settlement) => {
+            review::process_interaction_settlement(state, settlement);
+        }
         Msg::ReviewProgress { repo, number, text } => {
             let key = state.scoped_pr_key(&repo, number);
+            let head_sha = current_head(&state.app, &repo, number);
             state.reviews.lock_recover().insert(
                 key,
                 ReviewView {
                     status: "running".into(),
                     progress: text.clone(),
+                    run_id: None,
+                    head_sha: head_sha.clone(),
                 },
             );
             state.events.emit(
                 "review_progress",
                 Some(repo.clone()),
                 Some(number),
-                current_head(&state.app, &repo, number),
+                head_sha,
                 Some(text),
                 Some("running".into()),
             );
         }
         Msg::ReviewDone { repo, number } => {
             let key = state.scoped_pr_key(&repo, number);
+            let head_sha = current_head(&state.app, &repo, number);
             state.reviews.lock_recover().insert(
                 key,
                 ReviewView {
                     status: "done".into(),
                     progress: String::new(),
+                    run_id: None,
+                    head_sha: head_sha.clone(),
                 },
             );
             worker::reload_rows_global(&state.app);
-            let head_sha = current_head(&state.app, &repo, number);
             state.events.emit(
                 "review_done",
                 Some(repo),
@@ -561,18 +595,21 @@ fn process_worker_message(state: &WebState, msg: Msg) {
         }
         Msg::ReviewFailed { repo, number, err } => {
             let key = state.scoped_pr_key(&repo, number);
+            let head_sha = current_head(&state.app, &repo, number);
             state.reviews.lock_recover().insert(
                 key,
                 ReviewView {
                     status: "failed".into(),
                     progress: err.clone(),
+                    run_id: None,
+                    head_sha: head_sha.clone(),
                 },
             );
             state.events.emit(
                 "review_failed",
                 Some(repo.clone()),
                 Some(number),
-                current_head(&state.app, &repo, number),
+                head_sha,
                 Some(err),
                 Some("failed".into()),
             );
@@ -963,7 +1000,18 @@ fn detail_view(state: &WebState, snapshot: worker::DetailSnapshot) -> PrDetailRe
     } = snapshot;
     let scoped_pr_key = state.scoped_pr_key(&panel.repo, panel.number);
     let review_view = state.reviews.lock_recover().get(&scoped_pr_key).cloned();
-    if let Some(view) = review_view {
+    if let Some(view) = review_view.filter(|view| {
+        let head_matches = view
+            .head_sha
+            .as_deref()
+            .is_none_or(|head| head == panel.head_sha);
+        let run_matches = match (&view.run_id, &panel.review.run) {
+            (Some(event_run), Some(current_run)) => event_run == &current_run.id,
+            (None, None) => true,
+            _ => false,
+        };
+        head_matches && run_matches
+    }) {
         panel.review_status = view.status;
         panel.review_progress = view.progress;
     }
@@ -1090,12 +1138,15 @@ async fn review_markdown(
         .get_review(&repo, number)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("review not found"))?;
-    Ok(Json(ReviewMarkdown::new(
-        &repo,
-        number,
-        &review,
-        &app.cfg.language,
-    )))
+    let mut markdown = ReviewMarkdown::new(&repo, number, &review, &app.cfg.language);
+    if let Some(report) = pr_desk_rs::review::store::latest_report_run(&app.db, &repo, number)
+        .map_err(ApiError::internal)?
+        .and_then(|run| run.report)
+        .filter(|report| report.head_sha == review["head_sha"].as_str().unwrap_or(""))
+    {
+        markdown.markdown = report.to_markdown();
+    }
+    Ok(Json(markdown))
 }
 
 #[derive(Clone, Copy)]
@@ -1874,6 +1925,18 @@ fn router(state: WebState, dist: Option<PathBuf>) -> Router {
             post(mutations::run_review),
         )
         .route(
+            "/api/v1/prs/{owner}/{repo}/{number}/review/run",
+            get(review::get_run),
+        )
+        .route(
+            "/api/v1/prs/{owner}/{repo}/{number}/review/messages",
+            get(review::get_messages),
+        )
+        .route(
+            "/api/v1/prs/{owner}/{repo}/{number}/review/interactions",
+            post(review::post_interaction),
+        )
+        .route(
             "/api/v1/prs/{owner}/{repo}/{number}/review/markdown",
             get(review_markdown),
         )
@@ -2226,6 +2289,14 @@ mod tests {
             .headers_mut()
             .insert(PROFILE_HEADER, HeaderValue::from_str(profile).unwrap());
         request
+    }
+
+    fn assert_review_interaction_command(command: Cmd) {
+        let command = match command {
+            Cmd::Scoped { command, .. } => *command,
+            other => other,
+        };
+        assert!(matches!(command, Cmd::RunReviewInteraction { .. }));
     }
 
     async fn response_json(response: Response) -> Value {
@@ -3970,5 +4041,298 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, PtyEvent::Exit(_)))
         );
+    }
+
+    #[test]
+    fn scoped_review_prepare_rejects_profile_switch_without_writing_new_db() {
+        let fixture = test_fixture();
+        insert_pr(&fixture, 1);
+        let expected = mutation_scope_from_headers(&fixture.state, &HeaderMap::new()).unwrap();
+        let replacement = Db::open_memory().unwrap();
+        replacement
+            .upsert_pr(&json!({
+                "repo": "o/r", "number": 1, "title": "same PR in another profile",
+                "author": "octocat", "head_sha": "head-1", "status": "pending"
+            }))
+            .unwrap();
+        {
+            let mut app = fixture.state.app.lock_recover();
+            app.db = replacement;
+            app.cfg.active_profile = "other".into();
+            app.profile_generation += 1;
+        }
+        let request = pr_desk_rs::review::store::ReviewInteraction {
+            repo: "o/r".into(),
+            number: 1,
+            client_id: "race-client".into(),
+            text: "must not cross profiles".into(),
+            anchor: pr_desk_rs::review::store::ReviewAnchor::default(),
+            retry: false,
+        };
+        let error =
+            worker::prepare_review_interaction_scoped(&fixture.state.app, &request, &expected)
+                .unwrap_err();
+        assert!(error.downcast_ref::<MutationScopeMismatch>().is_some());
+        assert!(
+            pr_desk_rs::review::store::load_messages(
+                &fixture.state.app.lock_recover().db,
+                "o/r",
+                1,
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_interaction_api_enforces_idempotency_retry_and_scope() {
+        let mut fixture = test_fixture();
+        insert_pr(&fixture, 1);
+        let app = router(fixture.state.clone(), None);
+        let path = "/api/v1/prs/o/r/1/review/interactions";
+        let body = json!({"client_id": "web-1", "text": "focus on correctness"});
+        let first = app
+            .clone()
+            .oneshot(authenticated(&fixture, Method::POST, path, body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(response_json(first).await["accepted"], true);
+        assert_review_interaction_command(fixture.cmd_rx.recv().await.unwrap());
+
+        let duplicate = app
+            .clone()
+            .oneshot(authenticated(&fixture, Method::POST, path, body.clone()))
+            .await
+            .unwrap();
+        let duplicate_body = response_json(duplicate).await;
+        assert_eq!(duplicate_body["accepted"], false);
+        assert_eq!(duplicate_body["idempotent"], true);
+        assert!(fixture.cmd_rx.try_recv().is_err());
+
+        let conflict = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                path,
+                json!({"client_id": "web-1", "text": "different"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert!(fixture.cmd_rx.try_recv().is_err());
+
+        let message = pr_desk_rs::review::store::load_messages(
+            &fixture.state.app.lock_recover().db,
+            "o/r",
+            1,
+        )
+        .unwrap()
+        .remove(0);
+        pr_desk_rs::review::store::fail_interaction(
+            &fixture.state.app.lock_recover().db,
+            message.id,
+            "mock failure",
+        )
+        .unwrap();
+        let retry = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                path,
+                json!({"client_id": "web-1", "text": "focus on correctness", "retry": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response_json(retry).await["accepted"], true);
+        assert_review_interaction_command(fixture.cmd_rx.recv().await.unwrap());
+
+        let stale = app
+            .clone()
+            .oneshot(authenticated_for_profile(
+                &fixture,
+                Method::POST,
+                path,
+                json!({"client_id": "wrong-profile", "text": "must not persist"}),
+                "other",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let messages = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/prs/o/r/1/review/messages",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        let messages = response_json(messages).await;
+        assert_eq!(messages.as_array().unwrap().len(), 1);
+        assert!(messages[0]["draft"]["request"]["text"].is_string());
+    }
+
+    #[tokio::test]
+    async fn review_run_detail_and_events_share_run_identity() {
+        let fixture = test_fixture();
+        insert_pr(&fixture, 1);
+        let run = pr_desk_rs::review::store::create_run(
+            &fixture.state.app.lock_recover().db,
+            "o/r",
+            1,
+            "head-1",
+            "instructions",
+        )
+        .unwrap();
+        let request = pr_desk_rs::review::store::ReviewInteraction {
+            repo: "o/r".into(),
+            number: 1,
+            client_id: "detail-client".into(),
+            text: "question".into(),
+            anchor: pr_desk_rs::review::store::ReviewAnchor::default(),
+            retry: false,
+        };
+        let message = pr_desk_rs::review::store::begin_interaction(
+            &fixture.state.app.lock_recover().db,
+            &request,
+            "head-1",
+        )
+        .unwrap()
+        .message;
+        let failed_run =
+            {
+                let app = fixture.state.app.lock_recover();
+                let fixture_json: Value = serde_json::from_str(include_str!(
+                    "../webui/src/test/fixtures/workbench-detail.json"
+                ))
+                .unwrap();
+                let mut report = fixture_json["review"]["report"].clone();
+                report["repo"] = json!("o/r");
+                report["number"] = json!(1);
+                report["head_sha"] = json!("head-1");
+                app.db.conn.execute(
+                "UPDATE review_runs SET status='complete', phase='complete', report_json=?2,
+                    started_at='2026-01-01T00:00:01Z' WHERE id=?1",
+                rusqlite::params![run.id, report.to_string()],
+            ).unwrap();
+                app.db.conn.execute(
+                "UPDATE review_messages SET status='complete', response_json=?2 WHERE id=?1",
+                rusqlite::params![
+                    message.id,
+                    json!({"turn_id": "turn-1", "status": "partial", "answer": "answer"})
+                        .to_string()
+                ],
+            ).unwrap();
+                let failed =
+                    pr_desk_rs::review::store::create_run(&app.db, "o/r", 1, "head-1", "retry")
+                        .unwrap();
+                pr_desk_rs::review::store::fail_run(&app.db, &failed.id, "model failed").unwrap();
+                app.db
+                    .conn
+                    .execute(
+                        "UPDATE review_runs SET started_at='2026-01-02T00:00:01Z' WHERE id=?1",
+                        rusqlite::params![failed.id],
+                    )
+                    .unwrap();
+                failed
+            };
+        let app = router(fixture.state.clone(), None);
+        let run_response = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/prs/o/r/1/review/run",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        let bundle = response_json(run_response).await;
+        assert_eq!(bundle["run"]["id"].as_str(), Some(failed_run.id.as_str()));
+        assert_eq!(bundle["run"]["status"], "failed");
+        assert_eq!(bundle["report_run_id"].as_str(), Some(run.id.as_str()));
+        assert!(bundle["report"].is_object());
+        assert_eq!(bundle["messages"][0]["client_id"], "detail-client");
+        assert_eq!(bundle["messages"][0]["response"]["status"], "partial");
+        let detail = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/prs/o/r/1",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        let detail = response_json(detail).await;
+        assert_eq!(
+            detail["review"]["run"]["id"].as_str(),
+            Some(failed_run.id.as_str())
+        );
+        assert_eq!(
+            detail["review"]["report_run_id"].as_str(),
+            Some(run.id.as_str())
+        );
+        assert!(detail["review"]["report"].is_object());
+        assert_eq!(detail["review_started_at"], "2026-01-02T00:00:01Z");
+        assert_eq!(
+            detail["review"]["discussion"][0]["client_id"],
+            "detail-client"
+        );
+        let generation = fixture.state.app.lock_recover().profile_generation;
+        process_worker_message(
+            &fixture.state,
+            Msg::ReviewRunProgress(crate::state::ReviewRunEvent {
+                profile: "local".into(),
+                generation,
+                run_id: "run-old".into(),
+                repo: "o/r".into(),
+                number: 1,
+                head_sha: "head-old".into(),
+                status: "failed".into(),
+                phase: "failed".into(),
+                agent_id: None,
+                text: "late old failure".into(),
+            }),
+        );
+        let stale_detail = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/prs/o/r/1",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        let stale_detail = response_json(stale_detail).await;
+        assert_ne!(stale_detail["review_progress"], "late old failure");
+
+        let mut events = fixture.state.events.tx.subscribe();
+        process_worker_message(
+            &fixture.state,
+            Msg::ReviewRunFinished(crate::state::ReviewRunEvent {
+                profile: "local".into(),
+                generation,
+                run_id: run.id.clone(),
+                repo: "o/r".into(),
+                number: 1,
+                head_sha: "head-1".into(),
+                status: "partial".into(),
+                phase: "complete".into(),
+                agent_id: Some("r1-agent-1".into()),
+                text: "partial result".into(),
+            }),
+        );
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.kind, "review_run_finished");
+        assert_eq!(event.run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(event.head_sha.as_deref(), Some("head-1"));
+        assert_eq!(event.phase.as_deref(), Some("complete"));
+        assert_eq!(event.agent_id.as_deref(), Some("r1-agent-1"));
     }
 }

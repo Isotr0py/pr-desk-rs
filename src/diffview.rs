@@ -32,7 +32,7 @@ fn is_no_newline_marker(line: &str) -> bool {
     line.starts_with("\\ No newline at end of file")
 }
 
-fn classify_line(line: &str) -> LineKind {
+pub fn classify_line(line: &str) -> LineKind {
     if line.starts_with("diff --git")
         || line.starts_with("index ")
         || line.starts_with("---")

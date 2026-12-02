@@ -12,7 +12,11 @@ import type {
   PrKey,
   PrRow,
   Review,
+  ReviewBundle,
+  ReviewInteractionRequest,
+  ReviewInteractionResult,
   ReviewMarkdown,
+  ReviewMessage,
 } from '../types';
 
 const API_ROOT = '/api/v1';
@@ -160,6 +164,13 @@ function normalizeDetail(payload: unknown): PrDetail {
     scoring_version: textValue(review.scoring_version),
     stale_head: booleanValue(review.stale_head),
     legacy_score: review.legacy_score === null || review.legacy_score === undefined ? null : booleanValue(review.legacy_score),
+    run: review.run ? review.run as Review['run'] : null,
+    report_run_id: review.report_run_id === null ? null : textValue(review.report_run_id) || (review.report && review.run ? textValue(record(review.run).id) || null : null),
+    report: review.report ? review.report as Review['report'] : null,
+    activity: Array.isArray(review.activity) ? review.activity as Review['activity'] : [],
+    discussion: Array.isArray(review.discussion) ? review.discussion as Review['discussion'] : [],
+    stale: booleanValue(review.stale),
+    read_only: booleanValue(review.read_only),
   };
   return {
     repo: textValue(detail.repo),
@@ -204,6 +215,20 @@ export function avatarResourcePath(kind: 'user' | 'org', name: string): string {
 
 export function prResourcePath(key: PrKey): string {
   return `${API_ROOT}/prs/${encodeRepo(key.repo)}/${key.number}`;
+}
+
+function normalizeReviewBundle(payload: unknown): ReviewBundle {
+  const body = record(payload);
+  const reportRunId = body.report_run_id;
+  return {
+    run: body.run ? body.run as ReviewBundle['run'] : null,
+    ...(reportRunId !== undefined ? { report_run_id: reportRunId === null ? null : textValue(reportRunId) } : {}),
+    report: body.report ? body.report as ReviewBundle['report'] : null,
+    activity: Array.isArray(body.activity) ? body.activity as ReviewBundle['activity'] : [],
+    messages: Array.isArray(body.messages) ? body.messages as ReviewMessage[] : [],
+    stale: booleanValue(body.stale),
+    read_only: booleanValue(body.read_only),
+  };
 }
 
 export class ApiClient {
@@ -302,6 +327,23 @@ export class ApiClient {
 
   reviewPr(key: PrKey, profile?: string, generation?: number | null): Promise<number> {
     return this.operation(prResourcePath(key).slice(API_ROOT.length) + '/review', undefined, profile, generation);
+  }
+
+  async reviewRun(key: PrKey, profile?: string, generation?: number | null): Promise<ReviewBundle> {
+    return normalizeReviewBundle(await this.request<unknown>(`${prResourcePath(key).slice(API_ROOT.length)}/review/run`, { profile, generation }));
+  }
+
+  reviewMessages(key: PrKey, profile?: string, generation?: number | null): Promise<ReviewMessage[]> {
+    return this.request<ReviewMessage[]>(`${prResourcePath(key).slice(API_ROOT.length)}/review/messages`, { profile, generation });
+  }
+
+  reviewInteraction(key: PrKey, interaction: ReviewInteractionRequest, profile?: string, generation?: number | null): Promise<ReviewInteractionResult> {
+    return this.request<ReviewInteractionResult>(`${prResourcePath(key).slice(API_ROOT.length)}/review/interactions`, {
+      method: 'POST',
+      body: interaction,
+      profile,
+      generation,
+    });
   }
 
   reviewMarkdown(key: PrKey): Promise<ReviewMarkdown> {

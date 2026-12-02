@@ -17,43 +17,6 @@ pub struct PlainConvoEntry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentFindingRow {
-    pub id: i64,
-    pub severity: String,
-    pub location: String,
-    pub title: String,
-    pub evidence: String,
-    pub suggestion: String,
-    pub status: String,
-    pub human_status: String,
-    pub resolution_note: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentDecisionRow {
-    pub id: i64,
-    pub run_id: i64,
-    pub kind: String,
-    pub title: String,
-    pub context: String,
-    pub options: Vec<(String, String)>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentReviewProps {
-    pub has: bool,
-    pub status: String,
-    pub reviewed_head_sha: String,
-    pub verdict: String,
-    pub summary: String,
-    pub validation: String,
-    pub error: String,
-    pub stale: bool,
-    pub findings: Vec<AgentFindingRow>,
-    pub decisions: Vec<AgentDecisionRow>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrDetailErrors {
     pub conversation: Option<ViewError>,
     pub checks: Option<ViewError>,
@@ -91,10 +54,10 @@ pub struct PrDetailData {
     pub files_json: String,
     pub importance: ImportanceProps,
     pub review: ReviewProps,
-    #[serde(skip)]
-    pub agent_review: AgentReviewProps,
     pub review_status: String,
     pub review_progress: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_started_at: Option<String>,
     pub head_sha: String,
     #[serde(skip)]
     pub errors: PrDetailErrors,
@@ -110,7 +73,8 @@ impl PrDetailData {
     }
 
     pub fn review_is_stale(&self) -> bool {
-        self.review.has && head_is_stale(&self.head_sha, &self.review.head_sha)
+        self.review.stale
+            || (self.review.has && head_is_stale(&self.head_sha, &self.review.head_sha))
     }
 }
 
@@ -210,6 +174,20 @@ impl PrDetailSections {
                 data: detail.review.has.then(|| detail.review.clone()),
             },
         };
+        if detail.review_status == "partial"
+            || detail
+                .review
+                .report
+                .as_ref()
+                .is_some_and(|report| report.status == crate::review::report::ReviewStatus::Partial)
+            || detail
+                .review
+                .run
+                .as_ref()
+                .is_some_and(|run| run.status == "partial")
+        {
+            review.state.content = ContentState::Partial;
+        }
         review.state.stale = detail.review_is_stale();
         apply_section_error(
             &mut review,
@@ -234,8 +212,10 @@ impl PrDetailSections {
             &self.importance.state,
             &self.review.state,
         ];
-        let partial =
-            states.iter().any(|state| state.load == LoadState::Error) || self.files.state.pending;
+        let partial = states
+            .iter()
+            .any(|state| state.load == LoadState::Error || state.content == ContentState::Partial)
+            || self.files.state.pending;
         WorkbenchViewState {
             load: LoadState::Ready,
             content: if partial {
@@ -448,8 +428,7 @@ mod tests {
 
     #[test]
     fn detail_response_preserves_legacy_fields_and_adds_shared_semantics() {
-        let mut response = response();
-        response.detail.agent_review.has = true;
+        let response = response();
         let encoded = serde_json::to_value(&response).unwrap();
         for field in [
             "repo",
@@ -493,11 +472,8 @@ mod tests {
         assert_eq!(encoded["view"]["stale"], true);
         assert!(encoded.get("checks_json").is_none());
         assert!(encoded.get("files_json").is_none());
-        assert!(encoded.get("agent_review").is_none());
-
         let decoded: PrDetail = serde_json::from_value(encoded.clone()).unwrap();
         let mut expected = response;
-        expected.detail.agent_review = AgentReviewProps::default();
         expected.detail.checks_json = encoded["checks"].to_string();
         assert_eq!(decoded, expected);
     }
@@ -579,6 +555,17 @@ mod tests {
             "Looks good"
         );
         assert_eq!(encoded["view"]["content"], "partial");
+    }
+
+    #[test]
+    fn partial_legacy_review_drives_section_and_overall_partial_states() {
+        let mut detail = detail();
+        detail.review_status = "partial".into();
+        detail.review_started_at = Some("2026-01-02T00:00:01Z".into());
+        let encoded = serde_json::to_value(PrDetail::new(detail, &json!({}), true)).unwrap();
+        assert_eq!(encoded["sections"]["review"]["state"]["content"], "partial");
+        assert_eq!(encoded["view"]["content"], "partial");
+        assert_eq!(encoded["review_started_at"], "2026-01-02T00:00:01Z");
     }
 
     #[test]
