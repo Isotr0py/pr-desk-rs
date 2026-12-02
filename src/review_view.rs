@@ -231,18 +231,6 @@ pub fn dim_label<'a>(key: &'a str, lang: &str) -> std::borrow::Cow<'a, str> {
     }
 }
 
-/// 评审字段可能是 JSON 字符串（旧数据）或内联对象/数组，两种都解析。
-pub fn json_field(rv: &Value, key: &str) -> Option<Value> {
-    let v = &rv[key];
-    if let Some(s) = v.as_str() {
-        serde_json::from_str(s).ok()
-    } else if v.is_null() {
-        None
-    } else {
-        Some(v.clone())
-    }
-}
-
 fn json_field_shape(
     rv: &Value,
     key: &str,
@@ -290,7 +278,7 @@ fn keep_ok<T>(result: Result<T, ViewError>, error: &mut Option<ViewError>) -> Op
 }
 
 /// OCR 评论严重度排序权重：critical → high → medium → low → 其他。
-pub fn severity_rank(s: &str) -> u8 {
+fn severity_rank(s: &str) -> u8 {
     match s {
         "critical" => 0,
         "high" => 1,
@@ -370,7 +358,7 @@ pub fn build_review_markdown(repo: &str, number: i64, rv: &Value, lang: &str) ->
 }
 
 /// OCR 评论位置格式化：path:start-end；start=end 只一个行号；都是 0 只留 path。
-pub fn ocr_comment_location(c: &Value) -> String {
+fn ocr_comment_location(c: &Value) -> String {
     let path = c["path"].as_str().unwrap_or("");
     let start = c["start_line"].as_i64().unwrap_or(0);
     let end = c["end_line"].as_i64().unwrap_or(0);
@@ -405,16 +393,8 @@ fn ocr_comment_rows_from(comments: &[Value]) -> Vec<OcrCommentRow> {
     rows
 }
 
-/// db.get_review 的 "comments" 数组 → 行级评论展示数据（按 severity 分组排序，组内保持原序）。
-pub fn ocr_comment_rows(rv: &Value) -> Vec<OcrCommentRow> {
-    json_field(rv, "comments")
-        .and_then(|comments| comments.as_array().cloned())
-        .map(|comments| ocr_comment_rows_from(&comments))
-        .unwrap_or_default()
-}
-
 /// 体量行组装："XL（+2122/-23，24 个文件）"；label/增删行/文件数全缺时给空串。
-pub fn size_line(rv: &Value, lang: &str) -> String {
+fn size_line(rv: &Value, lang: &str) -> String {
     let label = rv["size_label"].as_str().unwrap_or("");
     let adds = rv["additions"].as_i64();
     let dels = rv["deletions"].as_i64();
@@ -750,7 +730,7 @@ Looks good\n\n\
                 {"path":"src/other.rs", "content":"defaults"}
             ]
         });
-        let rows = ocr_comment_rows(&rv);
+        let rows = review_props(Some(&rv), "zh").comments;
         assert_eq!(
             rows.iter()
                 .map(|row| row.content.as_str())

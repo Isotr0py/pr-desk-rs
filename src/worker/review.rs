@@ -188,7 +188,6 @@ pub(in crate::worker) async fn run_review_task(
             if let Some(snapshot) = ocr_snapshot {
                 match ocr::run_ocr_review_with_diff(
                     cfg,
-                    g,
                     repo,
                     &snapshot.meta,
                     &snapshot.diff,

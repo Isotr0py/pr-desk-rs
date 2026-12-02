@@ -15,7 +15,6 @@ interface KimiClientOptions {
   onData: (data: Uint8Array) => void;
   onControl: (control: KimiControl) => void;
   onStatus: (status: KimiStatus) => void;
-  connectionTimeoutMs?: number;
 }
 
 function errorMessage(payload: unknown): string | null {
@@ -76,7 +75,7 @@ export class KimiClient {
       this.closeSocket();
       this.options.onStatus('error');
       this.options.onControl({ type: 'error', message: 'Terminal connection timed out. Reconnect to try again.' });
-    }, this.options.connectionTimeoutMs ?? 30_000);
+    }, 30_000);
 
     if (this.options.prepare) {
       void this.prepareAndConnect(generation);

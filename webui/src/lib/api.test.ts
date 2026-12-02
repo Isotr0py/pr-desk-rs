@@ -70,17 +70,34 @@ describe('ApiClient', () => {
     expect(fetchMock.mock.calls[1]![0]).toBe('/api/v1/inbox/thread%2Fa%20b/read');
   });
 
-  it('normalizes common notification aliases without changing the canonical inbox shape', async () => {
+  it('preserves the canonical inbox response and defaults only missing added flags', async () => {
+    const row = {
+      id: 'n/1',
+      repo: 'acme/orbit',
+      title: 'Canonical notification',
+      state: 'open',
+      kind: 'PullRequest',
+      reason: 'mention',
+      updated_at: '2026-12-01T10:00:00Z',
+      unread: true,
+      url: 'https://github.com/acme/orbit/pull/1',
+    };
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({
-      notifications: [{ thread_id: 'n/1', repository: { full_name: 'acme/orbit' }, subject: { title: 'Alias notification', type: 'PullRequest', state: 'open', html_url: 'https://github.com/acme/orbit/pull/1' }, subscription_reason: 'mention', updated: '2026-12-01T10:00:00Z', is_unread: true, on_board: true }],
-      hasMore: true,
+      rows: [{ ...row, added: true }, row],
+      has_more: true,
+      page: 2,
+      loading: false,
+      all: true,
     })));
     const client = new ApiClient();
 
-    const inbox = await client.inbox();
-
-    expect(inbox.has_more).toBe(true);
-    expect(inbox.rows[0]).toMatchObject({ id: 'n/1', repo: 'acme/orbit', title: 'Alias notification', kind: 'PullRequest', reason: 'mention', unread: true, added: true });
+    await expect(client.inbox()).resolves.toEqual({
+      rows: [{ ...row, added: true }, { ...row, added: false }],
+      has_more: true,
+      page: 2,
+      loading: false,
+      all: true,
+    });
   });
 
   it('uses the current review, bulk mutation, preview, and same-origin avatar routes', async () => {

@@ -7,7 +7,7 @@ use std::time::Instant;
 use egui::RichText;
 
 use pr_desk_rs::config::{
-    DEFAULT_LLM_BASE_URL, POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, Profile, normalize_llm_base_url,
+    POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, Profile, normalize_llm_base_url,
     normalize_poll_interval_min,
 };
 use pr_desk_rs::i18n::{tr, trf};
@@ -777,15 +777,6 @@ fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     });
 }
 
-fn model_fetch_base(base: &str) -> String {
-    let base = base.trim().trim_end_matches('/');
-    if base.is_empty() {
-        DEFAULT_LLM_BASE_URL.into()
-    } else {
-        base.into()
-    }
-}
-
 fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     field(ui, tr(lang, "settings_llm_base"), |ui| {
         ui.add(
@@ -811,7 +802,7 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
             );
             // 「获取」：用弹窗里正在编辑的 base/key 拉取（无需先保存）
             if ui.button(tr(lang, "settings_fetch_models")).clicked() {
-                let base = model_fetch_base(&app.s_llm_base);
+                let base = normalize_llm_base_url(&app.s_llm_base);
                 let key = app.s_llm_key.clone();
                 let _ = app.cmd_tx.send(Cmd::FetchModels { base, key });
             }
@@ -1004,24 +995,4 @@ pub fn onboarding_window(app: &mut EguiApp, ctx: &egui::Context) {
                 }
             });
         });
-}
-
-/// 测试指令用（与「保存」按钮同函数）。
-pub fn save_settings_pub(app: &mut EguiApp) -> bool {
-    save_settings(app)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_model_form_base_uses_default_instead_of_saved_config() {
-        assert_eq!(model_fetch_base("  "), DEFAULT_LLM_BASE_URL);
-        assert_eq!(model_fetch_base("/"), DEFAULT_LLM_BASE_URL);
-        assert_eq!(
-            model_fetch_base(" https://llm.example.test/v1/ "),
-            "https://llm.example.test/v1"
-        );
-    }
 }

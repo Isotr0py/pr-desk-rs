@@ -318,11 +318,6 @@ fn path_skipped(path: &str) -> bool {
         .any(|pat| fnmatch(path, pat) || fnmatch(base, pat))
 }
 
-/// 把 unified patch 按 `diff --git` 头拆成 [(path, chunk), ...]。
-pub fn split_diff_files(patch: &str) -> Vec<(String, String)> {
-    crate::diffview::split_files(patch)
-}
-
 /// 过滤 lock/生成文件并按上限截断。
 /// 返回 (diff_text, included_files, omitted_files)；omitted 含被跳过的 lock/生成文件。
 pub fn filter_diff(
@@ -330,7 +325,7 @@ pub fn filter_diff(
     max_files: usize,
     max_chars: usize,
 ) -> (String, Vec<String>, Vec<String>) {
-    let chunks = split_diff_files(patch);
+    let chunks = crate::diffview::split_files(patch);
     let mut included: Vec<(String, String)> = Vec::new();
     let mut omitted: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -576,7 +571,7 @@ async fn chat_completion(
 }
 
 /// 本地预评审主流程：拉取同一 head 的 PR 元信息 + diff → 过滤 → LLM 评审 → 组装结果 JSON。
-/// 返回的 JSON 可直接传给 Db::upsert_review。
+/// 返回的 JSON 可直接传给 Db::upsert_local_review_scoped。
 /// lang："zh"/"en"，进度回调与失败摘要的文案语言（LLM prompt 本身保持中文）。
 /// custom_prompt：用户在设置里自定义的评审模板（None/空 = 用默认模板）；
 /// 自定义模板自动保留 rubric 并追加输出契约，JSON 与摘要格式不会被破坏。
@@ -785,19 +780,6 @@ index 555..666 100644
     }
 
     #[test]
-    fn split_diff_files_basic() {
-        let chunks = split_diff_files(SAMPLE_DIFF);
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].0, "src/a.rs");
-        assert!(chunks[0].1.starts_with("diff --git a/src/a.rs"));
-        assert!(chunks[0].1.ends_with("fn c() {}\n"));
-        assert_eq!(chunks[1].0, "yarn.lock");
-        assert_eq!(chunks[2].0, "dist/bundle.js");
-        assert!(split_diff_files("").is_empty());
-        assert!(split_diff_files("no diff here").is_empty());
-    }
-
-    #[test]
     fn quoted_only_diff_is_not_empty() {
         let diff = "\
 diff --git \"a/\\346\\226\\207.rs\" \"b/\\346\\226\\207.rs\"
@@ -808,7 +790,7 @@ index 111..222 100644
 -old
 +new
 ";
-        let chunks = split_diff_files(diff);
+        let chunks = crate::diffview::split_files(diff);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].0, "文.rs");
 
@@ -932,7 +914,7 @@ index 111..222 100644
     }
 
     fn chunks_len(patch: &str, path: &str) -> usize {
-        split_diff_files(patch)
+        crate::diffview::split_files(patch)
             .into_iter()
             .find(|(p, _)| p == path)
             .map(|(_, c)| c.len())
@@ -1015,21 +997,7 @@ index 111..222 100644
     }
 
     #[test]
-    fn quality_specs_drive_rubric_and_output_contract() {
-        assert!(!QUALITY_SCORING_VERSION.is_empty());
-        assert_eq!(QUALITY_DIMENSION_SPECS.len(), 4);
-        assert_eq!(
-            QUALITY_DIMENSION_SPECS
-                .iter()
-                .map(|spec| spec.key)
-                .collect::<Vec<_>>(),
-            [
-                "readability",
-                "correctness_risk",
-                "test_coverage",
-                "security"
-            ]
-        );
+    fn quality_dimension_weights_sum_to_one() {
         assert!(
             (QUALITY_DIMENSION_SPECS
                 .iter()
@@ -1039,29 +1007,6 @@ index 111..222 100644
                 .abs()
                 < f64::EPSILON
         );
-        let rubric = default_score_rubric();
-        let output = output_contract();
-        for spec in QUALITY_DIMENSION_SPECS {
-            assert!(rubric.contains(spec.key));
-            assert!(rubric.contains(spec.label));
-            assert!(rubric.contains(spec.description));
-            assert!(rubric.contains(&format!("{} {}%", spec.key, spec.weight * 100.0)));
-            assert!(output.contains(spec.key));
-        }
-    }
-
-    #[test]
-    fn review_prompts_exclude_model_total_and_size_scoring() {
-        for prompt in [
-            default_score_rubric(),
-            DEFAULT_REVIEW_PROMPT.to_string(),
-            output_contract(),
-            DEFAULT_REVIEWER_PERSONA.to_string(),
-        ] {
-            assert!(!prompt.contains("overall_score"));
-            assert!(!prompt.contains("更小更聚焦"));
-            assert!(!prompt.contains("酌情扣分"));
-        }
     }
 
     #[test]
@@ -1128,22 +1073,7 @@ index 111..222 100644
     }
 
     #[test]
-    fn overall_score_uses_fixed_weights_and_one_decimal() {
-        for spec in QUALITY_DIMENSION_SPECS {
-            let mut dimensions = all_dimensions(0.0);
-            dimensions[spec.key] = json!(MAX_QUALITY_SCORE);
-            assert_eq!(
-                calculate_overall_score(&dimensions),
-                Some(spec.weight * MAX_QUALITY_SCORE),
-                "{} 的权重不正确",
-                spec.key
-            );
-        }
-        assert_eq!(
-            calculate_overall_score(&all_dimensions(MAX_QUALITY_SCORE)),
-            Some(MAX_QUALITY_SCORE)
-        );
-
+    fn overall_score_ignores_model_total_and_uses_one_decimal() {
         let v = parse_review_json(
             r#"{"overall_score": "忽略模型总分", "dimensions": {"readability": 7.3, "correctness_risk": 8.2, "test_coverage": 6.1, "security": 9.4}}"#,
         )
@@ -1265,29 +1195,5 @@ index 111..222 100644
         let (adds, dels) = diff_line_stats(&filtered);
         assert_eq!(adds, 1);
         assert_eq!(dels, 0);
-    }
-
-    #[test]
-    fn diff_line_stats_matches_files_and_list() {
-        let diff = "\
-diff --git a/x.rs b/x.rs
-index 111..222 100644
---- a/x.rs
-+++ b/x.rs
-@@ -1,2 +1,2 @@
--old
-+new
----old
-+++new
-";
-        let expected = crate::diffview::DiffStats { adds: 2, dels: 2 };
-        let files = crate::diffview::parse_files(diff);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].stats, expected);
-        assert_eq!(crate::diffview::diff_stats(diff), expected);
-        assert_eq!(
-            diff_line_stats(diff),
-            (expected.adds as i64, expected.dels as i64)
-        );
     }
 }

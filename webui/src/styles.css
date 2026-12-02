@@ -107,7 +107,6 @@ input, select { color: var(--text); }
 .avatar--org { border-radius: 6px; }
 .avatar--sm { width: 20px; height: 20px; font-size: 11px; }
 .avatar--md { width: 30px; height: 30px; font-size: 12px; }
-.avatar--lg { width: 40px; height: 40px; font-size: 16px; }
 .pr-repo, .pr-author, .detail-author { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .pr-meta > .avatar, .pr-repo > .avatar, .pr-author > .avatar, .detail-author > .avatar { flex: none; }
 .spin { animation: spin .9s linear infinite; }
@@ -121,7 +120,6 @@ input, select { color: var(--text); }
 .brand__wordmark { display: flex; flex-direction: column; gap: 1px; }
 .brand__wordmark strong { font-size: 15px; letter-spacing: -.02em; }
 .brand__wordmark small { color: var(--muted); font-size: 12px; letter-spacing: .04em; }
-.brand--compact .brand__mark { margin: 0; }
 .eyebrow { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; }
 .status-dot { display: inline-block; flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .status-dot--good { color: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }

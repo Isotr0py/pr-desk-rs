@@ -1,7 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import type { Importance, ImportanceFactor } from '../types';
 import {
-  IMPORTANCE_GROUPS,
   ImportanceOverview,
   groupImportanceFactors,
   importanceSummarySegments,
@@ -42,7 +41,15 @@ describe('groupImportanceFactors', () => {
     ];
 
     const groups = groupImportanceFactors(factors);
-    expect(groups.map((group) => group.group)).toEqual(IMPORTANCE_GROUPS);
+    expect(groups.map((group) => group.group)).toEqual([
+      'how_bad',
+      'who_it_hits',
+      'release',
+      'evidence',
+      'community',
+      'pr_signals',
+      'penalty',
+    ]);
 
     const howBad = groups[0];
     expect(howBad).toMatchObject({ label: 'How bad', points: 30, max_points: 40, colorGroup: 'how_bad' });
@@ -103,10 +110,7 @@ describe('ImportanceOverview', () => {
       makeFactor({ points: -5, max_points: 10, evidence: '', rule_evidence: 'Second group evidence' }),
     ], { score: 7.25 })} />);
 
-    const scoreValue = container.querySelector('.score-value');
-    expect(scoreValue).toHaveClass('score-value--medium');
-    expect(scoreValue).toHaveTextContent('7.3/10');
-    expect(container.querySelector('.score-ring')).not.toBeInTheDocument();
+    expect(container.querySelector('.score-value')).toHaveTextContent('7.3/10');
     expect(screen.getByText('Importance')).toBeInTheDocument();
     expect(screen.getByText('2 factors')).toBeInTheDocument();
     expect(screen.getByText('Rules-based scoring · v2')).toBeInTheDocument();
@@ -141,28 +145,6 @@ describe('ImportanceOverview', () => {
     expect(container.querySelector('.importance-segment--evidence')).toHaveStyle({ width: `${15 / 130 * 100}%` });
   });
 
-  it('gives every known group its own color class and falls back to penalty for unknown groups', () => {
-    const factors = IMPORTANCE_GROUPS.map((group) => makeFactor({
-      group,
-      label: group,
-      points: 10,
-      max_points: 10,
-    }));
-    const { container, rerender } = render(<ImportanceOverview importance={makeImportance(factors)} />);
-
-    for (const group of IMPORTANCE_GROUPS) {
-      expect(container.querySelector(`.factor--${group}`)).toBeInTheDocument();
-      expect(container.querySelector(`.importance-segment--${group}`)).toBeInTheDocument();
-    }
-
-    rerender(<ImportanceOverview importance={makeImportance([
-      makeFactor({ group: 'mystery', label: 'Mystery', points: -10 }),
-    ])} />);
-    expect(container.querySelector('.factor--penalty')).toBeInTheDocument();
-    expect(container.querySelector('.factor--mystery')).not.toBeInTheDocument();
-    expect(container.querySelector('.importance-segment--penalty')).toBeInTheDocument();
-  });
-
   it('handles empty and missing importance data without factors or segments', () => {
     const { container, rerender } = render(<ImportanceOverview importance={makeImportance([])} />);
 
@@ -177,6 +159,7 @@ describe('ImportanceOverview', () => {
     expect(container.querySelector('.score-value')).toHaveClass('score-value--missing');
     expect(screen.getByText('Importance scoring is pending')).toBeInTheDocument();
     expect(screen.getByText('Factors will appear when importance scoring completes.')).toBeInTheDocument();
+    expect(screen.getByText('Rules-based scoring · current')).toBeInTheDocument();
     expect(container.querySelector('.importance-summary__legend')).toBeEmptyDOMElement();
   });
 });

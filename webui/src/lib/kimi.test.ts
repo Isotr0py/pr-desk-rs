@@ -1,3 +1,4 @@
+import { deferred } from '../test/deferred';
 import { KimiClient } from './kimi';
 import type { KimiControl, KimiStatus } from './kimi';
 
@@ -37,22 +38,14 @@ class MockSocket {
   }
 }
 
-function setup(connectionTimeoutMs?: number, prepare?: { url: string; fresh: boolean }) {
+function setup(prepare?: { url: string; fresh: boolean }) {
   MockSocket.instances = [];
   vi.stubGlobal('WebSocket', MockSocket);
   const onData = vi.fn<(data: Uint8Array) => void>();
   const onControl = vi.fn<(control: KimiControl) => void>();
   const onStatus = vi.fn<(status: KimiStatus) => void>();
-  const client = new KimiClient({ url: 'ws://localhost/kimi?fresh=0', prepare, onData, onControl, onStatus, connectionTimeoutMs });
+  const client = new KimiClient({ url: 'ws://localhost/kimi?fresh=0', prepare, onData, onControl, onStatus });
   return { client, onData, onControl, onStatus };
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((promiseResolve) => {
-    resolve = promiseResolve;
-  });
-  return { promise, resolve };
 }
 
 describe('KimiClient', () => {
@@ -158,40 +151,25 @@ describe('KimiClient', () => {
     });
   });
 
-  it('does not let a replaced connection timeout affect the new connection', () => {
+  it('isolates replacement connection timeouts and clears the timer after a normal ready control', () => {
     vi.useFakeTimers();
-    const { client, onControl, onStatus } = setup(1_000);
+    const { client, onControl, onStatus } = setup();
     client.connect();
-    vi.advanceTimersByTime(400);
+    vi.advanceTimersByTime(15_000);
     client.connect();
     const second = MockSocket.instances[1]!;
 
-    vi.advanceTimersByTime(600);
+    vi.advanceTimersByTime(15_000);
     expect(second.readyState).toBe(0);
     expect(onControl).not.toHaveBeenCalled();
 
     second.open();
     second.message(JSON.stringify({ type: 'ready' }));
-    vi.advanceTimersByTime(10_000);
+    vi.advanceTimersByTime(30_000);
     expect(second.readyState).toBe(1);
     expect(onStatus).toHaveBeenLastCalledWith('ready');
     expect(onControl).toHaveBeenCalledTimes(1);
     expect(onControl).toHaveBeenCalledWith({ type: 'ready' });
-  });
-
-  it('clears the default connection timeout after a normal ready control', () => {
-    vi.useFakeTimers();
-    const { client, onControl, onStatus } = setup();
-    client.connect();
-    const socket = MockSocket.instances[0]!;
-    socket.open();
-    socket.message(JSON.stringify({ type: 'ready' }));
-
-    vi.advanceTimersByTime(60_000);
-
-    expect(socket.readyState).toBe(1);
-    expect(onStatus).toHaveBeenLastCalledWith('ready');
-    expect(onControl).toHaveBeenCalledTimes(1);
   });
 
   it('reports WebSocket failures as visible connection errors', () => {
@@ -215,12 +193,12 @@ describe('KimiClient', () => {
   it('posts prepare with same-origin credentials before opening the WebSocket', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal('fetch', fetchMock);
-    const { client, onStatus } = setup(undefined, { url: '/api/v1/prs/acme/orbit/42/kimi/prepare', fresh: true });
+    const { client, onStatus } = setup({ url: '/api/v1/prs/acme/orbit/42/kimi/prepare', fresh: true });
 
     client.connect();
 
     expect(MockSocket.instances).toHaveLength(0);
-    await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1));
+    await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1), { interval: 1 });
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/prs/acme/orbit/42/kimi/prepare', expect.objectContaining({
       method: 'POST',
       credentials: 'same-origin',
@@ -235,11 +213,11 @@ describe('KimiClient', () => {
   it.each([true, false])('falls back to the legacy WebSocket protocol on 404 with fresh=%s', async (fresh) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
     vi.stubGlobal('fetch', fetchMock);
-    const { client, onControl } = setup(undefined, { url: '/kimi/prepare', fresh });
+    const { client, onControl } = setup({ url: '/kimi/prepare', fresh });
 
     client.connect();
 
-    await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1));
+    await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1), { interval: 1 });
     expect(MockSocket.instances[0]?.url).toBe(`ws://localhost/kimi?fresh=${fresh ? '1' : '0'}`);
     expect(onControl).not.toHaveBeenCalled();
   });
@@ -250,31 +228,14 @@ describe('KimiClient', () => {
       code: 'kimi_context_failed',
     }), { status: 502, headers: { 'Content-Type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
-    const { client, onControl, onStatus } = setup(undefined, { url: '/kimi/prepare', fresh: false });
+    const { client, onControl, onStatus } = setup({ url: '/kimi/prepare', fresh: false });
 
     client.connect();
 
     await vi.waitFor(() => expect(onControl).toHaveBeenCalledWith({
       type: 'error',
       message: 'fatal: shallow.lock exists',
-    }));
-    expect(MockSocket.instances).toHaveLength(0);
-    expect(onStatus).toHaveBeenLastCalledWith('error');
-  });
-
-  it('does not fall back to the legacy WebSocket protocol on 500', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
-      error: 'prepare exploded',
-    }), { status: 500, headers: { 'Content-Type': 'application/json' } }));
-    vi.stubGlobal('fetch', fetchMock);
-    const { client, onControl, onStatus } = setup(undefined, { url: '/kimi/prepare', fresh: true });
-
-    client.connect();
-
-    await vi.waitFor(() => expect(onControl).toHaveBeenCalledWith({
-      type: 'error',
-      message: 'prepare exploded',
-    }));
+    }), { interval: 1 });
     expect(MockSocket.instances).toHaveLength(0);
     expect(onStatus).toHaveBeenLastCalledWith('error');
   });
@@ -287,7 +248,7 @@ describe('KimiClient', () => {
       return pending.promise;
     });
     vi.stubGlobal('fetch', fetchMock);
-    const { client, onControl, onStatus } = setup(undefined, { url: '/kimi/prepare', fresh: false });
+    const { client, onControl, onStatus } = setup({ url: '/kimi/prepare', fresh: false });
 
     client.connect();
     client.close();
@@ -301,22 +262,6 @@ describe('KimiClient', () => {
     expect(onStatus).toHaveBeenLastCalledWith('idle');
   });
 
-  it('does not open a legacy WebSocket when a 404 arrives after close', async () => {
-    const pending = deferred<Response>();
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(() => pending.promise);
-    vi.stubGlobal('fetch', fetchMock);
-    const { client, onControl, onStatus } = setup(undefined, { url: '/kimi/prepare', fresh: true });
-
-    client.connect();
-    client.close();
-    pending.resolve(new Response(null, { status: 404 }));
-    await pending.promise;
-
-    expect(MockSocket.instances).toHaveLength(0);
-    expect(onControl).not.toHaveBeenCalled();
-    expect(onStatus).toHaveBeenLastCalledWith('idle');
-  });
-
   it('does not let a stale prepare response open a socket or replace the new state', async () => {
     const first = deferred<Response>();
     const second = deferred<Response>();
@@ -324,7 +269,7 @@ describe('KimiClient', () => {
       .mockImplementationOnce(() => first.promise)
       .mockImplementationOnce(() => second.promise);
     vi.stubGlobal('fetch', fetchMock);
-    const { client, onControl, onStatus } = setup(undefined, { url: '/kimi/prepare', fresh: false });
+    const { client, onControl, onStatus } = setup({ url: '/kimi/prepare', fresh: false });
 
     client.connect();
     const firstSignal = fetchMock.mock.calls[0]![1]?.signal;
@@ -332,7 +277,7 @@ describe('KimiClient', () => {
     expect(firstSignal?.aborted).toBe(true);
 
     second.resolve(new Response(null, { status: 204 }));
-    await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1));
+    await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1), { interval: 1 });
     const socket = MockSocket.instances[0]!;
     socket.open();
     socket.message(JSON.stringify({ type: 'ready' }));

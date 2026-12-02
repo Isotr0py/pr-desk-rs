@@ -132,7 +132,7 @@ mod tests {
         assert!(!db.pr_exists("o/r", 2).unwrap());
         assert!(db.get_review("o/r", 1).unwrap().is_none());
         assert!(!db.is_tombstoned("o/r", 1).unwrap());
-        assert!(db.outbox_drain_scoped("", 0).unwrap().is_empty());
+        assert!(db.outbox_drain_for_sync("").unwrap().is_empty());
         assert!(dst.list_pr_keys().unwrap().is_empty());
     }
 }

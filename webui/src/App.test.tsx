@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
+import type { useWorkbench } from './state/useWorkbench';
 import { makeBootstrap, makeDetail, makeInbox, makeRow } from './test/fixtures';
 import type { InboxPage, InboxRow, PrDetail, PrKey, PrRow } from './types';
 import { readyView } from './state/viewState';
@@ -29,7 +30,7 @@ vi.mock('./state/useWorkbench', () => ({
   useWorkbench: () => useWorkbenchMock(),
 }));
 
-function useWorkbenchMock() {
+function useWorkbenchMock(): ReturnType<typeof useWorkbench> {
   const [selected, setSelected] = useState<PrKey | null>(scenario.selected);
   const [preview, setPreview] = useState<{ row: InboxRow; key: PrKey | null } | null>(scenario.preview ?? null);
   const rows = scenario.rows ?? [makeRow()];
@@ -109,17 +110,6 @@ describe('App detail layout', () => {
     expect(container.querySelector('.app-shell')).not.toHaveClass('has-detail', 'detail-focused');
   });
 
-  it('shows selected pull request details in the default overlay state', () => {
-    scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: makeDetail() };
-    const { container } = renderApp();
-
-    expect(container.querySelector('.app-shell')).toHaveClass('has-detail');
-    expect(container.querySelector('.app-shell')).not.toHaveClass('detail-focused');
-    expect(container.querySelector('.list-pane')).toBeInTheDocument();
-    expect(screen.getByRole('complementary', { name: 'Details for acme/orbit #42' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Expand details to full width' })).toBeInTheDocument();
-  });
-
   it('keeps a loading detail skeleton while the selected pull request loads', () => {
     scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: null };
     const { container } = renderApp();
@@ -128,12 +118,16 @@ describe('App detail layout', () => {
     expect(screen.queryByText('Select a pull request')).not.toBeInTheDocument();
   });
 
-  it('switches between full-width details and the overlay view', () => {
+  it('shows selected details in an overlay and switches to full width', () => {
     scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: makeDetail() };
     const { container } = renderApp();
 
+    expect(container.querySelector('.app-shell')).toHaveClass('has-detail');
     expect(container.querySelector('.app-shell')).not.toHaveClass('detail-focused');
     expect(container.querySelector('.list-pane')).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'Details for acme/orbit #42' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Expand details to full width' })).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole('button', { name: 'Expand details to full width' }));
     expect(container.querySelector('.app-shell')).toHaveClass('detail-focused');
     expect(screen.getByRole('button', { name: 'Restore overlay view' })).toBeInTheDocument();
@@ -146,21 +140,10 @@ describe('App detail layout', () => {
     expect(screen.getByRole('button', { name: 'Expand details to full width' })).toBeInTheDocument();
   });
 
-  it('closes focused details back to the full width list', () => {
-    scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: makeDetail() };
-    const { container } = renderApp();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Expand details to full width' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Close pull request details' }));
-
-    expect(container.querySelector('.app-shell')).not.toHaveClass('has-detail', 'detail-focused');
-    expect(container.querySelector('.detail-panel')).not.toBeInTheDocument();
-    expect(container.querySelector('.list-pane')).toBeInTheDocument();
-  });
-
   it.each([
     ['Escape', (_container: HTMLElement) => fireEvent.keyDown(window, { key: 'Escape' })],
     ['the backdrop', (container: HTMLElement) => fireEvent.click(container.querySelector('.mobile-detail-backdrop')!)],
+    ['the close button', (_container: HTMLElement) => fireEvent.click(screen.getByRole('button', { name: 'Close pull request details' }))],
   ])('resets focused details to the full-width list when closing with %s', (_name, close) => {
     scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: makeDetail() };
     const { container } = renderApp();

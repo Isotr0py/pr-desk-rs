@@ -33,6 +33,7 @@ impl BackdropRequest {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub fn dark(self) -> bool {
         match self {
             Self::Opaque { dark } | Self::Glass { dark } => dark,

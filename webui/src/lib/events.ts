@@ -6,7 +6,6 @@ interface EventsClientOptions {
   url: string;
   onEvent: (event: ServerEvent) => void;
   onStatus: (status: ConnectionStatus) => void;
-  reconnect?: boolean;
 }
 
 export class EventsClient {
@@ -15,11 +14,8 @@ export class EventsClient {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private lastSeq: number | null = null;
-  private readonly reconnect: boolean;
 
-  constructor(private readonly options: EventsClientOptions) {
-    this.reconnect = options.reconnect ?? true;
-  }
+  constructor(private readonly options: EventsClientOptions) {}
 
   connect(): void {
     this.stopped = false;
@@ -54,7 +50,7 @@ export class EventsClient {
     socket.onclose = () => {
       if (socket !== this.socket) return;
       this.socket = null;
-      if (this.stopped || !this.reconnect) {
+      if (this.stopped) {
         this.options.onStatus('closed');
         return;
       }

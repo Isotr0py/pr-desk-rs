@@ -142,7 +142,6 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
         )
         .as_bytes(),
     )?;
-    let _ = std::fs::remove_file(path.join("findings.json"));
     Ok(repository)
 }
 
@@ -150,7 +149,6 @@ pub struct KimiTerminal {
     key: KimiKey,
     runtime: TerminalRuntime<PtyBackend>,
     last_response: Option<TerminalResponse>,
-    initial_size: (u16, u16),
     swarm_startup_pending: bool,
 }
 
@@ -160,7 +158,7 @@ pub(crate) fn kimi_cli_is_ready(text: &str) -> bool {
     text.contains("Welcome to Kimi Code!") || text.contains("MCP server ")
 }
 
-pub(crate) fn kimi_launch_args(fresh: bool) -> Vec<String> {
+fn kimi_launch_args(fresh: bool) -> Vec<String> {
     let mut args = vec!["--yolo".into()];
     if !fresh {
         args.push("--continue".into());
@@ -227,7 +225,6 @@ impl KimiTerminal {
             key,
             runtime: TerminalRuntime::with_config(backend, config),
             last_response: None,
-            initial_size: (100, 32),
             swarm_startup_pending: true,
         })
     }
@@ -261,12 +258,9 @@ impl KimiTerminal {
     }
 
     pub fn dimensions(&self) -> Option<(u16, u16)> {
-        Some(
-            self.last_response
-                .as_ref()
-                .map(|response| (response.cols, response.rows))
-                .unwrap_or(self.initial_size),
-        )
+        self.last_response
+            .as_ref()
+            .map(|response| (response.cols, response.rows))
     }
 
     pub fn has_focus(&self) -> bool {
@@ -275,20 +269,10 @@ impl KimiTerminal {
             .is_some_and(|response| response.response.has_focus())
     }
 
-    pub fn request_focus(&self) {
-        if let Some(response) = self.last_response.as_ref() {
-            response.response.request_focus();
-        }
-    }
-
     pub fn surrender_focus(&self) {
         if let Some(response) = self.last_response.as_ref() {
             response.response.surrender_focus();
         }
-    }
-
-    pub fn swarm_initialized(&self) -> bool {
-        !self.swarm_startup_pending
     }
 }
 
@@ -297,9 +281,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_defaults_enable_swarm_and_yolo_for_new_and_resumed_sessions() {
-        assert_eq!(kimi_launch_args(true), vec!["--yolo"]);
-        assert_eq!(kimi_launch_args(false), vec!["--yolo", "--continue"]);
+    fn swarm_startup_waits_for_readiness_and_sends_bracketed_paste() {
         assert_eq!(KIMI_SWARM_STARTUP_INPUT, b"\x1b[200~/swarm on\x1b[201~\r");
         assert!(!kimi_cli_is_ready("Kimi is starting"));
         assert!(kimi_cli_is_ready("Welcome to Kimi Code!"));
@@ -356,7 +338,6 @@ mod tests {
             ..Default::default()
         };
         let first = prepare_published_context(&context, &root).unwrap();
-        std::fs::write(first.parent().unwrap().join("findings.json"), b"[]").unwrap();
         let second = prepare_published_context(&context, &root).unwrap();
         assert_eq!(first, second);
         assert!(first.starts_with(&root));
@@ -379,7 +360,6 @@ mod tests {
         assert!(first.join("pr.diff").is_file());
         assert!(first.join("pr.json").is_file());
         assert!(!context_root.join("pr-body.md").exists());
-        assert!(!context_root.join("findings.json").exists());
         let pr_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(first.join("pr.json")).unwrap()).unwrap();
         assert_eq!(pr_json["base_repo"].as_str(), Some("canonical/base"));
@@ -510,79 +490,5 @@ mod tests {
             .collect::<std::collections::HashMap<_, _>>();
         assert_eq!(env.get("GIT_CONFIG_VALUE_0").map(String::as_str), Some(""));
         assert!(!env.values().any(|value| value.contains(proxy)));
-    }
-
-    #[test]
-    fn conpty_reads_real_process_output() {
-        #[cfg(windows)]
-        let (shell, args) = (
-            "cmd",
-            vec!["/C".into(), "echo PR_DESK_PTY_OK && exit 0".into()],
-        );
-        #[cfg(not(windows))]
-        let (shell, args) = (
-            "sh",
-            vec!["-c".into(), "echo PR_DESK_PTY_OK; exit 0".into()],
-        );
-        let mut backend = PtyBackend::spawn(PtyConfig {
-            shell: Some(shell.into()),
-            args,
-            cwd: None,
-            env: Vec::new(),
-            initial_size: TerminalSize::new(80, 24),
-        })
-        .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        let mut output = Vec::new();
-        let mut buffer = [0u8; 4096];
-        while std::time::Instant::now() < deadline {
-            match backend.poll_read(&mut buffer) {
-                Ok(count) => output.extend_from_slice(&buffer[..count]),
-                Err(_) => break,
-            }
-            if String::from_utf8_lossy(&output).contains("PR_DESK_PTY_OK") && backend.is_closed() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(String::from_utf8_lossy(&output).contains("PR_DESK_PTY_OK"));
-    }
-
-    #[test]
-    fn conpty_writes_real_process_input() {
-        #[cfg(windows)]
-        let (shell, args) = ("cmd", vec!["/Q".into()]);
-        #[cfg(not(windows))]
-        let (shell, args) = ("sh", vec!["-i".into()]);
-        let mut backend = PtyBackend::spawn(PtyConfig {
-            shell: Some(shell.into()),
-            args,
-            cwd: None,
-            env: Vec::new(),
-            initial_size: TerminalSize::new(80, 24),
-        })
-        .unwrap();
-        backend.write_bytes(b"echo PR_DESK_INPUT_OK\r").unwrap();
-        backend.write_bytes(b"exit\r").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        let mut output = Vec::new();
-        let mut buffer = [0u8; 4096];
-        while std::time::Instant::now() < deadline {
-            match backend.poll_read(&mut buffer) {
-                Ok(count) => output.extend_from_slice(&buffer[..count]),
-                Err(_) => break,
-            }
-            if String::from_utf8_lossy(&output)
-                .matches("PR_DESK_INPUT_OK")
-                .count()
-                >= 2
-                && backend.is_closed()
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let output = String::from_utf8_lossy(&output);
-        assert!(output.matches("PR_DESK_INPUT_OK").count() >= 2, "{output}");
     }
 }

@@ -32,8 +32,6 @@ const MAX_DECISION_CONTEXT_CHARS: usize = 32 * 1024;
 const MAX_OPTION_LABEL_CHARS: usize = 1000;
 const MAX_OPTION_DETAIL_CHARS: usize = 8000;
 const MAX_STREAM_SESSION_ID_CHARS: usize = 512;
-const MAX_RAW_EVENTS: usize = 512;
-const MAX_RAW_EVENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_CHARS: usize = 1000;
 const MAX_STDERR_ERROR_CHARS: usize = 6000;
@@ -383,29 +381,6 @@ pub fn parse_agent_report(
     Ok(report)
 }
 
-pub fn validate_previous_findings_coverage(
-    report: &AgentReport,
-    previous_open_fingerprints: &[String],
-) -> Vec<String> {
-    let mut accounted = HashSet::<&str>::new();
-    for finding in &report.findings {
-        if let Some(id) = &finding.id {
-            accounted.insert(id);
-        }
-        if let Some(fingerprint) = &finding.fingerprint {
-            accounted.insert(fingerprint);
-        }
-    }
-    for resolved in &report.resolved_findings {
-        accounted.insert(&resolved.fingerprint);
-    }
-    previous_open_fingerprints
-        .iter()
-        .filter(|fingerprint| !accounted.contains(fingerprint.as_str()))
-        .cloned()
-        .collect()
-}
-
 pub fn build_review_prompt(
     snapshot: &PrSnapshot,
     parent_head_sha: Option<&str>,
@@ -685,39 +660,6 @@ pub struct AgentRunRequest {
 pub struct AgentRunOutcome {
     pub session_id: Option<String>,
     pub report: AgentReport,
-    pub raw_events: Vec<Value>,
-}
-
-struct RawEventBuffer {
-    events: VecDeque<Value>,
-    bytes: usize,
-}
-
-impl RawEventBuffer {
-    fn new() -> Self {
-        Self {
-            events: VecDeque::new(),
-            bytes: 0,
-        }
-    }
-
-    fn push(&mut self, event: Value) {
-        let size = serde_json::to_vec(&event).map_or(0, |json| json.len());
-        if size > MAX_RAW_EVENT_BYTES {
-            return;
-        }
-        while self.events.len() >= MAX_RAW_EVENTS
-            || (!self.events.is_empty() && self.bytes + size > MAX_RAW_EVENT_BYTES)
-        {
-            if let Some(removed) = self.events.pop_front() {
-                self.bytes = self
-                    .bytes
-                    .saturating_sub(serde_json::to_vec(&removed).map_or(0, |json| json.len()));
-            }
-        }
-        self.bytes += size;
-        self.events.push_back(event);
-    }
 }
 
 fn push_stderr_tail(tail: &mut VecDeque<String>, line: String) {
@@ -804,7 +746,6 @@ pub async fn run_kimi(
     let mut stderr_done = false;
     let mut exit_status = None;
     let mut stderr_tail = VecDeque::new();
-    let mut raw_events = RawEventBuffer::new();
     let mut session_id = None;
     let mut assistant_text = None;
     let mut result_text = None;
@@ -846,7 +787,6 @@ pub async fn run_kimi(
                             }
                         }
                         progress(stream_progress(&raw));
-                        raw_events.push(raw);
                     }
                     Ok(None) => stdout_done = true,
                     Err(error) => {
@@ -901,7 +841,6 @@ pub async fn run_kimi(
     Ok(AgentRunOutcome {
         session_id: session_id.or_else(|| request.session_id.clone()),
         report,
-        raw_events: raw_events.events.into_iter().collect(),
     })
 }
 
@@ -959,13 +898,20 @@ mod tests {
         let fenced = parse_agent_report(&format!("```json\n{text}\n```"), &snapshot, None).unwrap();
         assert_eq!(plain, fenced);
         assert_eq!(plain.findings[0].id.as_deref(), Some("old-id"));
+        let fingerprint = finding_fingerprint("src/lib.rs", "bug", "null pointer panic");
         assert_eq!(
             plain.findings[0].fingerprint.as_deref(),
-            Some(finding_fingerprint("src/lib.rs", "bug", "null pointer panic").as_str())
+            Some(fingerprint.as_str())
         );
         assert_ne!(
             plain.findings[0].fingerprint.as_deref(),
             Some("agent-forged")
+        );
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(
+            fingerprint,
+            finding_fingerprint("src/other.rs", "bug", "null pointer panic")
         );
     }
 
@@ -1059,42 +1005,6 @@ mod tests {
         let mut report = report_json(&snapshot);
         report["summary"] = json!("x".repeat(MAX_SUMMARY_CHARS + 1));
         assert!(parse_agent_report(&report.to_string(), &snapshot, None).is_err());
-    }
-
-    #[test]
-    fn fingerprint_is_stable_under_title_case_and_whitespace() {
-        let first = finding_fingerprint("src/lib.rs", "bug", " Null   Pointer\nPanic ");
-        let second = finding_fingerprint("src/lib.rs", "bug", "null pointer panic");
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 64);
-        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_ne!(
-            first,
-            finding_fingerprint("src/other.rs", "bug", "null pointer panic")
-        );
-    }
-
-    #[test]
-    fn previous_findings_coverage_accepts_id_fingerprint_and_resolutions() {
-        let snapshot = snapshot();
-        let report =
-            parse_agent_report(&report_json(&snapshot).to_string(), &snapshot, None).unwrap();
-        let current_fingerprint = report.findings[0].fingerprint.clone().unwrap();
-        let previous = vec!["old-id".into(), current_fingerprint, "missing".into()];
-        assert_eq!(
-            validate_previous_findings_coverage(&report, &previous),
-            vec!["missing"]
-        );
-
-        let mut resolved = report_json(&snapshot);
-        resolved["findings"] = json!([]);
-        resolved["resolved_findings"] = json!([{
-            "fingerprint": "old-id",
-            "status": "fixed",
-            "note": "已增加 None 分支"
-        }]);
-        let resolved = parse_agent_report(&resolved.to_string(), &snapshot, None).unwrap();
-        assert!(validate_previous_findings_coverage(&resolved, &previous).len() == 2);
     }
 
     #[test]

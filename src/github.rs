@@ -1,48 +1,12 @@
 //! GitHub API 客户端：PR 快照、评论、评审、合并及仓库状态查询。
 //! 按 X-RateLimit-Resource 记录各资源池配额；core 兼容句柄供现有 UI 状态栏读取。
 
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 const API: &str = "https://api.github.com";
-
-fn immutable_file_cache_path(
-    root: &Path,
-    repo: &str,
-    path: &str,
-    git_ref: &str,
-) -> Option<PathBuf> {
-    if git_ref.len() != 40 || !git_ref.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let key = format!("{repo}\0{git_ref}\0{path}");
-    Some(root.join(format!("{:x}.bin", Sha256::digest(key.as_bytes()))))
-}
-
-fn write_immutable_file_cache(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("系统时钟不可用")?
-        .as_nanos();
-    let part = path.with_extension(format!("part-{}-{nanos}", std::process::id()));
-    std::fs::write(&part, bytes)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&part);
-        return Ok(());
-    }
-    if let Err(error) = std::fs::rename(&part, path) {
-        let _ = std::fs::remove_file(&part);
-        return Err(error.into());
-    }
-    Ok(())
-}
 
 /// URL 路径段转义（percent-encode，保留 RFC 3986 unreserved 字符）。
 /// GitHub login 名义上只含 [A-Za-z0-9-]，但 bot 账号（如 claude[bot]）带方括号，
@@ -122,60 +86,25 @@ pub fn aggregate_check_states(states: impl IntoIterator<Item = CheckState>) -> S
     }
 }
 
-/// 聚合 check runs → ci_status；neutral/skipped 归一为成功，stale/未知终态保持 pending。
-pub fn aggregate_ci(runs: &[Value]) -> String {
-    aggregate_check_states(
-        runs.iter().map(|run| {
-            CheckState::from_check_run(run["status"].as_str(), run["conclusion"].as_str())
-        }),
-    )
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RateLimitObservation {
-    remaining: u64,
-    sequence: u64,
-}
-
-/// 各 GitHub 资源池最近一次按请求顺序确认的剩余配额。
+/// 各 GitHub 资源池最近一次按请求顺序确认的配额序号。
 #[derive(Debug, Default)]
-pub struct RateLimitPools {
-    pools: std::collections::HashMap<String, RateLimitObservation>,
+struct RateLimitPools {
+    pools: std::collections::HashMap<String, u64>,
     next_sequence: u64,
 }
 
 impl RateLimitPools {
-    pub fn remaining(&self, resource: &str) -> Option<u64> {
-        self.pools.get(resource).map(|pool| pool.remaining)
-    }
-
-    pub fn snapshot(&self) -> std::collections::HashMap<String, u64> {
-        self.pools
-            .iter()
-            .map(|(resource, pool)| (resource.clone(), pool.remaining))
-            .collect()
-    }
-
     fn begin_request(&mut self) -> u64 {
         self.next_sequence += 1;
         self.next_sequence
     }
 
-    fn record(&mut self, sequence: u64, resource: &str, remaining: u64) -> bool {
-        let pool = self
-            .pools
-            .entry(resource.to_string())
-            .or_insert(RateLimitObservation {
-                remaining,
-                sequence: 0,
-            });
-        if sequence < pool.sequence {
+    fn record(&mut self, sequence: u64, resource: &str) -> bool {
+        let previous = self.pools.entry(resource.to_string()).or_default();
+        if sequence < *previous {
             return false;
         }
-        *pool = RateLimitObservation {
-            remaining,
-            sequence,
-        };
+        *previous = sequence;
         true
     }
 }
@@ -310,23 +239,9 @@ impl GitHub {
         })
     }
 
-    /// core 池的兼容共享句柄；新调用方应使用 `rate_limits_handle` 读取各资源池。
+    /// core 池的兼容共享句柄（worker 写入，UI 状态栏读取）。
     pub fn rate_limit_handle(&self) -> Arc<Mutex<Option<u64>>> {
         self.rate_limit.clone()
-    }
-
-    pub fn rate_limits_handle(&self) -> Arc<Mutex<RateLimitPools>> {
-        self.rate_limits.clone()
-    }
-
-    /// 当前已知的 core 剩余配额（未观察过 core 响应时为 None）。
-    #[allow(dead_code)]
-    pub fn rate_limit_remaining(&self) -> Option<u64> {
-        *self.rate_limit.lock().unwrap()
-    }
-
-    pub fn rate_limit_remaining_for(&self, resource: &str) -> Option<u64> {
-        self.rate_limits.lock().unwrap().remaining(resource)
     }
 
     fn record_rate_limit(&self, sequence: u64, headers: &reqwest::header::HeaderMap) {
@@ -342,13 +257,7 @@ impl GitHub {
             .and_then(|value| value.to_str().ok())
             .filter(|resource| !resource.is_empty())
             .unwrap_or("core");
-        if self
-            .rate_limits
-            .lock()
-            .unwrap()
-            .record(sequence, resource, remaining)
-            && resource == "core"
-        {
+        if self.rate_limits.lock().unwrap().record(sequence, resource) && resource == "core" {
             *self.rate_limit.lock().unwrap() = Some(remaining);
         }
     }
@@ -403,67 +312,6 @@ impl GitHub {
             anyhow::bail!("GitHub diff {}: {}", resp.status(), repo);
         }
         Ok(resp.text().await?)
-    }
-
-    /// 拉取单个文件在指定 ref（sha/分支）下的原始内容
-    /// （GET /repos/{repo}/contents/{path}?ref={git_ref}，Accept: raw）。
-    /// 404 / 超过 1MB / 前 8000 字节含 NUL（二进制）→ Ok(None)，调用方跳过。
-    pub async fn fetch_file_content(
-        &self,
-        repo: &str,
-        path: &str,
-        git_ref: &str,
-    ) -> Result<Option<Vec<u8>>> {
-        let cache_path =
-            immutable_file_cache_path(&crate::data_dir().join("ocr-files"), repo, path, git_ref);
-        if let Some(bytes) = cache_path
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-        {
-            return Ok(Some(bytes));
-        }
-        let mut url = reqwest::Url::parse(&format!("{API}/repos/{repo}/contents/"))?;
-        for seg in path.split('/') {
-            url.path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("URL 拼接失败"))?
-                .push(seg);
-        }
-        url.query_pairs_mut().append_pair("ref", git_ref);
-        let resp = self
-            .send(
-                self.client
-                    .get(url)
-                    .header("Accept", "application/vnd.github.raw"),
-            )
-            .await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            anyhow::bail!(
-                "GitHub contents {}:{} @{}: {}",
-                repo,
-                path,
-                git_ref,
-                resp.status()
-            );
-        }
-        // 超过 1MB 直接跳过（content-length 先知，兜底再按实际体判断）
-        if resp.content_length().is_some_and(|n| n > 1024 * 1024) {
-            return Ok(None);
-        }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > 1024 * 1024 {
-            return Ok(None);
-        }
-        let head = &bytes[..bytes.len().min(8000)];
-        if head.contains(&0) {
-            return Ok(None);
-        }
-        if let Some(path) = cache_path {
-            let _ = write_immutable_file_cache(&path, &bytes);
-        }
-        Ok(Some(bytes.to_vec()))
     }
 
     /// 拉取单个 PR 的元信息（GET /repos/{repo}/pulls/{number}，返回原始 JSON）。
@@ -569,11 +417,6 @@ impl GitHub {
             })))
             .await?;
         check_write_response(resp, &format!("GitHub merge {repo} #{number}")).await
-    }
-
-    /// 拉取通知列表（all=true 连已读也拉，否则只返回未读；需要 token，匿名调用会 401）。
-    pub async fn fetch_notifications(&self, all: bool) -> Result<Vec<Notification>> {
-        Ok(self.fetch_notifications_page(all, 1).await?.0)
     }
 
     /// 分页拉取通知：page 从 1 开始；返回 (本页通知, 是否还有下一页)。
@@ -1254,19 +1097,6 @@ fn parse_issue_response(
 }
 
 #[cfg(test)]
-fn parse_importance_response(
-    body: &Value,
-    items: &[(String, i64)],
-    out: &mut std::collections::HashMap<(String, i64), crate::importance::ImportanceScore>,
-) {
-    let mut inputs = std::collections::HashMap::new();
-    parse_importance_inputs(body, items, &mut inputs);
-    for (key, pr) in inputs {
-        out.insert(key, crate::importance::score_pr(&pr));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
@@ -1721,13 +1551,6 @@ mod tests {
         }
     }
 
-    fn run(status: &str, conclusion: Option<&str>) -> Value {
-        match conclusion {
-            Some(c) => serde_json::json!({"name": "n", "status": status, "conclusion": c}),
-            None => serde_json::json!({"name": "n", "status": status, "conclusion": null}),
-        }
-    }
-
     #[test]
     fn check_state_normalizes_checks_and_legacy_statuses() {
         for conclusion in ["success", "neutral", "skipped"] {
@@ -1740,14 +1563,22 @@ mod tests {
                 "success"
             );
         }
-        for conclusion in ["failure", "timed_out", "cancelled", "startup_failure"] {
+        for conclusion in [
+            "failure",
+            "timed_out",
+            "cancelled",
+            "action_required",
+            "startup_failure",
+        ] {
             assert_eq!(
                 CheckState::from_check_run(Some("completed"), Some(conclusion)),
                 CheckState::Failure
             );
         }
         for (status, conclusion) in [
+            ("queued", None),
             ("in_progress", None),
+            ("waiting", None),
             ("completed", None),
             ("completed", Some("stale")),
             ("completed", Some("future_unknown_state")),
@@ -1776,16 +1607,14 @@ mod tests {
         let mut pools = RateLimitPools::default();
         let old = pools.begin_request();
         let new = pools.begin_request();
-        assert!(pools.record(new, "core", 90));
-        assert!(!pools.record(old, "core", 99));
-        assert_eq!(pools.remaining("core"), Some(90));
+        assert!(pools.record(new, "core"));
+        assert!(!pools.record(old, "core"));
 
         let graphql = pools.begin_request();
-        assert!(pools.record(graphql, "graphql", 7));
-        assert!(!pools.record(old, "graphql", 80));
-        assert_eq!(pools.remaining("graphql"), Some(7));
-        assert_eq!(pools.remaining("core"), Some(90));
-        assert_eq!(pools.snapshot().len(), 2);
+        assert!(pools.record(graphql, "graphql"));
+        assert!(!pools.record(old, "graphql"));
+        assert_eq!(pools.pools.get("core"), Some(&new));
+        assert_eq!(pools.pools.get("graphql"), Some(&graphql));
     }
 
     #[test]
@@ -1811,45 +1640,32 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_ci_empty_is_none() {
-        assert_eq!(aggregate_ci(&[]), "none");
-    }
-
-    #[test]
-    fn aggregate_ci_success() {
-        let runs = vec![
-            run("completed", Some("success")),
-            run("completed", Some("skipped")),
-        ];
-        assert_eq!(aggregate_ci(&runs), "success");
-    }
-
-    #[test]
-    fn aggregate_ci_failure_variants() {
-        for c in ["failure", "timed_out", "cancelled", "action_required"] {
-            let runs = vec![run("completed", Some("success")), run("completed", Some(c))];
-            assert_eq!(aggregate_ci(&runs), "failure", "conclusion={c}");
+    fn aggregate_check_states_combines_states() {
+        for (name, states, expected) in [
+            ("empty", vec![], "none"),
+            (
+                "success",
+                vec![CheckState::Success, CheckState::Success],
+                "success",
+            ),
+            (
+                "pending",
+                vec![CheckState::Success, CheckState::Pending],
+                "pending",
+            ),
+            (
+                "failure",
+                vec![CheckState::Success, CheckState::Failure],
+                "failure",
+            ),
+            (
+                "failure beats pending",
+                vec![CheckState::Pending, CheckState::Failure],
+                "failure",
+            ),
+        ] {
+            assert_eq!(aggregate_check_states(states), expected, "{name}");
         }
-    }
-
-    #[test]
-    fn aggregate_ci_pending_on_unfinished_status() {
-        for s in ["queued", "in_progress", "waiting"] {
-            let runs = vec![run("completed", Some("success")), run(s, None)];
-            assert_eq!(aggregate_ci(&runs), "pending", "status={s}");
-        }
-    }
-
-    #[test]
-    fn aggregate_ci_pending_on_null_conclusion() {
-        let runs = vec![run("completed", None)];
-        assert_eq!(aggregate_ci(&runs), "pending");
-    }
-
-    #[test]
-    fn aggregate_ci_failure_beats_pending() {
-        let runs = vec![run("in_progress", None), run("completed", Some("failure"))];
-        assert_eq!(aggregate_ci(&runs), "failure");
     }
 
     #[tokio::test]
@@ -1909,9 +1725,6 @@ mod tests {
 
         let orgs = github.fetch_user_orgs("acme").await.unwrap();
         assert_eq!(orgs, vec!["one", "two"]);
-        assert_eq!(github.rate_limit_remaining(), Some(90));
-        assert_eq!(github.rate_limit_remaining_for("core"), Some(90));
-        assert_eq!(github.rate_limit_remaining_for("graphql"), Some(7));
         assert_eq!(*github.rate_limit_handle().lock().unwrap(), Some(90));
         assert_eq!(server.join().unwrap().len(), 8);
     }
@@ -2104,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn importance_response_scores_present_prs_and_skips_missing_nodes() {
+    fn importance_response_parses_present_prs_and_skips_missing_nodes() {
         let items = vec![("o/r".to_string(), 42), ("o/r".to_string(), 43)];
         let body = serde_json::json!({
             "data": {
@@ -2127,38 +1940,10 @@ mod tests {
             "errors": [{"message": "one PR is unavailable"}]
         });
         let mut out = std::collections::HashMap::new();
-        parse_importance_response(&body, &items, &mut out);
+        parse_importance_inputs(&body, &items, &mut out);
         assert_eq!(out.len(), 1);
-        let score = &out[&("o/r".to_string(), 42)];
-        assert_eq!(score.raw_score, 50 + 8 + 4 + 1 + 10);
-        assert_eq!(score.score, 7.3);
-        assert_eq!(score.factors.len(), 14);
-    }
-
-    #[test]
-    fn immutable_file_cache_is_sha_scoped_and_atomic() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "pr-desk-cache-test-{}-{unique}",
-            std::process::id()
-        ));
-        let sha = "a".repeat(40);
-        let path = immutable_file_cache_path(&root, "o/r", "src/lib.rs", &sha).unwrap();
-        let other = immutable_file_cache_path(&root, "o/r", "src/other.rs", &sha).unwrap();
-        assert_ne!(path, other);
-        assert!(immutable_file_cache_path(&root, "o/r", "src/lib.rs", "main").is_none());
-        assert!(immutable_file_cache_path(&root, "o/r", "src/lib.rs", "abc123").is_none());
-
-        write_immutable_file_cache(&path, b"fn answer() -> u32 { 42 }\n").unwrap();
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"fn answer() -> u32 { 42 }\n"
-        );
-        write_immutable_file_cache(&path, b"fn answer() -> u32 { 42 }\n").unwrap();
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        let _ = std::fs::remove_dir_all(root);
+        let pr = &out[&("o/r".to_string(), 42)];
+        assert_eq!(pr["title"], "Fix regression");
+        assert!(!out.contains_key(&("o/r".to_string(), 43)));
     }
 }

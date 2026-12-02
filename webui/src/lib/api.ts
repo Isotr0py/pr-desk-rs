@@ -202,39 +202,6 @@ export function avatarResourcePath(kind: 'user' | 'org', name: string): string {
   return `${API_ROOT}/avatars/${kind}/${encodedName}`;
 }
 
-function normalizeInbox(payload: unknown): InboxPage {
-  const body = record(payload);
-  const rawRows = Array.isArray(payload) ? payload : Array.isArray(body.rows) ? body.rows : Array.isArray(body.notifications) ? body.notifications : [];
-  const rows = rawRows.map((value, index) => {
-    const row = record(value);
-    const subject = record(row.subject);
-    const repository = record(row.repository);
-    const id = row.id ?? row.thread_id ?? row.notification_id ?? `notification-${index}`;
-    return {
-      id: typeof id === 'string' || typeof id === 'number' ? id : `notification-${index}`,
-      repo: textValue(row.repo, repository.full_name, row.repository_full_name),
-      number: row.number === null || row.number === undefined ? null : numberValue(row.number),
-      title: textValue(row.title, subject.title, row.subject_title),
-      state: textValue(row.state, subject.state, row.subject_state),
-      kind: textValue(row.kind, subject.type, row.type),
-      reason: textValue(row.reason, row.subscription_reason),
-      updated_at: textValue(row.updated_at, row.updated, row.last_updated),
-      unread: booleanValue(row.unread, row.is_unread),
-      url: textValue(row.url, row.html_url, subject.html_url, subject.url),
-      added: booleanValue(row.added, row.on_board, row.in_review),
-    };
-  });
-  const page = Number(body.page ?? 1);
-  return {
-    rows,
-    has_more: booleanValue(body.has_more, body.hasMore),
-    page: Number.isFinite(page) ? page : 1,
-    loading: booleanValue(body.loading),
-    all: booleanValue(body.all),
-    view: body.view as InboxPage['view'],
-  };
-}
-
 export function prResourcePath(key: PrKey): string {
   return `${API_ROOT}/prs/${encodeRepo(key.repo)}/${key.number}`;
 }
@@ -366,7 +333,8 @@ export class ApiClient {
   }
 
   async inbox(): Promise<InboxPage> {
-    return normalizeInbox(await this.request<unknown>('/inbox'));
+    const page = await this.request<InboxPage>('/inbox');
+    return { ...page, rows: page.rows.map((row) => ({ ...row, added: row.added ?? false })) };
   }
 
   refreshInbox(options: { all?: boolean; more?: boolean } = {}, profile?: string, generation?: number | null): Promise<number> {

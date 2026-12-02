@@ -128,7 +128,6 @@ pub struct ImportanceFactor {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ImportanceScore {
     pub score: f64,
-    pub raw_score: u32,
     pub scoring_version: &'static str,
     pub factors: Vec<ImportanceFactor>,
     pub method: String,
@@ -172,10 +171,6 @@ fn canonical_input_hash(input: &Value) -> String {
         "input": input,
     });
     hex::encode(Sha256::digest(input.to_string().as_bytes()))
-}
-
-pub fn importance_input_hash(pr: &Value) -> String {
-    canonical_input_hash(&importance_input(pr))
 }
 
 fn factor_spec(key: &str) -> &'static FactorSpec {
@@ -236,7 +231,6 @@ pub fn finalize_score(
         .clamp(MIN_RAW_SCORE, MAX_RAW_SCORE) as u32;
     ImportanceScore {
         score: raw_score as f64 / SCORE_SCALE,
-        raw_score,
         scoring_version: SCORING_VERSION,
         factors,
         method: method.into(),
@@ -1032,10 +1026,6 @@ fn score_canonical_input(input: &Value) -> ImportanceScore {
     finalize_score(factors, "rules", canonical_input_hash(input))
 }
 
-pub fn score_pr(pr: &Value) -> ImportanceScore {
-    ImportanceCandidate::from_pr(pr).score
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,7 +1099,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
 
-        let score = score_pr(&json!({}));
+        let score = ImportanceCandidate::from_pr(&json!({})).score;
         assert_eq!(score.factors.len(), FACTOR_SPECS.len());
         for (factor, spec) in score.factors.iter().zip(FACTOR_SPECS) {
             assert_eq!(factor.group, spec.group);
@@ -1146,7 +1136,6 @@ mod tests {
                 .sum::<i32>(),
             131
         );
-        assert_eq!(maximum.raw_score, MAX_RAW_SCORE as u32);
         assert_eq!(maximum.score, MAX_RAW_SCORE as f64 / SCORE_SCALE);
         assert_eq!(maximum.method, "test");
         assert_eq!(maximum.input_hash, "maximum");
@@ -1160,7 +1149,6 @@ mod tests {
                 .sum::<i32>(),
             -15
         );
-        assert_eq!(minimum.raw_score, MIN_RAW_SCORE as u32);
         assert_eq!(minimum.score, MIN_RAW_SCORE as f64 / SCORE_SCALE);
     }
 
@@ -1193,8 +1181,16 @@ mod tests {
             candidate.score.input_hash,
             canonical_input_hash(&candidate.input)
         );
-        assert_eq!(candidate.score.input_hash, importance_input_hash(&input));
-        assert_eq!(candidate.score, score_pr(&candidate.input));
+        assert_eq!(
+            candidate.score,
+            ImportanceCandidate::from_pr(&candidate.input).score
+        );
+        let mut changed = candidate.input.clone();
+        changed["title"] = json!("Different title");
+        assert_ne!(
+            ImportanceCandidate::from_pr(&changed).score.input_hash,
+            candidate.score.input_hash
+        );
 
         let exact_body = "a".repeat(6_000);
         let mut exact = pr("Unclassified", &[], vec![]);
@@ -1207,11 +1203,12 @@ mod tests {
 
     #[test]
     fn severity_uses_strongest_evidence_without_double_counting() {
-        let score = score_pr(&pr(
+        let score = ImportanceCandidate::from_pr(&pr(
             "Fix incorrect results",
             &["bug"],
             vec![issue(7, "Incorrect results", &["wrong-output"], 0, 0)],
-        ));
+        ))
+        .score;
         assert_eq!(points(&score, "severity"), 50);
         assert_eq!(score.factors[0].max_points, 50);
         assert!(score.factors[0].evidence.contains("wrong-output"));
@@ -1219,13 +1216,13 @@ mod tests {
 
     #[test]
     fn title_matching_does_not_treat_prefix_as_fix() {
-        let score = score_pr(&pr("Add prefix support", &[], vec![]));
+        let score = ImportanceCandidate::from_pr(&pr("Add prefix support", &[], vec![])).score;
         assert_eq!(points(&score, "severity"), 8);
     }
 
     #[test]
-    fn surface_counts_production_areas_not_tests_or_docs() {
-        let mut input = pr("Feature", &[], vec![]);
+    fn surface_and_pr_signals_cover_areas_links_tests_focus_and_production() {
+        let mut input = pr("Feature", &[], vec![issue(1, "Bug", &[], 0, 0)]);
         set_files(
             &mut input,
             &[
@@ -1236,44 +1233,74 @@ mod tests {
                 "docs/guide.md",
             ],
         );
-        let score = score_pr(&input);
+        input["additions"] = json!(30);
+        input["deletions"] = json!(10);
+        let score = ImportanceCandidate::from_pr(&input).score;
         assert_eq!(points(&score, "production_surface"), 12);
+        assert_eq!(points(&score, "linked_issue"), 10);
         assert_eq!(points(&score, "includes_tests"), 5);
+        assert_eq!(points(&score, "focused_change"), 5);
         assert_eq!(points(&score, "production_change"), 5);
+        assert_eq!(points(&score, "change_penalties"), 0);
     }
 
     #[test]
     fn release_uses_strongest_signal_and_main_has_a_baseline() {
         let mut input = pr("Feature", &[], vec![issue(1, "Feature", &[], 0, 0)]);
-        assert_eq!(points(&score_pr(&input), "release_urgency"), 4);
+        assert_eq!(
+            points(
+                &ImportanceCandidate::from_pr(&input).score,
+                "release_urgency"
+            ),
+            4
+        );
         input["milestone"] = json!({"title": "v1.0"});
-        assert_eq!(points(&score_pr(&input), "release_urgency"), 8);
+        assert_eq!(
+            points(
+                &ImportanceCandidate::from_pr(&input).score,
+                "release_urgency"
+            ),
+            8
+        );
         input["baseRefName"] = json!("release/v1");
-        assert_eq!(points(&score_pr(&input), "release_urgency"), 8);
+        assert_eq!(
+            points(
+                &ImportanceCandidate::from_pr(&input).score,
+                "release_urgency"
+            ),
+            8
+        );
         input["closingIssuesReferences"]["nodes"][0]["labels"]["nodes"] =
             json!([{"name": "release-blocker"}]);
-        assert_eq!(points(&score_pr(&input), "release_urgency"), 10);
+        assert_eq!(
+            points(
+                &ImportanceCandidate::from_pr(&input).score,
+                "release_urgency"
+            ),
+            10
+        );
     }
 
     #[test]
     fn issue_evidence_has_independent_reproduction_and_diagnostic_factors() {
         let mut linked = issue(7, "Bug", &[], 0, 0);
         linked["body"] = json!("Steps to reproduce:\n1. run server\n**Expected:** success");
-        let score = score_pr(&pr("Fix bug", &[], vec![linked]));
+        let score = ImportanceCandidate::from_pr(&pr("Fix bug", &[], vec![linked])).score;
         assert_eq!(points(&score, "reproduction"), 6);
         assert_eq!(points(&score, "diagnostics"), 4);
     }
 
     #[test]
     fn community_uses_separate_comment_and_reaction_tiers() {
-        let score = score_pr(&pr(
+        let score = ImportanceCandidate::from_pr(&pr(
             "Feature",
             &[],
             vec![
                 issue(1, "Feature request", &[], 2, 20),
                 issue(2, "Popular request", &[], 40, 1),
             ],
-        ));
+        ))
+        .score;
         assert_eq!(points(&score, "comments"), 6);
         assert_eq!(points(&score, "reactions"), 4);
     }
@@ -1284,30 +1311,16 @@ mod tests {
         input["trackingIssuesReferences"] = json!({"nodes": [
             issue(68784, "[Tracking] Rust frontend as default", &[], 7, 2)
         ]});
-        let score = score_pr(&input);
+        let score = ImportanceCandidate::from_pr(&input).score;
         assert_eq!(points(&score, "linked_issue"), 10);
         assert!(score.factors.iter().any(|factor| {
             factor.key == "linked_issue" && factor.evidence.contains("Roadmap context")
         }));
         input["closingIssuesReferences"]["nodes"] = json!([issue(1, "Closing bug", &[], 0, 0)]);
-        assert_eq!(points(&score_pr(&input), "linked_issue"), 10);
-    }
-
-    #[test]
-    fn pr_signals_cover_link_tests_focus_and_production_code() {
-        let mut input = pr("Fix bug", &[], vec![issue(1, "Bug", &[], 0, 0)]);
-        set_files(
-            &mut input,
-            &["src/api/server.rs", "tests/api/test_server.py"],
+        assert_eq!(
+            points(&ImportanceCandidate::from_pr(&input).score, "linked_issue"),
+            10
         );
-        input["additions"] = json!(30);
-        input["deletions"] = json!(10);
-        let score = score_pr(&input);
-        assert_eq!(points(&score, "linked_issue"), 10);
-        assert_eq!(points(&score, "includes_tests"), 5);
-        assert_eq!(points(&score, "focused_change"), 5);
-        assert_eq!(points(&score, "production_change"), 5);
-        assert_eq!(points(&score, "change_penalties"), 0);
     }
 
     #[test]
@@ -1318,18 +1331,11 @@ mod tests {
         input["additions"] = json!(900);
         input["deletions"] = json!(200);
         input["isDraft"] = json!(true);
-        let score = score_pr(&input);
+        let score = ImportanceCandidate::from_pr(&input).score;
         assert_eq!(points(&score, "focused_change"), 0);
         assert_eq!(points(&score, "change_penalties"), -15);
         assert_eq!(score.factors.last().unwrap().max_points, 15);
-        assert!(score.raw_score <= 100);
-
-        let mut negative = pr("Unclassified", &[], vec![]);
-        negative["baseRefName"] = json!("feature-branch");
-        negative["changedFiles"] = json!(30);
-        negative["additions"] = json!(1100);
-        negative["isDraft"] = json!(true);
-        assert_eq!(score_pr(&negative).score, 0.0);
+        assert_eq!(score.score, 0.0);
     }
 
     #[test]
@@ -1362,15 +1368,17 @@ mod tests {
 
     #[test]
     fn model_and_gpu_evidence_have_bounded_independent_weights() {
-        let mainstream = score_pr(&pr("Fix Qwen3 crash on H100", &[], vec![]));
+        let mainstream =
+            ImportanceCandidate::from_pr(&pr("Fix Qwen3 crash on H100", &[], vec![])).score;
         assert_eq!(points(&mainstream, "model_popularity"), 6);
         assert_eq!(points(&mainstream, "gpu_tier"), 5);
 
-        let custom = score_pr(&pr("Fix Qwen fine-tune on RTX 4090", &[], vec![]));
+        let custom =
+            ImportanceCandidate::from_pr(&pr("Fix Qwen fine-tune on RTX 4090", &[], vec![])).score;
         assert_eq!(points(&custom, "model_popularity"), 1);
         assert_eq!(points(&custom, "gpu_tier"), 1);
 
-        let unknown = score_pr(&pr("Fix incorrect output", &[], vec![]));
+        let unknown = ImportanceCandidate::from_pr(&pr("Fix incorrect output", &[], vec![])).score;
         assert_eq!(points(&unknown, "model_popularity"), 0);
         assert_eq!(points(&unknown, "gpu_tier"), 0);
     }
@@ -1380,16 +1388,15 @@ mod tests {
         let mut input = pr("Fix vision encoder", &[], vec![]);
         set_files(&mut input, &["vllm/model_executor/models/qwen3.py"]);
         input["body"] = json!("Fails on A100 with default settings");
-        let score = score_pr(&input);
+        let score = ImportanceCandidate::from_pr(&input).score;
         assert_eq!(points(&score, "model_popularity"), 6);
         assert_eq!(points(&score, "gpu_tier"), 3);
     }
 
     #[test]
-    fn empty_input_is_a_scored_zero_with_versioned_explanations() {
-        let score = score_pr(&json!({}));
+    fn missing_fields_default_to_zero_with_versioned_explanations() {
+        let score = ImportanceCandidate::from_pr(&json!({})).score;
         assert_eq!(score.score, 0.0);
-        assert_eq!(score.raw_score, 0);
         assert_eq!(score.scoring_version, SCORING_VERSION);
         assert_eq!(score.factors.len(), 14);
         assert!(score.factors.iter().all(|factor| factor.points == 0));

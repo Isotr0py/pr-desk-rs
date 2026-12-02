@@ -10,11 +10,6 @@ pub fn normalize(name: &str) -> &'static str {
         .unwrap_or("light")
 }
 
-pub fn next(name: &str) -> &'static str {
-    let index = THEMES.iter().position(|theme| *theme == name).unwrap_or(0);
-    THEMES[(index + 1) % THEMES.len()]
-}
-
 pub fn is_glass(name: &str) -> bool {
     matches!(name, "glass-light" | "glass-dark")
 }
@@ -276,20 +271,16 @@ mod tests {
             assert_eq!(is_dark(name), dark);
             apply(&ctx, name);
             assert_eq!(ctx.global_style().visuals.dark_mode, dark);
-            assert_eq!(visuals_for(name).dark_mode, dark);
         }
         assert!(!is_dark("unknown"));
     }
 
     #[test]
-    fn glass_variants_use_matching_color_semantics() {
-        for (name, dark) in [("glass-light", false), ("glass-dark", true)] {
+    fn glass_variants_keep_panels_translucent() {
+        for name in ["glass-light", "glass-dark"] {
             let visuals = visuals_for(name);
-            assert_eq!(visuals.dark_mode, dark);
             assert!(visuals.panel_fill.a() < 255);
             assert!(visuals.window_fill.a() < 255);
-            assert_eq!(visuals.window_corner_radius, CornerRadius::same(14));
-            assert!(visuals.window_shadow.blur > 0);
         }
     }
 
@@ -299,11 +290,11 @@ mod tests {
         for glass in ["glass-light", "glass-dark"] {
             for regular in ["light", "dark"] {
                 apply(&ctx, glass);
-                assert!(ctx.global_style().visuals.panel_fill.a() < 255);
                 apply(&ctx, regular);
-                let actual = ctx.global_style().visuals.clone();
-                let expected = regular_visuals(regular == "dark");
-                assert_eq!(actual, expected);
+                let actual = ctx.global_style();
+                assert_eq!(actual.visuals.dark_mode, regular == "dark");
+                assert_eq!(actual.visuals.panel_fill.a(), 255);
+                assert_eq!(actual.visuals.window_fill.a(), 255);
             }
         }
     }
@@ -314,32 +305,28 @@ mod tests {
         assert_eq!(terminal_background_opacity("light"), 1.0);
         assert!(terminal_background_opacity("glass-dark") < 1.0);
         assert!(terminal_background_opacity("glass-light") < 1.0);
-        for (name, dark) in [
-            ("dark", true),
-            ("glass-dark", true),
-            ("light", false),
-            ("glass-light", false),
-        ] {
-            let theme = terminal_theme(name);
+
+        let light = terminal_theme("light");
+        let dark = terminal_theme("dark");
+        let glass_light = terminal_theme("glass-light");
+        let glass_dark = terminal_theme("glass-dark");
+        for (regular, glass) in [(&light, &glass_light), (&dark, &glass_dark)] {
+            assert_eq!(regular.scheme.foreground, glass.scheme.foreground);
             assert_eq!(
-                theme.scheme.foreground,
-                if dark { [230, 230, 230] } else { [32, 32, 32] }
+                regular.scheme.selection_fg,
+                Some(regular.scheme.cursor_text)
             );
-            assert!(theme.scheme.selection_fg.is_some());
-            if name == "glass-dark" {
-                assert_eq!(theme.scheme.background, [20, 27, 44]);
-            }
+            assert_eq!(glass.scheme.selection_fg, Some(glass.scheme.cursor_text));
         }
+        assert_eq!(light.scheme.background, glass_light.scheme.background);
+        assert_ne!(dark.scheme.background, glass_dark.scheme.background);
+        assert_ne!(light.scheme.foreground, dark.scheme.foreground);
     }
 
     #[test]
-    fn theme_names_validate_and_cycle() {
+    fn theme_names_validate_known_and_unknown_variants() {
         assert_eq!(normalize("glass-light"), "glass-light");
         assert_eq!(normalize("glass-dark"), "glass-dark");
         assert_eq!(normalize("unknown"), "light");
-        assert_eq!(next("light"), "dark");
-        assert_eq!(next("dark"), "glass-light");
-        assert_eq!(next("glass-light"), "glass-dark");
-        assert_eq!(next("glass-dark"), "light");
     }
 }

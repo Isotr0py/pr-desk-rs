@@ -25,8 +25,6 @@ impl std::ops::AddAssign for DiffStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFile {
     pub path: String,
-    pub text: String,
-    pub lines: Vec<(LineKind, String, i32)>,
     pub stats: DiffStats,
 }
 
@@ -34,7 +32,7 @@ fn is_no_newline_marker(line: &str) -> bool {
     line.starts_with("\\ No newline at end of file")
 }
 
-pub fn classify_line(line: &str) -> LineKind {
+fn classify_line(line: &str) -> LineKind {
     if line.starts_with("diff --git")
         || line.starts_with("index ")
         || line.starts_with("---")
@@ -156,25 +154,17 @@ pub fn numbered_lines(text: &str) -> Vec<(LineKind, String, i32)> {
 }
 
 /// 单文件 diff 的增删统计，不构造 UI 行数据。
-pub fn file_stats(text: &str) -> DiffStats {
+fn file_stats(text: &str) -> DiffStats {
     scan_file(text, |_, _, _| {})
 }
 
-/// 解析完整 diff；每个文件同时带原文、UI 行数据和只统计 hunk 内容的增删数。
+/// 解析完整 diff；每个文件只保留路径和 hunk 内容的增删数。
 pub fn parse_files(diff: &str) -> Vec<ParsedFile> {
     split_files(diff)
         .into_iter()
-        .map(|(path, text)| {
-            let mut lines = Vec::new();
-            let stats = scan_file(&text, |kind, line, no| {
-                lines.push((kind, line.to_string(), no));
-            });
-            ParsedFile {
-                path,
-                text,
-                lines,
-                stats,
-            }
+        .map(|(path, text)| ParsedFile {
+            path,
+            stats: file_stats(&text),
         })
         .collect()
 }
@@ -368,12 +358,6 @@ diff --git a/a.py b/a.py
         );
         // meta/hunk 无行号；ctx/add 用 new 侧，del 用 old 侧
         assert_eq!(no, [0, 0, 0, 0, 1, 2, 2, 3, 4, 0, 11, 11, 12]);
-    }
-
-    #[test]
-    fn numbered_lines_before_first_hunk_have_no_number() {
-        let lines = numbered_lines("diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/x\n");
-        assert!(lines.iter().all(|(_, _, n)| *n == 0));
     }
 
     #[test]

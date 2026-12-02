@@ -1,7 +1,7 @@
 //! 同步引擎：sync_pull 增量拉取 → 本地 upsert；outbox 改动 → sync_push；
 //! 冲突按服务器返回处理（服务器赢：把服务器值写回本地）。
 //!
-//! 拆分为纯 HTTP（pull_body/push_body）与纯 DB（apply_pull/apply_push_result）两层，
+//! 拆分为纯 HTTP（pull_body/push_body）与纯 DB（apply_pull_scoped/apply_push_result）两层，
 //! 调用方（worker）在两次锁之间不跨 await 持有 DB 锁。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,10 +258,6 @@ pub struct PullSummary {
 /// prs 行注入 source="server"：标记为服务器插件数据库跟踪的 PR（列表按来源过滤）。
 /// 整批 upsert 包在一个事务里：否则每行一次隐式提交（WAL fsync），首次全量拉时
 /// 调用方持有的全局锁会被占住几十秒乃至分钟级，UI 全程无响应（曾表现为卡死）。
-pub fn apply_pull(db: &Db, body: &Value) -> Result<PullSummary> {
-    apply_pull_scoped(db, "", 0, body)
-}
-
 pub fn apply_pull_scoped(
     db: &Db,
     endpoint: &str,
@@ -415,7 +411,7 @@ mod tests {
             "repo": "o/r", "number": 1, "title": "t", "status": "pending",
         }))
         .unwrap();
-        db.local_pr_update("o/r", 1, "priority", &serde_json::json!(1))
+        db.local_pr_update_scoped("", 0, "o/r", 1, "priority", &serde_json::json!(1))
             .unwrap();
     }
 
@@ -474,7 +470,7 @@ mod tests {
             serde_json::json!({"applied": [], "conflicts": null}),
         ] {
             assert!(apply_push_result(&db, &response).is_err(), "{response}");
-            assert_eq!(db.outbox_drain().unwrap().len(), 1);
+            assert_eq!(db.outbox_drain_for_sync("").unwrap().len(), 1);
         }
     }
 
@@ -514,9 +510,9 @@ mod tests {
     fn merge_outbox_same_pr() {
         let db = Db::open_memory().unwrap();
         setup_pr(&db);
-        db.local_pr_update("o/r", 1, "pinned", &serde_json::json!(1))
+        db.local_pr_update_scoped("", 0, "o/r", 1, "pinned", &serde_json::json!(1))
             .unwrap();
-        let outbox = db.outbox_drain().unwrap();
+        let outbox = db.outbox_drain_for_sync("").unwrap();
         let (updates, ids) = merge_outbox(&outbox);
         assert_eq!(updates.len(), 1); // priority + pinned 合并为一条
         assert_eq!(updates[0]["priority"], 1);
@@ -533,23 +529,33 @@ mod tests {
             "todos": [{"id": 1, "text": "x", "done": 0, "priority": 0, "updated_at": "t"}],
             "server_time": "2026-01-01T00:00:00",
         });
-        let summary = apply_pull(&db, &body).unwrap();
+        let summary = apply_pull_scoped(&db, "", 0, &body).unwrap();
         assert_eq!(
             (summary.pr_count, summary.review_count, summary.todo_count),
             (1, 1, 1)
         );
         assert_eq!(summary.new_pr_keys, vec![("o/r".to_string(), 1)]);
         assert_eq!(
-            db.get_cursor().unwrap().as_deref(),
+            db.get_cursor_scoped("", 0).unwrap().as_deref(),
             Some("2026-01-01T00:00:00")
         );
         let rows = db.list_prs(&[]).unwrap();
         assert_eq!(rows.len(), 1);
         // pull 下来的行标记为 server 来源（sync 模式列表过滤依据）
         assert_eq!(rows[0]["source"], "server");
-        assert!(apply_pull(&db, &body).unwrap().new_pr_keys.is_empty());
+        assert!(
+            apply_pull_scoped(&db, "", 0, &body)
+                .unwrap()
+                .new_pr_keys
+                .is_empty()
+        );
         body["prs"][0]["head_sha"] = Value::from("new-head");
-        assert!(apply_pull(&db, &body).unwrap().new_pr_keys.is_empty());
+        assert!(
+            apply_pull_scoped(&db, "", 0, &body)
+                .unwrap()
+                .new_pr_keys
+                .is_empty()
+        );
     }
 
     #[test]
@@ -570,8 +576,12 @@ mod tests {
             "server_time": "cursor-a2"
         });
         apply_pull_scoped(&db, "https://a.example", 2, &body).unwrap();
-        assert!(db.unpushed_reviews().unwrap().is_empty());
-        assert!(db.get_cursor().unwrap().is_none());
+        assert!(
+            db.unpushed_reviews_for_sync("https://a.example")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.get_cursor_scoped("", 0).unwrap().is_none());
         assert_eq!(
             db.get_cursor_scoped("https://a.example", 2)
                 .unwrap()
@@ -598,7 +608,7 @@ mod tests {
                 "assignees": ["alice", "bob"]
             }]
         });
-        apply_pull(&db, &body).unwrap();
+        apply_pull_scoped(&db, "", 0, &body).unwrap();
         assert_eq!(
             db.list_prs(&[]).unwrap()[0]["assignees"],
             r#"["alice","bob"]"#
@@ -611,7 +621,7 @@ mod tests {
         let legacy_body = serde_json::json!({
             "prs": [{"repo": "o/r", "number": 1, "title": "legacy response"}]
         });
-        apply_pull(&db, &legacy_body).unwrap();
+        apply_pull_scoped(&db, "", 0, &legacy_body).unwrap();
         assert_eq!(
             db.list_prs(&[]).unwrap()[0]["assignees"],
             r#"["backfilled"]"#
@@ -627,7 +637,7 @@ mod tests {
                 {"repo": "o/r", "number": 1, "title": "second"}
             ]
         });
-        let summary = apply_pull(&db, &body).unwrap();
+        let summary = apply_pull_scoped(&db, "", 0, &body).unwrap();
         assert_eq!(summary.pr_count, 2);
         assert_eq!(summary.new_pr_keys, vec![("o/r".to_string(), 1)]);
     }
@@ -696,14 +706,14 @@ mod tests {
             "todos": [{"id": 1, "text": "x", "updated_at": "2026-01-01 12:00:00"}],
             "server_time": "2026-01-01T12:00:00",
         });
-        apply_pull(&db, &body).unwrap();
+        apply_pull_scoped(&db, "", 0, &body).unwrap();
         let rows = db.list_prs(&[]).unwrap();
         assert_eq!(rows[0]["updated_at"], "2026-01-01T12:00:00Z");
         let r = db.get_review("o/r", 1).unwrap().unwrap();
         assert_eq!(r["reviewed_at"], "2026-01-01T12:00:00Z");
         // 游标原样保存（回传服务器用，不做归一化）
         assert_eq!(
-            db.get_cursor().unwrap().as_deref(),
+            db.get_cursor_scoped("", 0).unwrap().as_deref(),
             Some("2026-01-01T12:00:00")
         );
     }

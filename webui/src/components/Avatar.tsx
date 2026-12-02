@@ -4,13 +4,12 @@ import { avatarResourcePath } from '../lib/api';
 type AvatarProps = {
   name: string;
   kind?: 'user' | 'org';
-  size?: 'sm' | 'md' | 'lg';
-  src?: string;
+  size?: 'sm' | 'md';
   className?: string;
 };
 
-export function Avatar({ name, kind = 'user', size = 'md', src, className }: AvatarProps) {
-  const avatarSrc = src ?? (name ? avatarResourcePath(kind, name) : '');
+export function Avatar({ name, kind = 'user', size = 'md', className }: AvatarProps) {
+  const avatarSrc = name ? avatarResourcePath(kind, name) : '';
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const classes = `avatar avatar--${kind} avatar--${size}${className ? ` ${className}` : ''}`;
 

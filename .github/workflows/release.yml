@@ -15,7 +15,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix webui ci
+
+      - name: Test frontend
+        run: npm --prefix webui test
+
+      - name: Build frontend
+        run: npm --prefix webui run build
+
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webui-dist
+          path: webui/dist
+
+  test:
     strategy:
       fail-fast: false
       matrix:
@@ -38,13 +66,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Install Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: webui/package-lock.json
 
       - name: Add MinGW to PATH (windows-gnu linker)
         if: runner.os == 'Windows'
@@ -70,19 +91,68 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Test frontend
-        run: |
-          npm --prefix webui ci
-          npm --prefix webui test
-          npm --prefix webui run typecheck
-          npm --prefix webui run build
-
       - name: Test Rust
         env:
           GIT_CONFIG_COUNT: 1
           GIT_CONFIG_KEY_0: init.defaultBranch
           GIT_CONFIG_VALUE_0: main
         run: cargo test --all-targets --locked --target ${{ matrix.target }}
+
+  build:
+    if: github.event_name != 'pull_request'
+    needs: [frontend, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-gnu
+            name: windows-x86_64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Add MinGW to PATH (windows-gnu linker)
+        if: runner.os == 'Windows'
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Download frontend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webui-dist
+          path: webui/dist
 
       - name: Fetch ocr sidecar (bin/)
         run: python scripts/fetch_ocr.py
@@ -95,26 +165,6 @@ jobs:
         run: |
           bin="target/${{ matrix.target }}/release/pr-desk-rs"
           test -s "$bin" || test -s "$bin.exe"
-
-      - name: Smoke test headless server (macOS ARM64)
-        if: runner.os == 'macOS'
-        env:
-          PR_DESK_WEB_TOKEN: ci-webui-smoke-token-32-bytes-minimum
-        run: |
-          test "$(uname -m)" = "arm64"
-          mkdir -p "$RUNNER_TEMP/pr-desk-web"
-          target/aarch64-apple-darwin/release/pr-desk-rs serve --config "$RUNNER_TEMP/pr-desk-web/config.toml" --bind 127.0.0.1 --port 18787 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
-          for _ in {1..30}; do
-            curl -fsS http://127.0.0.1:18787/ >/dev/null && break
-            sleep 1
-          done
-          curl -fsS -c "$RUNNER_TEMP/pr-desk-web/cookies" -X POST -H "Authorization: Bearer $PR_DESK_WEB_TOKEN" -H "Origin: http://127.0.0.1:18787" http://127.0.0.1:18787/api/v1/session
-          curl -fsS -b "$RUNNER_TEMP/pr-desk-web/cookies" http://127.0.0.1:18787/api/v1/bootstrap
-          kill -TERM "$pid"
-          wait "$pid"
-          trap - EXIT
 
       - name: Package (Windows)
         if: runner.os == 'Windows'

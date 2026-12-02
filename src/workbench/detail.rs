@@ -19,9 +19,7 @@ pub struct PlainConvoEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentFindingRow {
     pub id: i64,
-    pub fingerprint: String,
     pub severity: String,
-    pub category: String,
     pub location: String,
     pub title: String,
     pub evidence: String,
@@ -39,17 +37,12 @@ pub struct AgentDecisionRow {
     pub title: String,
     pub context: String,
     pub options: Vec<(String, String)>,
-    pub status: String,
-    pub result: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentReviewProps {
     pub has: bool,
-    pub run_id: i64,
-    pub session_id: String,
     pub status: String,
-    pub requested_head_sha: String,
     pub reviewed_head_sha: String,
     pub verdict: String,
     pub summary: String,

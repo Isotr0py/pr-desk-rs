@@ -10,10 +10,6 @@ import {
   isFlagSet,
   isLegacyReview,
   parseFlexibleList,
-  PRIORITIES,
-  prId,
-  priorityLabel,
-  priorityDescription,
   qualityScore,
   safeExternalUrl,
   scorePercent,
@@ -132,11 +128,7 @@ describe('PR selectors', () => {
     expect(parseFlexibleList(['acme'])).toEqual(['acme']);
   });
 
-  it('maps stored priorities to display labels and rejects unsafe external links', () => {
-    expect([...PRIORITIES]).toEqual([0, 1, 2, 3]);
-    expect([0, 1, 2, 3].map(priorityLabel)).toEqual(['—', 'P0', 'P1', 'P2']);
-    expect(priorityDescription(0)).toBe('Priority: Clear');
-    expect(prId(makeRow())).toBe('acme/orbit#42');
+  it('sorts by PR number and rejects unsafe external links', () => {
     expect(sortPrs([makeRow({ number: 1 }), makeRow({ number: 2 })], 'number').map((row) => row.number)).toEqual([1, 2]);
     expect(sortPrs([makeRow({ number: 1 }), makeRow({ number: 2 })], 'number', 'desc').map((row) => row.number)).toEqual([2, 1]);
     expect(safeExternalUrl('javascript:alert(1)')).toBeUndefined();

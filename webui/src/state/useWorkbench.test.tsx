@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { ApiClient, ApiError } from '../lib/api';
+import { deferred } from '../test/deferred';
 import { makeBootstrap, makeDetail, makeInbox, makeRow } from '../test/fixtures';
 import { useWorkbench } from './useWorkbench';
 import { loadingView, readyView } from './viewState';
@@ -8,8 +9,6 @@ import type { InboxRow, NotificationPreview, ServerEvent } from '../types';
 class MockEventsSocket {
   static instances: MockEventsSocket[] = [];
   readonly url: string;
-  readyState = 0;
-  binaryType = 'blob';
   onopen: ((event: Event) => void) | null = null;
   onclose: ((event: CloseEvent) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
@@ -20,22 +19,11 @@ class MockEventsSocket {
     MockEventsSocket.instances.push(this);
   }
 
-  send() {}
-  close() {
-    this.readyState = 3;
-  }
+  close() {}
 
   message(event: ServerEvent) {
     this.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
   }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolver) => {
-    resolve = resolver;
-  });
-  return { promise, resolve };
 }
 
 function clientWithRows(rows = [makeRow()]) {

@@ -1,9 +1,9 @@
 import type { Importance, ImportanceFactor } from '../types';
 import { formatMetric, scoreTone } from '../lib/utils';
 
-export const MAX_RAW_SCORE = 100;
+const MAX_RAW_SCORE = 100;
 
-export const IMPORTANCE_GROUPS = [
+const IMPORTANCE_GROUPS = [
   'how_bad',
   'who_it_hits',
   'release',
@@ -13,9 +13,9 @@ export const IMPORTANCE_GROUPS = [
   'penalty',
 ] as const;
 
-export type ImportanceGroupKey = typeof IMPORTANCE_GROUPS[number];
+type ImportanceGroupKey = typeof IMPORTANCE_GROUPS[number];
 
-export interface ImportanceGroupView {
+interface ImportanceGroupView {
   group: string;
   colorGroup: ImportanceGroupKey;
   label: string;
@@ -24,7 +24,7 @@ export interface ImportanceGroupView {
   factors: ImportanceFactor[];
 }
 
-export interface ImportanceSummarySegment {
+interface ImportanceSummarySegment {
   group: ImportanceGroupView;
   fraction: number;
 }
@@ -39,7 +39,7 @@ const GROUP_LABELS: Record<ImportanceGroupKey, { en: string; zh: string; key: st
   penalty: { en: 'Penalty', zh: '惩罚', key: 'importance_group_penalty' },
 };
 
-export function importanceColorGroup(group: string): ImportanceGroupKey {
+function importanceColorGroup(group: string): ImportanceGroupKey {
   return IMPORTANCE_GROUPS.includes(group as ImportanceGroupKey) ? group as ImportanceGroupKey : 'penalty';
 }
 
