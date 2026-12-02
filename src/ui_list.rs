@@ -972,18 +972,6 @@ fn header_row(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
     let total_w = ui.available_width();
     let layout = col_layout(total_w, &app.col_widths);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, 22.0), egui::Sense::hover());
-    // debug 覆盖层与数据行同宽（含滚动条偏移差异检查）
-    if app.show_col_grid {
-        for (x, w) in &layout {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.left() + x + w, rect.top()),
-                    egui::pos2(rect.left() + x + w, rect.bottom()),
-                ],
-                egui::Stroke::new(1.0, Color32::from_rgb(255, 0, 200)),
-            );
-        }
-    }
     let sep_base = ui.visuals().weak_text_color().gamma_multiply(0.25);
     let sep_hot = ui.visuals().hyperlink_color;
     for (i, c) in COL_SPECS.iter().enumerate() {
@@ -1178,22 +1166,6 @@ fn pr_row(
     let font = FontId::default();
     let small = FontId::proportional(12.0);
     let layout = col_layout(rect.width(), &app.col_widths);
-    // debug 列边界覆盖层（验证「内容钉死在列框内」用；默认关）
-    if app.show_col_grid {
-        for (_, w) in &layout {
-            let _ = w;
-        }
-        let mut gx = rect.left() + 4.0;
-        for (x, w) in &layout {
-            let _ = (x, w);
-            gx = rect.left() + x + w;
-            ui.painter().line_segment(
-                [egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())],
-                egui::Stroke::new(1.0, Color32::from_rgb(255, 0, 200)),
-            );
-        }
-        let _ = gx;
-    }
     let cell = |i: usize| -> egui::Rect {
         let (x, w) = layout[i];
         egui::Rect::from_min_max(
@@ -1784,23 +1756,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn assignees_and_importance_columns_match_merged_layout() {
-        assert_eq!(COL_SPECS[4].id, "assignees");
-        assert_eq!(COL_SPECS[4].label, "col_assignees");
-        assert_eq!(COL_SPECS[10].id, "importance");
-        assert_eq!(COL_SPECS[10].label, "col_importance");
-        assert_eq!(COL_SPECS[11].id, "score");
-        assert_eq!(COL_SPECS[11].label, "col_quality");
-        assert_eq!(COL_SPECS[12].id, "upd");
-        let widths = default_col_widths();
-        assert_eq!(widths.len(), COL_SPECS.len());
-        assert_eq!(widths[4], COL_SPECS[4].def_w);
-        assert_eq!(widths[10], COL_SPECS[10].def_w);
-        assert_eq!(widths[11], COL_SPECS[11].def_w);
-        assert_eq!(widths[12], COL_SPECS[12].def_w);
-    }
-
-    #[test]
     fn sort_specs_cover_columns_and_assignees_start_ascending() {
         for col in COL_SPECS {
             assert!(
@@ -1810,7 +1765,6 @@ mod tests {
             );
         }
         let assignees = pr_desk_rs::col_sort_spec("assignees").unwrap();
-        assert!(assignees.default_asc);
         assert!(pr_desk_rs::next_sort_direction("upd", false, assignees));
         assert!(!pr_desk_rs::next_sort_direction(
             "assignees",

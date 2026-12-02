@@ -44,11 +44,3 @@ serde = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 egui_xterm_pty = { workspace = true, optional = true }
 arboard = { workspace = true, optional = true }
-
-[dev-dependencies]
-egui = { workspace = true, features = ["default_fonts"] }
-criterion = { workspace = true }
-
-[[bench]]
-name = "frame_render"
-harness = false

@@ -274,9 +274,6 @@ pub enum Msg {
     // 托盘：左键还原窗口 / 右键菜单「退出」
     TrayShow,
     TrayQuit,
-    // 自动化验证指令（仅 PR_DESK_TEST=1 时由指令文件监听线程投递；
-    // 经消息泵走 logic()，与 UI 回调同线程同路径调用处理器）
-    TestCmd(String),
 }
 
 /// 会话条目展示数据（markdown 由 UI 侧 egui_commonmark 渲染；text 是原文）。
@@ -306,9 +303,7 @@ pub struct DiffFileData {
 #[derive(Clone, Debug, Default)]
 pub struct AgentFindingRow {
     pub id: i64,
-    pub fingerprint: String,
     pub severity: String,
-    pub category: String,
     pub location: String,
     pub title: String,
     pub evidence: String,
@@ -326,17 +321,12 @@ pub struct AgentDecisionRow {
     pub title: String,
     pub context: String,
     pub options: Vec<(String, String)>,
-    pub status: String,
-    pub result: String,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct AgentReviewProps {
     pub has: bool,
-    pub run_id: i64,
-    pub session_id: String,
     pub status: String,
-    pub requested_head_sha: String,
     pub reviewed_head_sha: String,
     pub verdict: String,
     pub summary: String,
@@ -366,9 +356,7 @@ pub fn agent_finding_row(value: &Value) -> AgentFindingRow {
     let path = value["path"].as_str().unwrap_or("");
     AgentFindingRow {
         id: value["id"].as_i64().unwrap_or(0),
-        fingerprint: value["fingerprint"].as_str().unwrap_or("").into(),
         severity: value["severity"].as_str().unwrap_or("other").into(),
-        category: value["category"].as_str().unwrap_or("other").into(),
         location: if start == 0 {
             path.into()
         } else if start == end {
@@ -407,8 +395,6 @@ pub fn agent_decision_row(value: &Value) -> AgentDecisionRow {
         title: value["title"].as_str().unwrap_or("").into(),
         context: value["context"].as_str().unwrap_or("").into(),
         options,
-        status: value["status"].as_str().unwrap_or("open").into(),
-        result: value["result"].as_str().unwrap_or("").into(),
     }
 }
 
@@ -427,10 +413,7 @@ pub fn agent_review_props(
         .to_string();
     AgentReviewProps {
         has: true,
-        run_id: review["active_run_id"].as_i64().unwrap_or(0),
-        session_id: review["session_id"].as_str().unwrap_or("").into(),
         status: review["status"].as_str().unwrap_or("").into(),
-        requested_head_sha: review["requested_head_sha"].as_str().unwrap_or("").into(),
         reviewed_head_sha: reviewed_head.clone(),
         verdict: review["verdict"].as_str().unwrap_or("").into(),
         summary: review["summary"].as_str().unwrap_or("").into(),
@@ -521,10 +504,6 @@ impl ReviewSlots {
     pub fn is_running(&self, profile: &str, repo: &str, number: i64) -> bool {
         self.standard_inflight
             .contains(&(profile.to_string(), repo.to_string(), number))
-    }
-
-    pub fn is_standard_review_running(&self, profile: &str, repo: &str, number: i64) -> bool {
-        self.is_running(profile, repo, number)
     }
 
     /// 设置页调整并发数（不影响已占用的槽位）。
@@ -1157,29 +1136,18 @@ mod tests {
     }
 
     #[test]
-    fn review_slots_acquire_and_release() {
-        let mut s = ReviewSlots::new(2);
-        assert!(s.try_acquire("local", "o/r", 1).is_ok());
-        assert!(s.is_running("local", "o/r", 1));
-        s.release("local", "o/r", 1);
-        assert!(!s.is_running("local", "o/r", 1));
-        assert!(s.try_acquire("local", "o/r", 1).is_ok());
-    }
-
-    #[test]
-    fn review_slots_track_standard_running_status() {
+    fn review_slots_acquire_track_and_release() {
         let mut s = ReviewSlots::new(2);
         assert!(!s.is_running("local", "o/r", 1));
-        assert!(!s.is_standard_review_running("local", "o/r", 1));
-
-        s.try_acquire("local", "o/r", 1).unwrap();
+        assert!(s.try_acquire("local", "o/r", 1).is_ok());
         assert!(s.is_running("local", "o/r", 1));
-        assert!(s.is_standard_review_running("local", "o/r", 1));
         assert!(!s.is_running("local", "o/r", 2));
 
+        s.release("local", "o/r", 99);
+        assert!(s.is_running("local", "o/r", 1));
         s.release("local", "o/r", 1);
         assert!(!s.is_running("local", "o/r", 1));
-        assert!(!s.is_standard_review_running("local", "o/r", 1));
+        assert!(s.try_acquire("local", "o/r", 1).is_ok());
     }
 
     #[test]
@@ -1200,27 +1168,14 @@ mod tests {
         s.try_acquire("local", "o/r", 1).unwrap();
         s.try_acquire("local", "o/r", 2).unwrap();
         s.try_acquire("local", "o/r", 3).unwrap();
-        assert_eq!(s.try_acquire("local", "o/r", 4), Err(SlotError::AtCapacity));
-        s.release("local", "o/r", 2);
-        assert!(s.try_acquire("local", "o/r", 4).is_ok());
-        assert_eq!(s.try_acquire("local", "o/r", 5), Err(SlotError::AtCapacity));
-    }
-
-    #[test]
-    fn review_slots_release_unknown_is_noop() {
-        let mut s = ReviewSlots::new(1);
-        s.release("local", "o/r", 99);
-        assert!(s.try_acquire("local", "o/r", 1).is_ok());
-    }
-
-    #[test]
-    fn review_slots_duplicate_check_beats_capacity() {
-        let mut s = ReviewSlots::new(1);
-        s.try_acquire("local", "o/r", 1).unwrap();
         assert_eq!(
             s.try_acquire("local", "o/r", 1),
             Err(SlotError::AlreadyRunning)
         );
+        assert_eq!(s.try_acquire("local", "o/r", 4), Err(SlotError::AtCapacity));
+        s.release("local", "o/r", 2);
+        assert!(s.try_acquire("local", "o/r", 4).is_ok());
+        assert_eq!(s.try_acquire("local", "o/r", 5), Err(SlotError::AtCapacity));
     }
 
     #[test]
@@ -1462,49 +1417,41 @@ mod tests {
     }
 
     #[test]
-    fn author_orgs_parses_both_shapes() {
-        let arr = serde_json::json!({"author_orgs": ["acme", "oss "]});
+    fn author_orgs_and_assignees_parse_string_lists() {
+        let arr = serde_json::json!({
+            "author_orgs": ["acme", "oss "],
+            "assignees": ["alice", " bob ", ""]
+        });
         assert_eq!(
             author_orgs(&arr),
             vec!["acme".to_string(), "oss".to_string()]
         );
-        let s = serde_json::json!({"author_orgs": "[\"acme\"]"});
-        assert_eq!(author_orgs(&s), vec!["acme".to_string()]);
-        assert!(author_orgs(&serde_json::json!({})).is_empty());
-    }
-
-    #[test]
-    fn assignees_parse_both_shapes() {
-        let arr = serde_json::json!({"assignees": ["alice", " bob ", ""]});
         assert_eq!(
             assignees(&arr),
             vec!["alice".to_string(), "bob".to_string()]
         );
-        let s = serde_json::json!({"assignees": "[\"carol\"]"});
+
+        let s = serde_json::json!({
+            "author_orgs": "[\"acme\"]",
+            "assignees": "[\"carol\"]"
+        });
+        assert_eq!(author_orgs(&s), vec!["acme".to_string()]);
         assert_eq!(assignees(&s), vec!["carol".to_string()]);
+        assert!(author_orgs(&serde_json::json!({})).is_empty());
         assert!(assignees(&serde_json::json!({})).is_empty());
     }
 
     #[test]
     fn activity_text_shows_review_count_only() {
-        use chrono::Duration;
-        let recent = (chrono::Local::now().naive_local() - Duration::minutes(27))
-            .format("%Y-%m-%dT%H:%M:%S")
-            .to_string();
         let r = serde_json::json!({
-            "updated_at": recent,
             "extras_detail": serde_json::to_string(&serde_json::json!({
                 "reviews": [{"author": "a"}, {"author": "b"}, {"author": "c"}]
             })).unwrap(),
         });
         assert_eq!(activity_text(&r, "zh"), "3 条评审");
         assert_eq!(activity_text(&r, "en"), "3 reviews");
-        let r2 = serde_json::json!({"updated_at": recent, "reviews": 2});
+        let r2 = serde_json::json!({"reviews": 2});
         assert_eq!(activity_text(&r2, "zh"), "2 条评审");
-        assert_eq!(
-            activity_text(&serde_json::json!({"updated_at": recent}), "zh"),
-            ""
-        );
         assert_eq!(activity_text(&serde_json::json!({}), "zh"), "");
     }
 

@@ -6,8 +6,6 @@ import {
   importanceScore,
   isFlagSet,
   parseFlexibleList,
-  PRIORITIES,
-  prId,
   qualityScore,
   safeExternalUrl,
   scorePercent,
@@ -126,9 +124,7 @@ describe('PR selectors', () => {
     expect(parseFlexibleList(['acme'])).toEqual(['acme']);
   });
 
-  it('limits priorities to P0-P3 and rejects unsafe external links', () => {
-    expect([...PRIORITIES]).toEqual([0, 1, 2, 3]);
-    expect(prId(makeRow())).toBe('acme/orbit#42');
+  it('sorts by PR number and rejects unsafe external links', () => {
     expect(sortPrs([makeRow({ number: 1 }), makeRow({ number: 2 })], 'number')[0]?.number).toBe(2);
     expect(safeExternalUrl('javascript:alert(1)')).toBeUndefined();
     expect(safeExternalUrl('https://github.com/acme/orbit/pull/42')).toContain('github.com');

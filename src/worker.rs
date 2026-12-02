@@ -922,7 +922,6 @@ async fn run_review_task(
             if let Some(snapshot) = ocr_snapshot {
                 match ocr::run_ocr_review_with_diff(
                     cfg,
-                    g,
                     repo,
                     &snapshot.meta,
                     &snapshot.diff,
@@ -1257,7 +1256,6 @@ async fn execute_agent_run(
     )?;
     let git_snapshot = ocr::build_ocr_git_snapshot(
         &cfg,
-        &gh,
         &repo,
         &snapshot.meta,
         &snapshot.diff,
@@ -1371,7 +1369,6 @@ async fn execute_agent_run(
 fn spawn_agent_run(
     cfg: Config,
     gh: github::GitHub,
-    _app: Arc<Mutex<App>>,
     msg_tx: mpsc::Sender<Msg>,
     cmd_tx: UnboundedSender<Cmd>,
     profile: String,
@@ -1448,7 +1445,6 @@ fn pump_agent_reviews(
         spawn_agent_run(
             cfg,
             gh,
-            app.clone(),
             msg_tx.clone(),
             cmd_tx.clone(),
             profile,
@@ -1553,7 +1549,6 @@ fn agent_decision_markdown(db: &Db, repo: &str, number: i64) -> String {
 }
 
 async fn execute_external_decision(
-    cfg: Config,
     gh: github::GitHub,
     profile: String,
     decision: Value,
@@ -1671,7 +1666,6 @@ async fn execute_external_decision(
     if let Ok(db) = Db::open(&profile_db_path(&pr_desk_rs::data_dir(), &profile)) {
         let _ = db.record_agent_decision_result(decision_id, &text, success);
     }
-    let _ = cfg;
     text
 }
 
@@ -1754,27 +1748,6 @@ async fn poll_agent_watchers(
 }
 
 // ── 刷新 / 同步 ──
-
-#[cfg(test)]
-fn store_importance_scores(
-    app: &Arc<Mutex<App>>,
-    for_profile: &str,
-    scores: &std::collections::HashMap<(String, i64), pr_desk_rs::importance::ImportanceScore>,
-) -> usize {
-    let Some(a) = lock_for_profile(app, for_profile) else {
-        return 0;
-    };
-    let now = db::now();
-    let mut updated = 0;
-    for ((repo, number), score) in scores {
-        match a.db.set_importance(repo, *number, score, &now) {
-            Ok(true) => updated += 1,
-            Ok(false) => {}
-            Err(e) => tracing::warn!("重要性评分落库失败 {repo} #{number}: {e}"),
-        }
-    }
-    updated
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ImportanceCacheState {
@@ -2056,19 +2029,6 @@ struct AssignedImportSummary {
     failed: usize,
 }
 
-#[cfg(test)]
-fn import_assigned_prs(
-    app: &Arc<Mutex<App>>,
-    prs: &[Value],
-    for_profile: &str,
-) -> Option<(AssignedImportSummary, Vec<(String, i64)>)> {
-    let scope = {
-        let a = app.lock_recover();
-        (a.cfg.active_profile == for_profile).then(|| work_scope(&a))?
-    };
-    import_assigned_prs_scoped(app, prs, &scope)
-}
-
 fn import_assigned_prs_scoped(
     app: &Arc<Mutex<App>>,
     prs: &[Value],
@@ -2295,23 +2255,6 @@ async fn refresh_from_github(
     }
     refresh_importance(gh, app, msg_tx, scope).await;
     reload_rows_scoped(app, msg_tx, scope);
-}
-
-/// 当前生效档案仍是 for_profile 时返回持有的锁守卫，否则 None。
-/// 后台任务（sync 拉取 / GitHub 状态刷新）的网络请求要几秒，其间用户可能已切走档案；
-/// 在途结果若写回「当前」库就会把 A 档案的数据灌进 B 档案（曾致服务器列表串进本地库）。
-/// 检查与写入在同一把锁内完成：SwitchProfile 换库也要这把锁，无法插进来。
-#[cfg(test)]
-fn lock_for_profile<'a>(
-    app: &'a Mutex<App>,
-    for_profile: &str,
-) -> Option<std::sync::MutexGuard<'a, App>> {
-    let a = app.lock_recover();
-    if a.cfg.active_profile == for_profile {
-        Some(a)
-    } else {
-        None
-    }
 }
 
 #[derive(Default)]
@@ -2583,11 +2526,10 @@ pub(crate) fn assemble_detail(
                 .unwrap_or(Value::Null);
         let review = a.db.get_review(repo, number)?;
         let diff = a.db.get_diff(repo, number)?;
-        let running = a.review_slots.lock_recover().is_standard_review_running(
-            &a.cfg.active_profile,
-            repo,
-            number,
-        );
+        let running = a
+            .review_slots
+            .lock_recover()
+            .is_running(&a.cfg.active_profile, repo, number);
         let agent = a.db.load_agent_review(repo, number)?;
         let findings = a.db.list_agent_findings(repo, number)?;
         let decisions = a.db.list_agent_decisions(repo, number)?;
@@ -2840,7 +2782,6 @@ pub(crate) async fn prepare_kimi_context(
         fetch_stable_pr_snapshot(&gh, &key.repo, key.number, Some(&cancel), &cfg.language).await?;
     let snapshot = ocr::build_ocr_git_snapshot(
         &cfg,
-        &gh,
         &key.repo,
         &stable.meta,
         &stable.diff,
@@ -3551,14 +3492,12 @@ async fn worker(
                     let kind = decision["kind"].as_str().unwrap_or("").to_string();
                     if kind != "clarification" {
                         let decision_id = decision["id"].as_i64().unwrap_or(0);
-                        let cfg = app.lock_recover().cfg.clone();
                         if let Some(gh) = gh.clone() {
                             let tx = msg_tx.clone();
                             let profile2 = profile.clone();
                             let repo2 = repo.clone();
                             tokio::spawn(async move {
                                 let text = execute_external_decision(
-                                    cfg,
                                     gh,
                                     profile2.clone(),
                                     decision,
@@ -4600,7 +4539,8 @@ mod tests {
             assigned_pr(2, "new"),
             assigned_pr(3, "must stay deleted"),
         ];
-        let (summary, new_keys) = import_assigned_prs(&app, &prs, "local").unwrap();
+        let scope = work_scope(&app.lock_recover());
+        let (summary, new_keys) = import_assigned_prs_scoped(&app, &prs, &scope).unwrap();
         assert_eq!(
             summary,
             AssignedImportSummary {
@@ -4627,7 +4567,11 @@ mod tests {
             Config::default(),
             Db::open_memory().unwrap(),
         )));
-        assert!(import_assigned_prs(&app, &[assigned_pr(1, "wrong profile")], "default").is_none());
+        let scope = work_scope(&app.lock_recover());
+        app.lock_recover().cfg.active_profile = "another-profile".into();
+        assert!(
+            import_assigned_prs_scoped(&app, &[assigned_pr(1, "wrong profile")], &scope).is_none()
+        );
         assert!(app.lock_recover().db.list_pr_keys().unwrap().is_empty());
     }
 
@@ -4703,55 +4647,12 @@ mod tests {
     }
 
     #[test]
-    fn importance_store_preserves_quality_and_profile_isolation() {
-        let app = Arc::new(Mutex::new(App::new(
-            Config::default(),
-            Db::open_memory().unwrap(),
-        )));
-        {
-            let a = app.lock_recover();
-            a.db.upsert_pr(&serde_json::json!({
-                "repo": "o/r", "number": 1, "title": "Fix bug", "source": "github"
-            }))
-            .unwrap();
-        }
-        let input = serde_json::json!({
-            "title": "Fix regression",
-            "labels": {"nodes": []},
-            "baseRefName": "main",
-            "milestone": null,
-            "closingIssuesReferences": {"nodes": []}
-        });
-        let score = pr_desk_rs::importance::score_pr(&input);
-        let mut scores = std::collections::HashMap::new();
-        scores.insert(("o/r".to_string(), 1), score);
-        assert_eq!(store_importance_scores(&app, "local", &scores), 1);
-        {
-            let a = app.lock_recover();
-            let row = &a.db.list_prs(&[]).unwrap()[0];
-            assert_eq!(row["importance_score"].as_f64(), Some(4.4));
-            assert!(row["score"].is_null());
-        }
-        scores.get_mut(&("o/r".to_string(), 1)).unwrap().score = 9.9;
-        app.lock_recover().cfg.active_profile = "another-profile".into();
-        assert_eq!(store_importance_scores(&app, "local", &scores), 0);
-        let a = app.lock_recover();
-        assert_eq!(
-            a.db.list_prs(&[]).unwrap()[0]["importance_score"].as_f64(),
-            Some(4.4)
-        );
-    }
-
-    #[test]
     fn importance_cache_reuses_matching_model_and_backs_off_failures() {
         let pr = serde_json::json!({
             "repo": "o/r", "number": 1, "title": "Fix bug", "baseRefName": "main",
             "files": {"nodes": []}, "closingIssuesReferences": {"nodes": []}
         });
-        let candidate = pr_desk_rs::importance::ImportanceCandidate {
-            score: pr_desk_rs::importance::score_pr(&pr),
-            input: pr_desk_rs::importance::importance_input(&pr),
-        };
+        let candidate = pr_desk_rs::importance::ImportanceCandidate::from_pr(&pr);
         let now = chrono::Utc::now();
         let cache = ImportanceCacheState {
             method: "llm:k3".into(),
@@ -4901,7 +4802,7 @@ mod tests {
             "在途 sync 把服务器数据写进了切换后的 local 库（串库）"
         );
         assert!(
-            a.db.get_cursor().unwrap().is_none(),
+            a.db.get_cursor_scoped("", 0).unwrap().is_none(),
             "sync 游标泄漏进了 local 库"
         );
     }
@@ -4992,24 +4893,6 @@ mod tests {
                 .unwrap(),
             0
         );
-    }
-
-    #[test]
-    fn auto_review_identity_comes_from_job_not_later_app_scope() {
-        let mut cfg = Config::default();
-        cfg.active_profile = "default".into();
-        cfg.sync_token = "token".into();
-        cfg.server_url = "https://a.example/".into();
-        let job = AutoReviewJob {
-            profile: "default".into(),
-            generation: 9,
-            repo: "o/r".into(),
-            number: 1,
-        };
-        let identity = auto_review_identity(&cfg, &job);
-        assert_eq!(identity.scope.profile, "default");
-        assert_eq!(identity.scope.generation, 9);
-        assert_eq!(identity.scope.endpoint, "https://a.example");
     }
 
     #[test]
@@ -5411,28 +5294,19 @@ mod tests {
         assert_eq!(rows[0]["pinned"], 1);
         assert!(msg_rx.try_recv().is_err());
 
+        app.lock_recover().rows.clear();
         open_drawer_work(&app, &msg_tx, &cmd_tx, "o/r".into(), 7, false);
         assert!(cmd_rx.try_recv().is_err());
         let Msg::Panel(panel) = msg_rx.try_recv().unwrap() else {
             panic!("refetch=false must reassemble the native panel");
         };
+        assert_eq!(panel.repo, "o/r");
+        assert_eq!(panel.number, 7);
+        assert_eq!(panel.title, "local edit");
         assert_eq!(panel.priority, 3);
         assert!(panel.pinned);
         assert_eq!(panel.head_sha, "h1");
         assert!(matches!(msg_rx.try_recv().unwrap(), Msg::DiffParsed { .. }));
-    }
-
-    #[test]
-    fn detail_snapshot_survives_row_removal() {
-        let app = Arc::new(Mutex::new(App::new(
-            Config::default(),
-            Db::open_memory().unwrap(),
-        )));
-        let snapshot = assemble_detail(&app, "o/r", 7).unwrap().unwrap();
-        assert_eq!(snapshot.panel.repo, "o/r");
-        assert_eq!(snapshot.panel.number, 7);
-        assert_eq!(snapshot.panel.title, "o/r #7");
-        assert_eq!(snapshot.panel.state, "open");
     }
 
     #[test]

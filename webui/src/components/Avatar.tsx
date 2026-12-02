@@ -3,8 +3,7 @@ import { useState } from 'react';
 type AvatarProps = {
   name: string;
   kind?: 'user' | 'org';
-  size?: 'sm' | 'md' | 'lg';
-  src?: string;
+  size?: 'sm' | 'md';
   className?: string;
 };
 
@@ -19,8 +18,8 @@ function githubAvatarUrl(name: string) {
   return `https://github.com/${encodedName}.png?size=128`;
 }
 
-export function Avatar({ name, kind = 'user', size = 'md', src, className }: AvatarProps) {
-  const avatarSrc = src ?? githubAvatarUrl(name);
+export function Avatar({ name, kind = 'user', size = 'md', className }: AvatarProps) {
+  const avatarSrc = githubAvatarUrl(name);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const classes = `avatar avatar--${kind} avatar--${size}${className ? ` ${className}` : ''}`;
 

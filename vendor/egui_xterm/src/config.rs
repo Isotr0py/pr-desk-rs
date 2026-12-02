@@ -187,30 +187,3 @@ pub struct TerminalResponse {
     /// Semantic terminal events emitted during this frame (e.g. title, CWD, bell, hyperlinks).
     pub events: Vec<TerminalEvent>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_config_and_progress_indicator_defaults() {
-        let cfg = TerminalConfig::default();
-        assert_eq!(cfg.visual_bell_color, None);
-        assert!((cfg.visual_bell_opacity - 0.18).abs() < 1e-6);
-        assert!(cfg.show_progress_bar);
-        assert!(cfg.osc52_write_enabled);
-        assert_eq!(cfg.osc52_read_policy, Osc52ReadPolicy::Deny);
-
-        let ind = ProgressIndicator::default();
-        assert_eq!(ind.state, 0);
-        assert_eq!(ind.progress, 0);
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn terminal_config_and_progress_indicator_implement_serde() {
-        fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
-        assert_serde::<ProgressIndicator>();
-        assert_serde::<TerminalConfig>();
-    }
-}

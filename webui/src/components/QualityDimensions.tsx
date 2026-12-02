@@ -25,12 +25,12 @@ function qualityLanguage(language: string): QualityLanguage {
   return language === 'en' ? 'en' : 'zh';
 }
 
-export function qualityDimensionLabel(label: string, language: string): string {
+function qualityDimensionLabel(label: string, language: string): string {
   const spec = QUALITY_DIMENSION_SPECS.find((item) => item.key === label || item.labels.en === label || item.labels.zh === label);
   return spec ? spec.labels[qualityLanguage(language)] : label;
 }
 
-export function qualityDimensionsTitle(language: string): string {
+function qualityDimensionsTitle(language: string): string {
   const lang = qualityLanguage(language);
   const weights = QUALITY_DIMENSION_SPECS.map((spec) => `${spec.labels[lang]} ${spec.weight}%`).join(' · ');
   return lang === 'en' ? `Quality dimensions (${weights})` : `质量分项（${weights}）`;

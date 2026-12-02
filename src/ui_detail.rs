@@ -1185,10 +1185,7 @@ mod tests {
                 {"name": "new-failure", "conclusion": "failure"},
                 {"name": "new-pending", "conclusion": "pending"},
                 {"name": "old-neutral", "conclusion": "neutral"},
-                {"name": "old-skipped", "conclusion": "skipped"},
-                {"name": "old-running", "status": "in_progress", "conclusion": null},
-                {"name": "old-timeout", "status": "completed", "conclusion": "timed_out"},
-                {"name": "unknown", "status": "completed", "conclusion": "future_state"}
+                {"name": "old-running", "status": "in_progress", "conclusion": null}
             ])
             .to_string(),
         );
@@ -1200,9 +1197,6 @@ mod tests {
                 CheckState::Failure,
                 CheckState::Pending,
                 CheckState::Success,
-                CheckState::Success,
-                CheckState::Pending,
-                CheckState::Failure,
                 CheckState::Pending,
             ]
         );

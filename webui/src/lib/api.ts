@@ -12,13 +12,11 @@ const API_ROOT = '/api/v1';
 
 export class ApiError extends Error {
   readonly status: number;
-  readonly payload: unknown;
 
-  constructor(status: number, message: string, payload?: unknown) {
+  constructor(status: number, message: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
-    this.payload = payload;
   }
 }
 
@@ -59,51 +57,6 @@ function encodeRepo(repo: string): string {
   return repo.split('/').map(encodeURIComponent).join('/');
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function textValue(...values: unknown[]): string {
-  const value = values.find((candidate) => typeof candidate === 'string' || typeof candidate === 'number');
-  return value === undefined ? '' : String(value);
-}
-
-function booleanValue(...values: unknown[]): boolean {
-  const value = values.find((candidate) => typeof candidate === 'boolean' || candidate === 'true' || candidate === 'false');
-  return value === true || value === 'true';
-}
-
-function normalizeInbox(payload: unknown): InboxPage {
-  const body = record(payload);
-  const rawRows = Array.isArray(payload) ? payload : Array.isArray(body.rows) ? body.rows : Array.isArray(body.notifications) ? body.notifications : [];
-  const rows = rawRows.map((value, index) => {
-    const row = record(value);
-    const subject = record(row.subject);
-    const repository = record(row.repository);
-    const id = row.id ?? row.thread_id ?? row.notification_id ?? `notification-${index}`;
-    return {
-      id: typeof id === 'string' || typeof id === 'number' ? id : `notification-${index}`,
-      repo: textValue(row.repo, repository.full_name, row.repository_full_name),
-      title: textValue(row.title, subject.title, row.subject_title),
-      state: textValue(row.state, subject.state, row.subject_state),
-      kind: textValue(row.kind, subject.type, row.type),
-      reason: textValue(row.reason, row.subscription_reason),
-      updated_at: textValue(row.updated_at, row.updated, row.last_updated),
-      unread: booleanValue(row.unread, row.is_unread),
-      url: textValue(row.url, row.html_url, subject.html_url, subject.url),
-      added: booleanValue(row.added, row.on_board, row.in_review),
-    };
-  });
-  const page = Number(body.page ?? 1);
-  return {
-    rows,
-    has_more: booleanValue(body.has_more, body.hasMore),
-    page: Number.isFinite(page) ? page : 1,
-    loading: booleanValue(body.loading),
-    all: booleanValue(body.all),
-  };
-}
-
 export function prResourcePath(key: PrKey): string {
   return `${API_ROOT}/prs/${encodeRepo(key.repo)}/${key.number}`;
 }
@@ -139,7 +92,6 @@ export class ApiClient {
       throw new ApiError(
         response.status,
         errorMessage(payload) ?? `Request failed with status ${response.status}`,
-        payload,
       );
     }
     return { data: payload as T, status: response.status };
@@ -218,7 +170,8 @@ export class ApiClient {
   }
 
   async inbox(): Promise<InboxPage> {
-    return normalizeInbox(await this.request<unknown>('/inbox'));
+    const page = await this.request<InboxPage>('/inbox');
+    return { ...page, rows: page.rows.map((row) => ({ ...row, added: row.added ?? false })) };
   }
 
   refreshInbox(options: { all?: boolean; more?: boolean } = {}): Promise<number> {

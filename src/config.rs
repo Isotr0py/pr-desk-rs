@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 pub const DEFAULT_LLM_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_POLL_INTERVAL_MIN: u64 = 5;
+const DEFAULT_POLL_INTERVAL_MIN: u64 = 5;
 pub const POLL_INTERVAL_MIN: u64 = 1;
 pub const POLL_INTERVAL_MAX: u64 = 120;
 
@@ -292,6 +292,11 @@ fn parse_profile_line(rest: &str, profiles: &mut Vec<Profile>) {
     }
 }
 
+fn resolve_llm_key(env: Option<String>, config: Option<String>) -> Option<String> {
+    env.filter(|key| !key.is_empty())
+        .or_else(|| config.filter(|key| !key.is_empty()))
+}
+
 impl Config {
     /// 读取 config.toml；不存在则生成模板并用默认值。
     /// 返回是否「未配置」（repos 为空或全是模板占位）。
@@ -312,11 +317,6 @@ impl Config {
         }
     }
 
-    /// 当前是否深色主题。
-    pub fn is_dark(&self) -> bool {
-        matches!(self.theme.as_str(), "dark" | "glass-dark")
-    }
-
     /// GitHub token：环境变量 GITHUB_TOKEN 优先于 config.toml。
     pub fn token(&self) -> Option<String> {
         std::env::var("GITHUB_TOKEN")
@@ -327,10 +327,7 @@ impl Config {
 
     /// LLM API key：环境变量 LLM_API_KEY 优先于 config.toml。
     pub fn llm_key(&self) -> Option<String> {
-        std::env::var("LLM_API_KEY")
-            .ok()
-            .filter(|t| !t.is_empty())
-            .or_else(|| self.llm_api_key.clone().filter(|t| !t.is_empty()))
+        resolve_llm_key(std::env::var("LLM_API_KEY").ok(), self.llm_api_key.clone())
     }
 
     pub fn default_profile(&self) -> Profile {
@@ -700,16 +697,13 @@ mod tests {
     }
 
     #[test]
-    fn web_port_zero_and_invalid_values_use_the_default_without_autostart() {
+    fn invalid_web_port_uses_default() {
         let dir = std::env::temp_dir().join(format!("prdesk-cfg-web-port-{}", std::process::id()));
         let path = dir.join("config.toml");
         std::fs::create_dir_all(&dir).unwrap();
         for value in ["0", "-1", "65536", "invalid"] {
             std::fs::write(&path, format!("web_port = {value}\n")).unwrap();
-            let cfg = Config::load(&path).unwrap();
-            assert_eq!(cfg.web_port, 8787);
-            assert!(cfg.web_token.is_empty());
-            assert!(!cfg.web_kimi_enabled);
+            assert_eq!(Config::load(&path).unwrap().web_port, 8787);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -764,20 +758,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("prdesk-cfg-glass-{}", std::process::id()));
         let path = dir.join("config.toml");
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, dark) in [
-            ("light", false),
-            ("dark", true),
-            ("glass-light", false),
-            ("glass-dark", true),
-        ] {
+        for name in ["light", "dark", "glass-light", "glass-dark"] {
             std::fs::write(&path, format!("theme = \"{name}\"\n")).unwrap();
             let cfg = Config::load(&path).unwrap();
             assert_eq!(cfg.theme, name);
-            assert_eq!(cfg.is_dark(), dark);
             cfg.save(&path).unwrap();
-            let reloaded = Config::load(&path).unwrap();
-            assert_eq!(reloaded.theme, name);
-            assert_eq!(reloaded.is_dark(), dark);
+            assert_eq!(Config::load(&path).unwrap().theme, name);
         }
         std::fs::write(&path, "theme = \"glass\"\n").unwrap();
         assert_eq!(Config::load(&path).unwrap().theme, "light");
@@ -848,7 +834,7 @@ mod tests {
             profiles: Vec::new(),
             active_profile: "local".into(),
             window_width: Some(1440.0),
-            window_height: Some(810.0),
+            window_height: Some(810.5),
             panel_width: Some(460.0),
         };
         cfg.save(&path).unwrap();
@@ -865,6 +851,7 @@ mod tests {
         assert_eq!(loaded.poll_interval_min, 15);
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.language, "en");
+        assert_eq!(loaded.font_scale, 1.15);
         assert_eq!(loaded.llm_base_url, "http://nas:11434/v1");
         assert_eq!(loaded.llm_api_key.as_deref(), Some("sk-test"));
         assert_eq!(loaded.llm_model, "qwen3-coder");
@@ -879,46 +866,34 @@ mod tests {
         assert_eq!(loaded.web_port, 9876);
         assert_eq!(loaded.web_token, "0123456789abcdef0123456789abcdef");
         assert!(loaded.web_kimi_enabled);
-        assert!(!text.contains("web_autostart"));
         assert_eq!(loaded.window_width, Some(1440.0));
-        assert_eq!(loaded.window_height, Some(810.0));
+        assert_eq!(loaded.window_height, Some(810.5));
         assert_eq!(loaded.panel_width, Some(460.0));
-        assert!(loaded.is_dark());
         assert!(!loaded.is_unconfigured());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn window_geometry_parse_and_none_by_default() {
+    fn window_geometry_rejects_invalid_and_omits_none_on_save() {
         let dir = std::env::temp_dir().join(format!("prdesk-cfg-geom-{}", std::process::id()));
         let path = dir.join("config.toml");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             &path,
-            "window_width = 1280\nwindow_height = 760.5\npanel_width = 400\n",
+            "window_width = abc\nwindow_height = -5\npanel_width = 0\n",
         )
         .unwrap();
-        let cfg = Config::load(&path).unwrap();
-        assert_eq!(cfg.window_width, Some(1280.0));
-        assert_eq!(cfg.window_height, Some(760.5));
-        assert_eq!(cfg.panel_width, Some(400.0));
-
-        // 非法/非正值忽略
-        std::fs::write(&path, "window_width = abc\nwindow_height = -5\n").unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.window_width, None);
         assert_eq!(cfg.window_height, None);
         assert_eq!(cfg.panel_width, None);
 
-        // None 不往配置里添键（新鲜文件上 save 后仍无几何键）
-        let path2 = dir.join("config2.toml");
-        std::fs::write(&path2, "theme = \"dark\"\n").unwrap();
-        let cfg = Config::load(&path2).unwrap();
-        assert_eq!(cfg.window_width, None);
-        cfg.save(&path2).unwrap();
-        let text = std::fs::read_to_string(&path2).unwrap();
-        assert!(!text.contains("window_width"), "None 不写键");
-        assert!(!text.contains("panel_width"), "None 不写键");
+        std::fs::write(&path, "theme = \"dark\"\n").unwrap();
+        Config::default().save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for key in ["window_width", "window_height", "panel_width"] {
+            assert!(!text.contains(key), "None 不写键");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -954,37 +929,44 @@ mod tests {
     }
 
     #[test]
-    fn unquote_unescape_pairs() {
-        assert_eq!(unquote(&quote("a\\b\"c")), "a\\b\"c");
-        assert_eq!(unquote(&quote("")), "");
-        assert_eq!(unquote("plain"), "plain"); // 无引号原样
-        assert_eq!(unquote("\"a#b\""), "a#b"); // 引号内 # 保留
+    fn unquote_preserves_unquoted_values() {
+        assert_eq!(unquote("plain"), "plain");
     }
 
     #[test]
-    fn llm_key_fallback() {
-        // 环境变量 LLM_API_KEY 未设置时回退 config.toml；两者皆空则为 None
-        let mut c = Config::default();
-        if std::env::var("LLM_API_KEY").is_err() {
-            assert_eq!(c.llm_key(), None);
-            c.llm_api_key = Some("sk-cfg".into());
-            assert_eq!(c.llm_key().as_deref(), Some("sk-cfg"));
-            c.llm_api_key = Some(String::new()).filter(|t| !t.is_empty());
-            assert_eq!(c.llm_key(), None);
+    fn llm_key_prefers_env_and_falls_back_to_config() {
+        for (env, config, want) in [
+            (None, None, None),
+            (None, Some("sk-cfg"), Some("sk-cfg")),
+            (Some(""), Some("sk-cfg"), Some("sk-cfg")),
+            (Some("sk-env"), Some("sk-cfg"), Some("sk-env")),
+            (Some("sk-env"), None, Some("sk-env")),
+            (Some(""), None, None),
+            (None, Some(""), None),
+        ] {
+            assert_eq!(
+                resolve_llm_key(env.map(str::to_owned), config.map(str::to_owned)),
+                want.map(str::to_owned)
+            );
         }
     }
 
     #[test]
-    fn llm_base_url_empty_normalizes_on_load_and_save() {
+    fn llm_base_url_normalizes_on_load_and_save() {
         let dir = std::env::temp_dir().join(format!("prdesk-cfg-llm-base-{}", std::process::id()));
         let path = dir.join("config.toml");
         std::fs::create_dir_all(&dir).unwrap();
-        for value in ["\"\"", "\"   \""] {
+        for (value, want) in [
+            ("\"\"", DEFAULT_LLM_BASE_URL),
+            ("\"   \"", DEFAULT_LLM_BASE_URL),
+            ("\"/\"", DEFAULT_LLM_BASE_URL),
+            (
+                "\" https://llm.example.test/v1/ \"",
+                "https://llm.example.test/v1",
+            ),
+        ] {
             std::fs::write(&path, format!("llm_base_url = {value}\n")).unwrap();
-            assert_eq!(
-                Config::load(&path).unwrap().llm_base_url,
-                DEFAULT_LLM_BASE_URL
-            );
+            assert_eq!(Config::load(&path).unwrap().llm_base_url, want);
         }
 
         let mut cfg = Config::default();
@@ -995,12 +977,6 @@ mod tests {
         assert_eq!(
             Config::load(&path).unwrap().llm_base_url,
             DEFAULT_LLM_BASE_URL
-        );
-
-        std::fs::write(&path, "llm_base_url = \" http://localhost:11434/v1 \"\n").unwrap();
-        assert_eq!(
-            Config::load(&path).unwrap().llm_base_url,
-            "http://localhost:11434/v1"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

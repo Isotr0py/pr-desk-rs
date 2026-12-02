@@ -3174,7 +3174,6 @@ dependencies = [
  "eframe",
  "egui",
  "egui_commonmark",
- "egui_extras",
  "egui_xterm",
  "egui_xterm_pty",
  "fontique",

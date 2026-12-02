@@ -24,14 +24,9 @@ pub fn exe_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-/// 由 exe 目录推导数据目录；抽出来便于测试注入路径，不碰真实 exe 目录。
-fn data_dir_from(exe_dir: &std::path::Path) -> std::path::PathBuf {
-    exe_dir.join("data")
-}
-
 /// 数据目录锚定到 exe 旁（`exe_dir()/data`），防止 cwd 不同时读到另一份数据。
-pub fn exe_data_dir() -> std::path::PathBuf {
-    data_dir_from(&exe_dir())
+fn exe_data_dir() -> std::path::PathBuf {
+    exe_dir().join("data")
 }
 
 /// 数据目录覆盖：默认 exe 旁 data/（便携应用惯例）；启动时可经 `set_data_dir`
@@ -162,13 +157,13 @@ pub fn build_sections(
     out
 }
 
-pub type RowComparator = fn(&serde_json::Value, &serde_json::Value, bool) -> std::cmp::Ordering;
+type RowComparator = fn(&serde_json::Value, &serde_json::Value, bool) -> std::cmp::Ordering;
 
 /// 列排序规格：比较器与首次点击方向放在一起，避免表头另维护列名白名单。
 pub struct ColSortSpec {
-    pub id: &'static str,
-    pub compare: RowComparator,
-    pub default_asc: bool,
+    id: &'static str,
+    compare: RowComparator,
+    default_asc: bool,
 }
 
 fn directed(ordering: std::cmp::Ordering, sort_asc: bool) -> std::cmp::Ordering {
@@ -319,7 +314,7 @@ fn updated_cmp(a: &serde_json::Value, b: &serde_json::Value, sort_asc: bool) -> 
     text_cmp(a, b, sort_asc, "updated_at")
 }
 
-pub const COL_SORT_SPECS: &[ColSortSpec] = &[
+const COL_SORT_SPECS: &[ColSortSpec] = &[
     ColSortSpec {
         id: "priority",
         compare: priority_cmp,
@@ -400,7 +395,7 @@ pub fn next_sort_direction(current_col: &str, current_asc: bool, next: &ColSortS
 }
 
 /// 未知列回退 updated_at。
-pub fn compare_rows(
+fn compare_rows(
     a: &serde_json::Value,
     b: &serde_json::Value,
     col: &str,
@@ -425,76 +420,62 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_from_joins_under_injected_dir() {
-        assert_eq!(
-            data_dir_from(std::path::Path::new("C:/fake/exe-dir")),
-            std::path::Path::new("C:/fake/exe-dir").join("data")
-        );
-        assert_eq!(
-            data_dir_from(std::path::Path::new(".")),
-            std::path::PathBuf::from("./data")
-        );
-    }
-
-    #[test]
     fn sections_grouping() {
         let rows = vec![
-            row(1, 1, 0, "pending"),  // pinned
-            row(2, 0, 1, "pending"),  // board
-            row(3, 0, 0, "pending"),  // 待评审
-            row(4, 0, 0, "reviewed"), // 已评审
+            row(1, 1, 1, "pending"),
+            row(2, 0, 1, "pending"),
+            row(3, 0, 0, "pending"),
+            row(4, 0, 0, "reviewed"),
+            row(5, 0, 0, "failed"),
+            row(6, 0, 0, "rejected"),
+            row(7, 0, 0, "merged"),
+            row(8, 0, 0, "closed"),
         ];
         let sections = build_sections(&rows, "zh", "upd", false);
-        assert_eq!(sections.len(), 4);
-        // key 稳定不随语言变；title 仅用于显示
-        assert_eq!(sections[0].key, "pinned");
-        assert!(sections[0].title.contains("Pinned") && sections[0].idxs == vec![0]);
-        assert_eq!(sections[1].key, "board");
-        assert!(sections[1].title.contains("看板") && sections[1].idxs == vec![1]);
-        assert_eq!(sections[2].key, "needs-review");
-        assert!(sections[2].title.contains("待评审") && sections[2].idxs == vec![2]);
-        assert_eq!(sections[3].key, "reviewed");
-        assert!(sections[3].title.contains("已评审") && sections[3].idxs == vec![3]);
-        // 英文：组标题随语言切换，key 不变（数量徽章由 UI 层画，标题不含计数）
+        let expected = [
+            ("pinned", "Pinned", vec![0]),
+            ("board", "看板", vec![1]),
+            ("needs-review", "待评审", vec![2]),
+            ("reviewed", "已评审", vec![3, 4]),
+            ("rejected", "不采纳", vec![5]),
+            ("closed", "已合入 / 已关闭", vec![6, 7]),
+        ];
+        assert_eq!(sections.len(), expected.len());
+        for (section, (key, title, idxs)) in sections.iter().zip(expected) {
+            assert_eq!(section.key, key);
+            assert_eq!(section.title, title);
+            assert_eq!(section.idxs, idxs);
+        }
+
         let sections = build_sections(&rows, "en", "upd", false);
-        assert_eq!(sections.len(), 4);
         assert_eq!(sections[1].key, "board");
         assert_eq!(sections[1].title, "Board");
         assert_eq!(sections[2].key, "needs-review");
         assert_eq!(sections[2].title, "To Review");
+
+        let rows = vec![row(1, 0, 0, "pending")];
+        let sections = build_sections(&rows, "zh", "upd", false);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].key, "needs-review");
     }
 
     #[test]
-    fn importance_sort_keeps_missing_last() {
-        let mut low = row(1, 0, 0, "pending");
-        low["importance_score"] = serde_json::json!(2.0);
-        let mut high = row(2, 0, 0, "pending");
-        high["importance_score"] = serde_json::json!(8.0);
-        let mut missing = row(3, 0, 0, "pending");
-        missing["importance_score"] = serde_json::Value::Null;
+    fn score_sort_distinguishes_zero_from_missing_and_keeps_missing_last() {
+        for (col, field) in [("importance", "importance_score"), ("score", "score")] {
+            let mut zero = row(1, 0, 0, "pending");
+            zero[field] = serde_json::json!(0.0);
+            let mut high = row(2, 0, 0, "pending");
+            high[field] = serde_json::json!(9.0);
+            let mut low = row(3, 0, 0, "pending");
+            low[field] = serde_json::json!(1.0);
+            let mut missing = row(4, 0, 0, "pending");
+            missing[field] = serde_json::Value::Null;
 
-        let rows = vec![missing, high, low];
-        for (sort_asc, expected) in [(true, vec![2, 1, 0]), (false, vec![1, 2, 0])] {
-            let sections = build_sections(&rows, "zh", "importance", sort_asc);
-            assert_eq!(sections[0].idxs, expected);
-        }
-    }
-
-    #[test]
-    fn quality_sort_distinguishes_zero_from_missing_in_both_directions() {
-        let mut zero = row(1, 0, 0, "pending");
-        zero["score"] = serde_json::json!(0.0);
-        let mut high = row(2, 0, 0, "pending");
-        high["score"] = serde_json::json!(9.0);
-        let mut low = row(3, 0, 0, "pending");
-        low["score"] = serde_json::json!(1.0);
-        let mut missing = row(4, 0, 0, "pending");
-        missing["score"] = serde_json::Value::Null;
-
-        let rows = vec![missing, zero, high, low];
-        for (sort_asc, expected) in [(true, vec![1, 3, 2, 0]), (false, vec![2, 3, 1, 0])] {
-            let sections = build_sections(&rows, "zh", "score", sort_asc);
-            assert_eq!(sections[0].idxs, expected);
+            let rows = vec![missing, zero, high, low];
+            for (sort_asc, expected) in [(true, vec![1, 3, 2, 0]), (false, vec![2, 3, 1, 0])] {
+                let sections = build_sections(&rows, "zh", col, sort_asc);
+                assert_eq!(sections[0].idxs, expected, "column: {col}");
+            }
         }
     }
 
@@ -512,25 +493,6 @@ mod tests {
             Some(reviewer::HIGH_QUALITY_THRESHOLD),
             threshold
         ));
-    }
-
-    #[test]
-    fn sections_empty_hidden() {
-        let rows = vec![row(1, 0, 0, "pending")];
-        let sections = build_sections(&rows, "zh", "upd", false);
-        assert_eq!(sections.len(), 1);
-        assert_eq!(sections[0].key, "needs-review");
-        assert!(sections[0].title.contains("待评审"));
-    }
-
-    #[test]
-    fn sections_pinned_exclusive() {
-        // pinned 的行不再出现在其状态组
-        let rows = vec![row(1, 1, 1, "pending")];
-        let sections = build_sections(&rows, "zh", "upd", false);
-        assert_eq!(sections.len(), 1);
-        assert_eq!(sections[0].key, "pinned");
-        assert!(sections[0].title.contains("Pinned"));
     }
 
     #[test]

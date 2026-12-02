@@ -19,8 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::config::Config;
-use crate::github::GitHub;
-use crate::reviewer::{self, LlmSettings};
+use crate::reviewer::LlmSettings;
 
 /// ocr 子进程总超时（超时 kill 后报错）。
 const OCR_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -72,27 +71,6 @@ pub fn context_dir_for(
     let identity = format!("{repo}#{number}@{base_sha}..{head_sha}");
     let hash = format!("{:x}", sha2::Sha256::digest(identity.as_bytes()));
     root.join(format!("pr-desk-acp-context-v2-{}", &hash[..16]))
-}
-
-pub fn context_manifest_matches(
-    repo: &str,
-    number: i64,
-    base_sha: &str,
-    head_sha: &str,
-    root: &Path,
-) -> bool {
-    let Ok(text) = std::fs::read_to_string(root.join("context.json")) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    value["version"].as_i64() == Some(2)
-        && value["ready"].as_bool() == Some(true)
-        && value["repo"].as_str() == Some(repo)
-        && value["number"].as_i64() == Some(number)
-        && value["base_sha"].as_str() == Some(base_sha)
-        && value["head_sha"].as_str() == Some(head_sha)
 }
 
 /// 普通 OCR 与内嵌 Kimi CLI 共用的轻量只读 Git 上下文。
@@ -424,10 +402,6 @@ async fn valid_context(
 
 /// 解析 ocr 的 result.json：status=failed 报错；comments 原样收集；
 /// summary.files_reviewed 进 files_reviewed。lang：错误文案语言（"zh"/"en"）。
-pub fn parse_ocr_result(text: &str, lang: &str) -> Result<OcrRunOutcome> {
-    parse_ocr_result_with_network(text, lang, &GitNetwork::default())
-}
-
 fn parse_ocr_result_with_network(
     text: &str,
     lang: &str,
@@ -513,24 +487,6 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>, lang: &str) -> Result<()> {
         anyhow::bail!("{}", crate::i18n::tr(lang, "err_ocr_cancelled"));
     }
     Ok(())
-}
-
-async fn wait_cancellable<F, T>(
-    future: F,
-    cancel: Option<&Arc<AtomicBool>>,
-    lang: &str,
-) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>>,
-{
-    check_cancel(cancel, lang)?;
-    tokio::pin!(future);
-    loop {
-        tokio::select! {
-            result = &mut future => return result,
-            _ = tokio::time::sleep(Duration::from_millis(250)) => check_cancel(cancel, lang)?,
-        }
-    }
 }
 
 fn ocr_progress_text(line: &str) -> Option<String> {
@@ -630,26 +586,6 @@ async fn run_streaming_process(
         }
     }
     Ok(())
-}
-
-/// 本地预评审主流程：重建临时 git 仓库 → 跑 ocr → 解析行级评论。
-/// meta 为 GitHub::fetch_pr_meta 的原始返回（取 base.sha / head.sha / title / body）。
-/// lang："zh"/"en"，进度回调与错误文案语言。
-pub async fn run_ocr_review(
-    cfg: &Config,
-    gh: &GitHub,
-    repo: &str,
-    number: i64,
-    meta: &Value,
-    progress: &mut (dyn FnMut(String) + Send),
-    lang: &str,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<OcrRunOutcome> {
-    check_cancel(cancel.as_ref(), lang)?;
-    progress(crate::i18n::tr(lang, "prog_fetch_pr_diff").into());
-    let diff = wait_cancellable(gh.fetch_diff(repo, number), cancel.as_ref(), lang).await?;
-    check_cancel(cancel.as_ref(), lang)?;
-    run_ocr_review_with_diff(cfg, gh, repo, meta, &diff, progress, lang, cancel, None).await
 }
 
 fn git_repository_url(repository: &str) -> String {
@@ -1057,7 +993,6 @@ async fn configure_git_mirror(
 
 pub async fn build_ocr_git_snapshot(
     cfg: &Config,
-    _gh: &GitHub,
     repo: &str,
     meta: &Value,
     diff: &str,
@@ -1073,7 +1008,7 @@ pub async fn build_ocr_git_snapshot(
     if base_sha.is_empty() || head_sha.is_empty() {
         anyhow::bail!("{}", tr(lang, "err_missing_sha"));
     }
-    if reviewer::split_diff_files(diff).is_empty() {
+    if crate::diffview::split_files(diff).is_empty() {
         anyhow::bail!("{}", tr(lang, "err_empty_diff"));
     }
     let base_repo = meta["base"]["repo"]["full_name"]
@@ -1349,7 +1284,6 @@ pub async fn create_agent_worktree(
 /// 使用调用方固定的同一份 Diff 快照运行 OCR。
 pub async fn run_ocr_review_with_diff(
     cfg: &Config,
-    gh: &GitHub,
     repo: &str,
     meta: &Value,
     diff: &str,
@@ -1373,7 +1307,6 @@ pub async fn run_ocr_review_with_diff(
 
     let snapshot = build_ocr_git_snapshot(
         cfg,
-        gh,
         repo,
         meta,
         diff,
@@ -1706,7 +1639,7 @@ mod tests {
             ],
             "summary": {"files_reviewed": 5}
         }"#;
-        let out = parse_ocr_result(text, "zh").unwrap();
+        let out = parse_ocr_result_with_network(text, "zh", &GitNetwork::default()).unwrap();
         assert_eq!(out.status, "complete");
         assert_eq!(out.files_reviewed, 5);
         assert_eq!(out.comments.len(), 2);
@@ -1722,25 +1655,32 @@ mod tests {
 
     #[test]
     fn parse_result_partial_and_success_ok() {
-        let out = parse_ocr_result(
+        let out = parse_ocr_result_with_network(
             r#"{"status":"partial","comments":[],"summary":{"files_reviewed":2}}"#,
             "zh",
+            &GitNetwork::default(),
         )
         .unwrap();
         assert_eq!(out.status, "partial");
         assert_eq!(out.files_reviewed, 2);
         assert!(out.comments.is_empty());
 
-        let out = parse_ocr_result(r#"{"status":"success","comments":[]}"#, "zh").unwrap();
+        let out = parse_ocr_result_with_network(
+            r#"{"status":"success","comments":[]}"#,
+            "zh",
+            &GitNetwork::default(),
+        )
+        .unwrap();
         assert_eq!(out.status, "success");
         assert_eq!(out.files_reviewed, 0); // summary 缺失 → 0
     }
 
     #[test]
     fn parse_result_failed_errors() {
-        let e = parse_ocr_result(
+        let e = parse_ocr_result_with_network(
             r#"{"status":"failed","error":"LLM 连接失败","comments":[]}"#,
             "zh",
+            &GitNetwork::default(),
         )
         .unwrap_err();
         assert!(e.to_string().contains("failed"));
@@ -1749,9 +1689,9 @@ mod tests {
 
     #[test]
     fn parse_result_bad_json_errors() {
-        assert!(parse_ocr_result("", "zh").is_err());
-        assert!(parse_ocr_result("not json", "zh").is_err());
-        assert!(parse_ocr_result("[1,2]", "zh").is_err()); // 非对象
+        assert!(parse_ocr_result_with_network("", "zh", &GitNetwork::default()).is_err());
+        assert!(parse_ocr_result_with_network("not json", "zh", &GitNetwork::default()).is_err());
+        assert!(parse_ocr_result_with_network("[1,2]", "zh", &GitNetwork::default()).is_err()); // 非对象
     }
 
     /// 造一组临时目录：exe_dir、cwd、以及可选的 bin/ocr 候选文件。
@@ -2077,22 +2017,6 @@ mod tests {
         assert!(error.to_string().contains("取消"));
     }
 
-    #[tokio::test]
-    async fn cancellation_drops_inflight_network_future() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            flag.store(true, Ordering::Relaxed);
-        });
-        let started = std::time::Instant::now();
-        let error = wait_cancellable(std::future::pending::<Result<()>>(), Some(&cancel), "zh")
-            .await
-            .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(error.to_string().contains("取消"));
-    }
-
     fn set_test_mtime(path: &Path, modified: SystemTime) {
         std::fs::File::options()
             .write(true)
@@ -2177,22 +2101,39 @@ mod tests {
             ],
         );
         let base_sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        let mut stream = String::new();
         for index in 0..321 {
-            test_git(
-                &seed,
-                &[
-                    "-c",
-                    "user.email=test@local",
-                    "-c",
-                    "user.name=test",
-                    "commit",
-                    "--quiet",
-                    "--allow-empty",
-                    "-m",
-                    &format!("history {index}"),
-                ],
-            );
+            let mark = index + 1;
+            let message = format!("history {index}\n");
+            stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{mark}\ncommitter test <test@local> 1700000000 +0000\ndata {}\n{message}",
+                message.len()
+            ));
+            if index == 0 {
+                stream.push_str(&format!("from {base_sha}\n"));
+            } else {
+                stream.push_str(&format!("from :{index}\n"));
+            }
+            stream.push('\n');
         }
+        let mut fast_import = std::process::Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(&seed)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = fast_import.stdin.take().unwrap();
+        stdin.write_all(stream.as_bytes()).unwrap();
+        drop(stdin);
+        let output = fast_import.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "git fast-import: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        test_git(&seed, &["checkout", "--quiet", "main"]);
         std::fs::write(seed.join("src/lib.rs"), "fn changed() { 2 }\n").unwrap();
         test_git(&seed, &["add", "."]);
         test_git(
@@ -2209,6 +2150,13 @@ mod tests {
             ],
         );
         let head_sha = test_git(&seed, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            test_git(
+                &seed,
+                &["rev-list", "--count", &format!("{base_sha}..{head_sha}")]
+            ),
+            "322"
+        );
 
         test_git(&root, &["init", "--quiet", "--bare", "base.git"]);
         test_git(&root, &["init", "--quiet", "--bare", "fork.git"]);
@@ -2228,11 +2176,9 @@ mod tests {
         });
         let workspace_root = root.join("workspaces");
         let cfg = Config::default();
-        let gh = GitHub::new(None, "").unwrap();
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new";
         let snapshot = build_ocr_git_snapshot(
             &cfg,
-            &gh,
             "owner/repo",
             &meta,
             diff,
@@ -2315,7 +2261,6 @@ mod tests {
         std::fs::remove_file(snapshot_path.parent().unwrap().join("context.json")).unwrap();
         let persistent = build_ocr_git_snapshot(
             &cfg,
-            &gh,
             "owner/repo",
             &meta,
             diff,
@@ -2338,7 +2283,6 @@ mod tests {
         same_repo_meta["head"]["repo"]["full_name"] = serde_json::Value::String(base_url.clone());
         let same_repo_snapshot = build_ocr_git_snapshot(
             &cfg,
-            &gh,
             "owner/repo",
             &same_repo_meta,
             diff,
@@ -2376,7 +2320,6 @@ mod tests {
         let (first, second) = tokio::join!(
             build_ocr_git_snapshot(
                 &cfg,
-                &gh,
                 "owner/repo",
                 &first_meta,
                 diff,
@@ -2387,7 +2330,6 @@ mod tests {
             ),
             build_ocr_git_snapshot(
                 &cfg,
-                &gh,
                 "owner/repo",
                 &second_meta,
                 diff,
@@ -2437,7 +2379,6 @@ mod tests {
         let (same_first, same_second) = tokio::join!(
             build_ocr_git_snapshot(
                 &cfg,
-                &gh,
                 "owner/repo",
                 &meta,
                 diff,
@@ -2448,7 +2389,6 @@ mod tests {
             ),
             build_ocr_git_snapshot(
                 &cfg,
-                &gh,
                 "owner/repo",
                 &meta,
                 diff,
@@ -2476,7 +2416,6 @@ mod tests {
         offline_meta["number"] = serde_json::json!(11);
         let offline = build_ocr_git_snapshot(
             &cfg,
-            &gh,
             "owner/repo",
             &offline_meta,
             diff,
@@ -2508,7 +2447,6 @@ mod tests {
         std::fs::write(&invalid_path, b"not a directory").unwrap();
         let error = build_ocr_git_snapshot(
             &cfg,
-            &gh,
             "owner/repo",
             &meta,
             diff,

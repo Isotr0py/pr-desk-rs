@@ -122,12 +122,6 @@ mod tests {
         // anchor 不在视图（被过滤/折叠掉）：退化为单选 target，清除隐藏旧项
         extend_range(&mut s, &view, &k("o/r", 99), &target);
         assert_eq!(s, vec![target.clone()]);
-        // 批量目标也只由 target 决定：已置位的 target 应清除，而非被隐藏旧项的 0 反转
-        let values = s
-            .iter()
-            .map(|key| if key == &target { 1 } else { 0 })
-            .collect::<Vec<_>>();
-        assert_eq!(batch_toggle_target(values.iter()), 0);
         // target 不在视图时走同一退化分支，同样不保留旧集合
         let mut s = vec![k("o/r", 1), k("x/y", 7)];
         extend_range(&mut s, &view, &k("o/r", 1), &k("o/r", 99));

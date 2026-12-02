@@ -18,7 +18,7 @@ vi.mock('../lib/api', () => ({
 }));
 
 describe('DiffViewer', () => {
-  it('leaves the gutter blank for metadata and hunk headers', async () => {
+  it('leaves the gutter blank for metadata and shows source line numbers', async () => {
     render(<DiffViewer pr={{ repo: 'acme/orbit', number: 42 }} headSha="head-1" file={{ path: 'src/example.rs', adds: 1, dels: 0 }} fileIndex={0} />);
     const metadata = await screen.findByText('diff --git a/src/example.rs b/src/example.rs');
     expect(metadata.closest('.diff-line')?.querySelector('.diff-line__number')).toHaveTextContent('');
