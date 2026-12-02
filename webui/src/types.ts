@@ -13,6 +13,12 @@ export interface Bootstrap {
   version: string;
   repos_count: number;
   sync_enabled: boolean;
+  generation?: number;
+  profile_generation?: number;
+  theme?: string;
+  font_scale?: number;
+  last_sync?: string | null;
+  tombstone_count?: number;
 }
 
 export interface Assignee {
@@ -26,6 +32,11 @@ export type FlexibleList = string | Array<string | Assignee> | null;
 export interface PrKey {
   repo: string;
   number: number;
+}
+
+export interface MutationScope {
+  profile: string;
+  generation: number | null;
 }
 
 export interface PrRow extends PrKey {
@@ -51,6 +62,11 @@ export interface PrRow extends PrKey {
   deletions: number;
   importance_score?: number | null;
   head_sha: string;
+  recent_commits?: string | null;
+  extras_detail?: string | null;
+  review_head_sha?: string | null;
+  scoring_version?: string | null;
+  priority_label?: string;
 }
 
 export interface ConversationItem {
@@ -58,16 +74,19 @@ export interface ConversationItem {
   author: string;
   time: string;
   text: string;
+  timestamp?: string;
+  raw_time?: string;
 }
 
 export interface CheckRun {
-  name?: string;
-  title?: string;
-  state?: string;
-  status?: string;
-  conclusion?: string;
-  url?: string;
-  details_url?: string;
+  name?: string | null;
+  title?: string | null;
+  state?: string | null;
+  status?: string | null;
+  conclusion?: string | null;
+  url?: string | null;
+  details_url?: string | null;
+  normalized?: 'success' | 'failure' | 'pending' | string;
   [key: string]: unknown;
 }
 
@@ -77,10 +96,7 @@ export interface PrFile {
   dels: number;
 }
 
-export interface ReviewDimension {
-  0: string;
-  1: number;
-}
+export type ReviewDimension = [string, number] | { label: string; score: number };
 
 export interface ReviewComment {
   severity: string;
@@ -91,8 +107,8 @@ export interface ReviewComment {
 
 export interface Review {
   has: boolean;
-  score: number;
-  dimensions: Array<[string, number] | { label: string; score: number }>;
+  score: number | null;
+  dimensions: ReviewDimension[];
   summary: string;
   size_line: string;
   flagged: string[];
@@ -100,6 +116,8 @@ export interface Review {
   comments: ReviewComment[];
   head_sha: string;
   scoring_version: string;
+  stale_head?: boolean;
+  legacy_score?: boolean | null;
 }
 
 export interface ImportanceFactor {
@@ -113,7 +131,7 @@ export interface ImportanceFactor {
 }
 
 export interface Importance {
-  score: number;
+  score: number | null;
   factors: ImportanceFactor[];
   method: string;
   version: string;
@@ -125,6 +143,7 @@ export interface PrDetail extends PrKey {
   author: string;
   url: string;
   state: string;
+  status?: PrStatus | string;
   ci: string;
   updated: string;
   updated_at: string;
@@ -138,8 +157,52 @@ export interface PrDetail extends PrKey {
   review: Review;
   review_status: string;
   review_progress: string;
+  review_started_at?: string | null;
   head_sha: string;
   has_diff: boolean;
+  priority_label?: string;
+  view?: WorkbenchViewState;
+  sections?: PrDetailSections;
+}
+
+export interface WorkbenchSection<T> {
+  state: WorkbenchViewState;
+  data: T | null;
+}
+
+export interface PrDetailSections {
+  conversation: WorkbenchSection<ConversationItem[]>;
+  checks: WorkbenchSection<CheckRun[]>;
+  files: WorkbenchSection<PrFile[]>;
+  importance: WorkbenchSection<Importance>;
+  review: WorkbenchSection<Review>;
+}
+
+export interface NotificationPreview {
+  thread_id: string;
+  repo: string;
+  number: number;
+  kind: string;
+  title: string;
+  url: string;
+  state: string;
+  added: boolean;
+  view: WorkbenchViewState;
+  conversation: WorkbenchSection<ConversationItem[]>;
+  files: WorkbenchSection<PrFile[]>;
+  diff: WorkbenchSection<NotificationDiffFile[]>;
+}
+
+export interface NotificationDiffFile {
+  path: string;
+  lines: DiffLine[];
+}
+
+export interface ReviewMarkdown {
+  repo: string;
+  number: number;
+  head_sha: string;
+  markdown: string;
 }
 
 export interface DiffLine {
@@ -167,6 +230,7 @@ export interface PrChanges {
 export interface InboxRow {
   id: string | number;
   repo: string;
+  number?: number | null;
   title: string;
   state: string;
   kind: string;
@@ -183,12 +247,15 @@ export interface InboxPage {
   page: number;
   loading: boolean;
   all: boolean;
+  view?: WorkbenchViewState;
 }
 
 export type ServerEventType =
   | 'rows_changed'
   | 'pr_changed'
   | 'inbox_changed'
+  | 'notification_changed'
+  | 'notification_preview_changed'
   | 'review_progress'
   | 'review_done'
   | 'review_failed'
@@ -202,16 +269,36 @@ export interface ServerEvent {
   type: ServerEventType | string;
   repo?: string;
   number?: number;
+  thread_id?: string;
+  profile?: string;
+  generation?: number;
   head_sha?: string;
   text?: string;
   status?: string;
 }
 
 export type DetailTab = 'overview' | 'review' | 'conversation' | 'checks' | 'files' | 'kimi';
+export type PreviewTab = 'conversation' | 'files';
 
 export interface ToastMessage {
   id: number;
   tone: 'info' | 'success' | 'error';
   title: string;
   message?: string;
+}
+
+export type ViewLoadState = 'loading' | 'ready' | 'error';
+export type ViewContentState = 'empty' | 'partial' | 'complete';
+
+export interface ViewError {
+  code: string;
+  message: string;
+}
+
+export interface WorkbenchViewState {
+  load: ViewLoadState;
+  content: ViewContentState;
+  pending: boolean;
+  stale: boolean;
+  error?: ViewError;
 }

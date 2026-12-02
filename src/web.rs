@@ -1,3 +1,9 @@
+mod avatar_api;
+mod diff;
+mod inbox;
+mod mutations;
+mod review;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -21,7 +27,10 @@ use axum::{Json, Router};
 use egui_xterm_pty::{PtyBackend, PtyConfig, TerminalInput, TerminalSize};
 use pr_desk_rs::config::{Config, normalize_poll_interval_min};
 use pr_desk_rs::db::Db;
-use pr_desk_rs::{diffview, github};
+use pr_desk_rs::diffview;
+use pr_desk_rs::workbench::{
+    MutationScope, MutationScopeMismatch, PrDetailResponse, PrList, PrListResponse, ReviewMarkdown,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,10 +39,7 @@ use tokio::sync::{broadcast, mpsc::UnboundedSender, watch};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::kimi_terminal::{self, KimiKey};
-use crate::state::{
-    App, Cmd, ImportanceProps, LockRecover, Msg, PART_CHECKS, PART_CONVO, PART_FILES, PanelData,
-    ReviewProps, list_sources,
-};
+use crate::state::{App, Cmd, LockRecover, Msg, list_sources};
 use crate::worker;
 
 const COOKIE_NAME: &str = "pr_desk_session";
@@ -46,7 +52,8 @@ const LOGIN_MAX_FAILURES: usize = 5;
 const MAX_KIMI_SESSIONS: usize = 4;
 const MAX_KIMI_INPUT: usize = 16 * 1024;
 const KIMI_REPLAY_BYTES: usize = 1024 * 1024;
-const LOCAL_SYNC_GENERATION: i64 = 0;
+const PROFILE_HEADER: &str = "x-pr-desk-profile";
+const GENERATION_HEADER: &str = "x-pr-desk-generation";
 
 #[derive(Debug)]
 struct ApiError {
@@ -121,6 +128,67 @@ impl IntoResponse for ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
+fn scope_mismatch_error(mismatch: &MutationScopeMismatch) -> ApiError {
+    let code = if mismatch.expected.profile != mismatch.actual.profile {
+        "profile_mismatch"
+    } else {
+        "generation_mismatch"
+    };
+    ApiError::new(StatusCode::CONFLICT, code, mismatch.to_string())
+}
+
+pub(in crate::web) fn mutation_scope_from_headers(
+    state: &WebState,
+    headers: &HeaderMap,
+) -> ApiResult<MutationScope> {
+    for name in [PROFILE_HEADER, GENERATION_HEADER] {
+        let mut values = headers.get_all(name).iter();
+        if values.next().is_some() && values.next().is_some() {
+            return Err(ApiError::bad_request(format!(
+                "{name} must be supplied at most once"
+            )));
+        }
+    }
+    let current = {
+        let app = state.app.lock_recover();
+        MutationScope::new(app.cfg.active_profile.clone(), app.profile_generation)
+    };
+    let profile = headers
+        .get(PROFILE_HEADER)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|profile| !profile.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("x-pr-desk-profile must be a non-empty profile name")
+                })
+                .map(str::to_string)
+        })
+        .transpose()?
+        .unwrap_or_else(|| current.profile.clone());
+    let generation = headers
+        .get(GENERATION_HEADER)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|generation| *generation > 0)
+                .ok_or_else(|| {
+                    ApiError::bad_request("x-pr-desk-generation must be a positive integer")
+                })
+        })
+        .transpose()?
+        .unwrap_or(current.generation);
+    let expected = MutationScope::new(profile, generation);
+    expected
+        .ensure_current(&current)
+        .map_err(|mismatch| scope_mismatch_error(&mismatch))?;
+    Ok(expected)
+}
+
 #[derive(Clone)]
 struct EventHub {
     tx: broadcast::Sender<WebEvent>,
@@ -143,6 +211,44 @@ struct WebEvent {
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<u64>,
+}
+
+impl WebEvent {
+    fn new(seq: u64, kind: impl Into<String>) -> Self {
+        Self {
+            seq,
+            kind: kind.into(),
+            repo: None,
+            number: None,
+            head_sha: None,
+            text: None,
+            status: None,
+            code: None,
+            profile: None,
+            generation: None,
+            thread_id: None,
+            request_id: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EventMetadata {
+    pub code: Option<String>,
+    pub profile: Option<String>,
+    pub generation: Option<u64>,
+    pub thread_id: Option<String>,
+    pub request_id: Option<u64>,
 }
 
 impl EventHub {
@@ -164,16 +270,39 @@ impl EventHub {
         text: Option<String>,
         status: Option<String>,
     ) {
-        let _guard = self.emit_lock.lock_recover();
-        let event = WebEvent {
-            seq: self.sequence.fetch_add(1, Ordering::SeqCst) + 1,
-            kind: kind.into(),
+        self.emit_scoped(
+            kind,
             repo,
             number,
             head_sha,
             text,
             status,
-        };
+            EventMetadata::default(),
+        );
+    }
+
+    fn emit_scoped(
+        &self,
+        kind: impl Into<String>,
+        repo: Option<String>,
+        number: Option<i64>,
+        head_sha: Option<String>,
+        text: Option<String>,
+        status: Option<String>,
+        metadata: EventMetadata,
+    ) {
+        let _guard = self.emit_lock.lock_recover();
+        let mut event = WebEvent::new(self.sequence.fetch_add(1, Ordering::SeqCst) + 1, kind);
+        event.repo = repo;
+        event.number = number;
+        event.head_sha = head_sha;
+        event.text = text;
+        event.status = status;
+        event.code = metadata.code;
+        event.profile = metadata.profile;
+        event.generation = metadata.generation;
+        event.thread_id = metadata.thread_id;
+        event.request_id = metadata.request_id;
         let _ = self.tx.send(event);
     }
 
@@ -252,6 +381,7 @@ struct WebState {
     events: EventHub,
     login: Arc<Mutex<LoginThrottle>>,
     reviews: Arc<Mutex<HashMap<(String, String, i64), ReviewView>>>,
+    previews: inbox::PreviewStore,
     kimi: Arc<KimiRegistry>,
     kimi_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
@@ -276,13 +406,14 @@ impl WebState {
             events: EventHub::new(EVENT_CHANNEL_CAPACITY),
             login: Arc::new(Mutex::new(LoginThrottle::default())),
             reviews: Arc::new(Mutex::new(HashMap::new())),
+            previews: inbox::PreviewStore::default(),
             kimi: Arc::new(KimiRegistry::default()),
             kimi_enabled,
             shutdown_tx,
         }
     }
 
-    fn review_key(&self, repo: &str, number: i64) -> (String, String, i64) {
+    fn scoped_pr_key(&self, repo: &str, number: i64) -> (String, String, i64) {
         (
             self.app.lock_recover().cfg.active_profile.clone(),
             repo.to_string(),
@@ -312,6 +443,72 @@ fn process_worker_message(state: &WebState, msg: Msg) {
             head_sha,
             ..
         } => state.events.pr("pr_changed", repo, number, Some(head_sha)),
+        Msg::DiffParsedScoped {
+            profile,
+            generation,
+            request_id,
+            repo,
+            number,
+            head_sha,
+            ..
+        } => diff::process_parsed(
+            state, profile, generation, request_id, repo, number, head_sha,
+        ),
+        Msg::DiffFailedScoped {
+            profile,
+            generation,
+            request_id,
+            repo,
+            number,
+            head_sha,
+            code,
+            error,
+        } => diff::process_failed(
+            state, profile, generation, request_id, repo, number, head_sha, code, error,
+        ),
+        Msg::PanelFailed {
+            profile,
+            generation,
+            repo,
+            number,
+            code,
+            error,
+        } => state.events.emit_scoped(
+            "panel_failed",
+            Some(repo),
+            Some(number),
+            None,
+            Some(error),
+            Some("failed".into()),
+            EventMetadata {
+                code: Some(code.into()),
+                profile: Some(profile),
+                generation: Some(generation),
+                ..EventMetadata::default()
+            },
+        ),
+        Msg::DiffFailed {
+            profile,
+            generation,
+            repo,
+            number,
+            head_sha,
+            code,
+            error,
+        } => state.events.emit_scoped(
+            "diff_failed",
+            Some(repo),
+            Some(number),
+            Some(head_sha),
+            Some(error),
+            Some("failed".into()),
+            EventMetadata {
+                code: Some(code.into()),
+                profile: Some(profile),
+                generation: Some(generation),
+                ..EventMetadata::default()
+            },
+        ),
         Msg::InboxRows(rows) => {
             {
                 let mut app = state.app.lock_recover();
@@ -321,8 +518,11 @@ fn process_worker_message(state: &WebState, msg: Msg) {
             }
             state.events.simple("inbox_changed");
         }
+        msg @ Msg::NotifDetailScoped { .. } => {
+            inbox::process_scoped_message(state, msg);
+        }
         Msg::ReviewProgress { repo, number, text } => {
-            let key = state.review_key(&repo, number);
+            let key = state.scoped_pr_key(&repo, number);
             state.reviews.lock_recover().insert(
                 key,
                 ReviewView {
@@ -340,7 +540,7 @@ fn process_worker_message(state: &WebState, msg: Msg) {
             );
         }
         Msg::ReviewDone { repo, number } => {
-            let key = state.review_key(&repo, number);
+            let key = state.scoped_pr_key(&repo, number);
             state.reviews.lock_recover().insert(
                 key,
                 ReviewView {
@@ -360,7 +560,7 @@ fn process_worker_message(state: &WebState, msg: Msg) {
             );
         }
         Msg::ReviewFailed { repo, number, err } => {
-            let key = state.review_key(&repo, number);
+            let key = state.scoped_pr_key(&repo, number);
             state.reviews.lock_recover().insert(
                 key,
                 ReviewView {
@@ -377,6 +577,7 @@ fn process_worker_message(state: &WebState, msg: Msg) {
                 Some("failed".into()),
             );
         }
+        Msg::ReviewSettled(settlement) => review::process_settlement(state, settlement),
         Msg::Status(text) => state.events.emit(
             "operation_status",
             None,
@@ -412,6 +613,7 @@ fn process_worker_message(state: &WebState, msg: Msg) {
                 .reviews
                 .lock_recover()
                 .retain(|(profile, _, _), _| profile == &active);
+            inbox::retain_profile(state, &active);
             state.events.simple("bootstrap_changed");
             state.events.simple("resync");
         }
@@ -605,8 +807,11 @@ async fn authenticate(
     if !authenticated {
         return Err(ApiError::unauthorized());
     }
-    if !matches!(method, Method::GET | Method::HEAD) && !same_origin(&headers) {
-        return Err(ApiError::forbidden("cross-origin mutation rejected"));
+    if !matches!(method, Method::GET | Method::HEAD) {
+        if !same_origin(&headers) {
+            return Err(ApiError::forbidden("cross-origin mutation rejected"));
+        }
+        mutation_scope_from_headers(&state, &headers)?;
     }
     Ok(next.run(request).await)
 }
@@ -681,6 +886,7 @@ async fn bootstrap(State(state): State<WebState>) -> Json<Value> {
     Json(json!({
         "language": app.cfg.language,
         "active_profile": app.cfg.active_profile,
+        "profile_generation": app.profile_generation,
         "profiles": app.cfg.profile_names(),
         "total": app.total,
         "rate_limit": *app.rate_limit.lock_recover(),
@@ -694,13 +900,25 @@ async fn bootstrap(State(state): State<WebState>) -> Json<Value> {
     }))
 }
 
-async fn list_prs(State(state): State<WebState>) -> ApiResult<Json<Vec<Value>>> {
+fn query_pr_list(state: &WebState) -> ApiResult<(PrList, bool)> {
     let app = state.app.lock_recover();
     let rows = app
         .db
         .list_prs(list_sources(&app.cfg))
         .map_err(ApiError::internal)?;
+    let rows = PrList::try_from(rows).map_err(ApiError::internal)?;
+    let pending = app.gh_refreshing || app.sync_inflight || app.assigned_sync_inflight;
+    Ok((rows, pending))
+}
+
+async fn list_prs(State(state): State<WebState>) -> ApiResult<Json<PrList>> {
+    let (rows, _) = query_pr_list(&state)?;
     Ok(Json(rows))
+}
+
+async fn workbench_prs(State(state): State<WebState>) -> ApiResult<Json<PrListResponse>> {
+    let (rows, pending) = query_pr_list(&state)?;
+    Ok(Json(PrListResponse::new(rows, pending)))
 }
 
 fn valid_repo_part(part: &str) -> bool {
@@ -713,7 +931,7 @@ fn valid_repo_part(part: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-fn repo_name(owner: &str, repo: &str) -> ApiResult<String> {
+pub(in crate::web) fn repo_name(owner: &str, repo: &str) -> ApiResult<String> {
     if valid_repo_part(owner) && valid_repo_part(repo) {
         Ok(format!("{owner}/{repo}"))
     } else {
@@ -737,124 +955,31 @@ fn ensure_pr_exists(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> ApiResult
     }
 }
 
-fn importance_json(props: &ImportanceProps) -> Value {
-    json!({
-        "score": props.score,
-        "method": props.method,
-        "version": props.version,
-        "updated_at": props.updated_at,
-        "factors": props.factors.iter().map(|factor| json!({
-            "group": factor.group,
-            "label": factor.label,
-            "label_key": factor.label_key,
-            "points": factor.points,
-            "max_points": factor.max_points,
-            "evidence": factor.evidence,
-            "rule_evidence": factor.rule_evidence,
-        })).collect::<Vec<_>>(),
-    })
-}
-
-fn review_json(props: &ReviewProps) -> Value {
-    json!({
-        "has": props.has,
-        "score": props.score,
-        "dimensions": props.dimensions.iter().map(|(label, score)| json!({
-            "label": label,
-            "score": score,
-        })).collect::<Vec<_>>(),
-        "summary": props.summary,
-        "size_line": props.size_line,
-        "flagged": props.flagged,
-        "reviewed_at": props.reviewed_at,
-        "comments": props.comments.iter().map(|comment| json!({
-            "severity": comment.severity,
-            "category": comment.category,
-            "location": comment.location,
-            "content": comment.content,
-        })).collect::<Vec<_>>(),
-        "head_sha": props.head_sha,
-        "scoring_version": props.scoring_version,
-    })
-}
-
-fn detail_json(state: &WebState, snapshot: worker::DetailSnapshot) -> Value {
-    let worker::DetailSnapshot { panel, row, diff } = snapshot;
-    let PanelData {
-        repo,
-        number,
-        title,
-        author,
-        state: pr_state,
-        ci,
-        updated,
-        priority,
-        pinned,
-        on_board,
-        convo,
-        checks_json,
-        files_json,
-        importance,
-        review,
-        agent_review: _,
-        mut review_status,
-        mut review_progress,
-        head_sha,
-    } = panel;
-    let review_key = state.review_key(&repo, number);
-    let review_view = state.reviews.lock_recover().get(&review_key).cloned();
+fn detail_view(state: &WebState, snapshot: worker::DetailSnapshot) -> PrDetailResponse {
+    let worker::DetailSnapshot {
+        mut panel,
+        row,
+        diff,
+    } = snapshot;
+    let scoped_pr_key = state.scoped_pr_key(&panel.repo, panel.number);
+    let review_view = state.reviews.lock_recover().get(&scoped_pr_key).cloned();
     if let Some(view) = review_view {
-        review_status = view.status;
-        review_progress = view.progress;
+        panel.review_status = view.status;
+        panel.review_progress = view.progress;
     }
-    let checks = serde_json::from_str::<Value>(&checks_json)
-        .ok()
-        .filter(|value| value.is_array())
-        .unwrap_or_else(|| json!([]));
-    let files = serde_json::from_str::<Value>(&files_json)
-        .ok()
-        .filter(|value| value.is_array())
-        .unwrap_or_else(|| json!([]));
-    json!({
-        "repo": repo,
-        "number": number,
-        "title": title,
-        "author": author,
-        "url": row["url"].as_str().unwrap_or(""),
-        "state": pr_state,
-        "ci": ci,
-        "updated": updated,
-        "updated_at": row["updated_at"].as_str().unwrap_or(""),
-        "priority": priority,
-        "pinned": pinned,
-        "on_board": on_board,
-        "convo": convo.iter().map(|entry| json!({
-            "kind": entry.kind,
-            "author": entry.author,
-            "time": entry.time,
-            "text": entry.text,
-        })).collect::<Vec<_>>(),
-        "checks": checks,
-        "files": files,
-        "importance": importance_json(&importance),
-        "review": review_json(&review),
-        "review_status": review_status,
-        "review_progress": review_progress,
-        "head_sha": head_sha,
-        "has_diff": diff.is_some(),
-    })
+    PrDetailResponse::new(panel, &row, diff.is_some())
 }
 
 async fn pr_detail(
     State(state): State<WebState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<PrDetailResponse>> {
     let repo = repo_name(&owner, &repo)?;
     ensure_pr_exists(&state.app, &repo, number)?;
     let snapshot = worker::assemble_detail(&state.app, &repo, number)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("pull request not found"))?;
-    Ok(Json(detail_json(&state, snapshot)))
+    Ok(Json(detail_view(&state, snapshot)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -873,6 +998,16 @@ impl Default for DiffQuery {
     }
 }
 
+fn diff_kind_name(kind: diffview::LineKind) -> &'static str {
+    match kind {
+        diffview::LineKind::Add => "add",
+        diffview::LineKind::Del => "del",
+        diffview::LineKind::Hunk => "hunk",
+        diffview::LineKind::Meta => "meta",
+        diffview::LineKind::Ctx => "ctx",
+    }
+}
+
 fn diff_page(
     diff: &str,
     head_sha: String,
@@ -888,14 +1023,7 @@ fn diff_page(
         .skip(offset)
         .take(limit)
         .map(|(kind, text, number)| {
-            let kind = match kind {
-                diffview::LineKind::Add => "add",
-                diffview::LineKind::Del => "del",
-                diffview::LineKind::Hunk => "hunk",
-                diffview::LineKind::Meta => "meta",
-                diffview::LineKind::Ctx => "ctx",
-            };
-            json!({"kind": kind, "text": text, "number": number})
+            json!({"kind": diff_kind_name(kind), "text": text, "number": number})
         })
         .collect::<Vec<_>>();
     Some(json!({
@@ -943,205 +1071,31 @@ async fn pr_diff(
     Ok(Json(page))
 }
 
-fn send_command(state: &WebState, command: Cmd) -> ApiResult<()> {
+pub(in crate::web) fn send_command(state: &WebState, command: Cmd) -> ApiResult<()> {
     state
         .cmd_tx
         .send(command)
         .map_err(|_| ApiError::unavailable("background worker is not running"))
 }
 
-async fn refresh_pr(
+async fn review_markdown(
     State(state): State<WebState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<ReviewMarkdown>> {
     let repo = repo_name(&owner, &repo)?;
     ensure_pr_exists(&state.app, &repo, number)?;
-    send_command(
-        &state,
-        Cmd::FetchPrMeta {
-            repo: repo.clone(),
-            number,
-        },
-    )?;
-    send_command(
-        &state,
-        Cmd::FetchPrLive {
-            repo: repo.clone(),
-            number,
-            parts: PART_CONVO | PART_FILES | PART_CHECKS,
-        },
-    )?;
-    send_command(&state, Cmd::FetchDiff { repo, number })?;
-    Ok(StatusCode::ACCEPTED)
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrChanges {
-    pinned: Option<bool>,
-    on_board: Option<bool>,
-    priority: Option<i64>,
-    status: Option<String>,
-}
-
-impl PrChanges {
-    fn fields(&self) -> ApiResult<Vec<(&'static str, Value)>> {
-        let mut fields = Vec::new();
-        if let Some(value) = self.pinned {
-            fields.push(("pinned", json!(i64::from(value))));
-        }
-        if let Some(value) = self.on_board {
-            fields.push(("on_board", json!(i64::from(value))));
-        }
-        if let Some(value) = self.priority {
-            if !(0..=3).contains(&value) {
-                return Err(ApiError::bad_request("priority must be between 0 and 3"));
-            }
-            fields.push(("priority", json!(value)));
-        }
-        if let Some(value) = &self.status {
-            if !matches!(value.as_str(), "pending" | "reviewed" | "rejected") {
-                return Err(ApiError::bad_request("invalid workflow status"));
-            }
-            fields.push(("status", json!(value)));
-        }
-        if fields.is_empty() {
-            return Err(ApiError::bad_request("no supported changes supplied"));
-        }
-        Ok(fields)
-    }
-}
-
-fn apply_changes(state: &WebState, keys: &[(String, i64)], changes: &PrChanges) -> ApiResult<()> {
-    let fields = changes.fields()?;
-    {
-        let app = state.app.lock_recover();
-        for (repo, number) in keys {
-            if *number <= 0 {
-                return Err(ApiError::bad_request("invalid pull request number"));
-            }
-            let exists = app
-                .db
-                .pr_exists(repo, *number)
-                .map_err(ApiError::internal)?;
-            if !exists {
-                return Err(ApiError::not_found(format!(
-                    "pull request {repo} #{number} not found"
-                )));
-            }
-        }
-        let endpoint = app
-            .cfg
-            .active_sync()
-            .map(|profile| profile.server_url.trim_end_matches('/').to_string())
-            .unwrap_or_default();
-        for (repo, number) in keys {
-            for (field, value) in &fields {
-                app.db
-                    .local_pr_update_scoped(
-                        &endpoint,
-                        LOCAL_SYNC_GENERATION,
-                        repo,
-                        *number,
-                        field,
-                        value,
-                    )
-                    .map_err(ApiError::internal)?;
-            }
-        }
-    }
-    worker::reload_rows_global(&state.app);
-    for (repo, number) in keys {
-        state.events.pr(
-            "pr_changed",
-            repo.clone(),
-            *number,
-            current_head(&state.app, repo, *number),
-        );
-    }
-    Ok(())
-}
-
-async fn patch_pr(
-    State(state): State<WebState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-    Json(changes): Json<PrChanges>,
-) -> ApiResult<Json<Value>> {
-    let repo = repo_name(&owner, &repo)?;
-    apply_changes(&state, &[(repo, number)], &changes)?;
-    Ok(Json(json!({"ok": true})))
-}
-
-#[derive(Debug, Deserialize)]
-struct BatchPrKey {
-    repo: String,
-    number: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BatchPatch {
-    keys: Vec<BatchPrKey>,
-    changes: PrChanges,
-}
-
-async fn patch_prs(
-    State(state): State<WebState>,
-    Json(body): Json<BatchPatch>,
-) -> ApiResult<Json<Value>> {
-    if body.keys.is_empty() || body.keys.len() > MAX_BATCH_KEYS {
-        return Err(ApiError::bad_request(
-            "keys must contain between 1 and 100 items",
-        ));
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut keys = Vec::new();
-    for key in body.keys {
-        let Some((owner, repo)) = key.repo.split_once('/') else {
-            return Err(ApiError::bad_request("invalid repository"));
-        };
-        let repo = repo_name(owner, repo)?;
-        if seen.insert((repo.clone(), key.number)) {
-            keys.push((repo, key.number));
-        }
-    }
-    apply_changes(&state, &keys, &body.changes)?;
-    Ok(Json(json!({"ok": true})))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImportPr {
-    url: String,
-}
-
-async fn import_pr(
-    State(state): State<WebState>,
-    Json(body): Json<ImportPr>,
-) -> ApiResult<StatusCode> {
-    let (repo, number) = github::parse_pr_url(&body.url)
-        .ok_or_else(|| ApiError::bad_request("invalid GitHub pull request URL"))?;
-    let url = format!("https://github.com/{repo}/pull/{number}");
-    send_command(
-        &state,
-        Cmd::AddNotifReview {
-            repo,
-            number,
-            title: String::new(),
-            url,
-        },
-    )?;
-    Ok(StatusCode::ACCEPTED)
-}
-
-async fn run_review(
-    State(state): State<WebState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-) -> ApiResult<StatusCode> {
-    let repo = repo_name(&owner, &repo)?;
-    ensure_pr_exists(&state.app, &repo, number)?;
-    send_command(&state, Cmd::RunReview { repo, number })?;
-    Ok(StatusCode::ACCEPTED)
+    let app = state.app.lock_recover();
+    let review = app
+        .db
+        .get_review(&repo, number)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("review not found"))?;
+    Ok(Json(ReviewMarkdown::new(
+        &repo,
+        number,
+        &review,
+        &app.cfg.language,
+    )))
 }
 
 #[derive(Clone, Copy)]
@@ -1151,9 +1105,20 @@ enum Operation {
     Assigned,
 }
 
-fn begin_operation(state: &WebState, operation: Operation) -> ApiResult<()> {
+fn begin_operation(
+    state: &WebState,
+    operation: Operation,
+    scope: Option<MutationScope>,
+) -> ApiResult<()> {
     let command = {
         let mut app = state.app.lock_recover();
+        if let Some(expected) = &scope {
+            let current =
+                MutationScope::new(app.cfg.active_profile.clone(), app.profile_generation);
+            expected
+                .ensure_current(&current)
+                .map_err(|mismatch| scope_mismatch_error(&mismatch))?;
+        }
         let flag = match operation {
             Operation::Refresh => &mut app.gh_refreshing,
             Operation::Sync => &mut app.sync_inflight,
@@ -1169,7 +1134,10 @@ fn begin_operation(state: &WebState, operation: Operation) -> ApiResult<()> {
             Operation::Assigned => Cmd::SyncAssigned,
         }
     };
-    if let Err(error) = send_command(state, command) {
+    if let Err(error) = match scope {
+        Some(scope) => mutations::send_scoped_command(state, scope, command),
+        None => send_command(state, command),
+    } {
         let mut app = state.app.lock_recover();
         match operation {
             Operation::Refresh => app.gh_refreshing = false,
@@ -1182,18 +1150,21 @@ fn begin_operation(state: &WebState, operation: Operation) -> ApiResult<()> {
     Ok(())
 }
 
-async fn refresh_all(State(state): State<WebState>) -> ApiResult<StatusCode> {
-    begin_operation(&state, Operation::Refresh)?;
+async fn refresh_all(State(state): State<WebState>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let scope = mutation_scope_from_headers(&state, &headers)?;
+    begin_operation(&state, Operation::Refresh, Some(scope))?;
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn sync(State(state): State<WebState>) -> ApiResult<StatusCode> {
-    begin_operation(&state, Operation::Sync)?;
+async fn sync(State(state): State<WebState>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let scope = mutation_scope_from_headers(&state, &headers)?;
+    begin_operation(&state, Operation::Sync, Some(scope))?;
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn sync_assigned(State(state): State<WebState>) -> ApiResult<StatusCode> {
-    begin_operation(&state, Operation::Assigned)?;
+async fn sync_assigned(State(state): State<WebState>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let scope = mutation_scope_from_headers(&state, &headers)?;
+    begin_operation(&state, Operation::Assigned, Some(scope))?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1205,8 +1176,10 @@ struct ProfileSwitch {
 
 async fn switch_profile(
     State(state): State<WebState>,
+    headers: HeaderMap,
     Json(body): Json<ProfileSwitch>,
 ) -> ApiResult<StatusCode> {
+    let scope = mutation_scope_from_headers(&state, &headers)?;
     let valid = {
         let app = state.app.lock_recover();
         app.cfg.has_profile(&body.name)
@@ -1215,19 +1188,8 @@ async fn switch_profile(
     if !valid {
         return Err(ApiError::bad_request("unknown or invalid profile"));
     }
-    send_command(&state, Cmd::SwitchProfile(body.name))?;
+    mutations::send_scoped_command(&state, scope, Cmd::SwitchProfile(body.name))?;
     Ok(StatusCode::ACCEPTED)
-}
-
-async fn inbox(State(state): State<WebState>) -> Json<Value> {
-    let app = state.app.lock_recover();
-    Json(json!({
-        "rows": app.inbox,
-        "has_more": app.inbox_has_more,
-        "page": app.inbox_page,
-        "loading": app.inbox_fetching || app.inbox_loading_more,
-        "all": app.inbox_all,
-    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1237,20 +1199,26 @@ struct InboxRefresh {
     more: Option<bool>,
 }
 
-async fn refresh_inbox(
-    State(state): State<WebState>,
-    Json(body): Json<InboxRefresh>,
+fn refresh_inbox_with_scope(
+    state: &WebState,
+    scope: MutationScope,
+    body: InboxRefresh,
 ) -> ApiResult<StatusCode> {
     if let Some(all) = body.all {
         let mut app = state.app.lock_recover();
+        let current = MutationScope::new(app.cfg.active_profile.clone(), app.profile_generation);
+        scope
+            .ensure_current(&current)
+            .map_err(|mismatch| scope_mismatch_error(&mismatch))?;
         if app.inbox_all != all {
             app.inbox_all = all;
             app.inbox_page = 1;
             app.inbox_has_more = false;
         }
     }
-    send_command(
+    mutations::send_scoped_command(
         &state,
+        scope,
         if body.more.unwrap_or(false) {
             Cmd::FetchInboxMore
         } else {
@@ -1260,7 +1228,16 @@ async fn refresh_inbox(
     Ok(StatusCode::ACCEPTED)
 }
 
-fn valid_thread_id(thread_id: &str) -> bool {
+async fn refresh_inbox(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<InboxRefresh>,
+) -> ApiResult<StatusCode> {
+    let scope = mutation_scope_from_headers(&state, &headers)?;
+    refresh_inbox_with_scope(&state, scope, body)
+}
+
+pub(super) fn valid_thread_id(thread_id: &str) -> bool {
     !thread_id.is_empty()
         && thread_id.len() <= 128
         && thread_id.bytes().all(|byte| byte.is_ascii_digit())
@@ -1269,51 +1246,22 @@ fn valid_thread_id(thread_id: &str) -> bool {
 async fn mark_notification_read(
     State(state): State<WebState>,
     Path(thread_id): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
     if !valid_thread_id(&thread_id) {
         return Err(ApiError::bad_request("invalid notification thread id"));
     }
-    send_command(&state, Cmd::MarkNotifRead(thread_id))?;
+    let scope = mutation_scope_from_headers(&state, &headers)?;
+    mutations::send_scoped_command(&state, scope, Cmd::MarkNotifRead(thread_id))?;
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn mark_all_notifications_read(State(state): State<WebState>) -> ApiResult<StatusCode> {
-    send_command(&state, Cmd::MarkAllNotifsRead)?;
-    Ok(StatusCode::ACCEPTED)
-}
-
-async fn inbox_add_review(
+async fn mark_all_notifications_read(
     State(state): State<WebState>,
-    Path(thread_id): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
-    if !valid_thread_id(&thread_id) {
-        return Err(ApiError::bad_request("invalid notification thread id"));
-    }
-    let notification = {
-        let app = state.app.lock_recover();
-        app.inbox
-            .iter()
-            .find(|row| row["id"].as_str() == Some(thread_id.as_str()))
-            .cloned()
-    }
-    .ok_or_else(|| ApiError::not_found("notification thread not found"))?;
-    if notification["kind"].as_str() != Some("PullRequest") {
-        return Err(ApiError::bad_request("notification is not a pull request"));
-    }
-    let repo = notification["repo"].as_str().unwrap_or("").to_string();
-    let url = notification["url"].as_str().unwrap_or("").to_string();
-    let number = crate::state::notif_url_number(&url)
-        .filter(|number| *number > 0)
-        .ok_or_else(|| ApiError::bad_request("notification has no pull request number"))?;
-    send_command(
-        &state,
-        Cmd::AddNotifReview {
-            repo,
-            number,
-            title: notification["title"].as_str().unwrap_or("").to_string(),
-            url,
-        },
-    )?;
+    let scope = mutation_scope_from_headers(&state, &headers)?;
+    mutations::send_scoped_command(&state, scope, Cmd::MarkAllNotifsRead)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1356,15 +1304,7 @@ async fn stream_events(state: WebState, mut socket: WebSocket) {
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let seq = state.events.current_sequence();
                         skip_through = seq;
-                        WebEvent {
-                            seq,
-                            kind: "resync".into(),
-                            repo: None,
-                            number: None,
-                            head_sha: None,
-                            text: None,
-                            status: None,
-                        }
+                        WebEvent::new(seq, "resync")
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
@@ -1909,19 +1849,33 @@ fn router(state: WebState, dist: Option<PathBuf>) -> Router {
     let protected = Router::new()
         .route("/api/v1/session", delete(logout))
         .route("/api/v1/bootstrap", get(bootstrap))
-        .route("/api/v1/prs", get(list_prs).patch(patch_prs))
-        .route("/api/v1/prs/import", post(import_pr))
+        .route("/api/v1/workbench/prs", get(workbench_prs))
+        .route(
+            "/api/v1/prs",
+            get(list_prs)
+                .patch(mutations::patch_prs)
+                .delete(mutations::delete_local_prs),
+        )
+        .route(
+            "/api/v1/prs/copy-profile",
+            post(mutations::copy_prs_to_profile),
+        )
+        .route("/api/v1/prs/import", post(mutations::import_pr))
         .route(
             "/api/v1/prs/{owner}/{repo}/{number}",
-            get(pr_detail).patch(patch_pr),
+            get(pr_detail).patch(mutations::patch_pr),
         )
         .route(
             "/api/v1/prs/{owner}/{repo}/{number}/refresh",
-            post(refresh_pr),
+            post(mutations::refresh_pr),
         )
         .route(
             "/api/v1/prs/{owner}/{repo}/{number}/review",
-            post(run_review),
+            post(mutations::run_review),
+        )
+        .route(
+            "/api/v1/prs/{owner}/{repo}/{number}/review/markdown",
+            get(review_markdown),
         )
         .route(
             "/api/v1/prs/{owner}/{repo}/{number}/diff/{file_index}",
@@ -1936,16 +1890,22 @@ fn router(state: WebState, dist: Option<PathBuf>) -> Router {
         .route("/api/v1/sync", post(sync))
         .route("/api/v1/sync-assigned", post(sync_assigned))
         .route("/api/v1/profile", post(switch_profile))
-        .route("/api/v1/inbox", get(inbox))
+        .route("/api/v1/avatars/{name}", get(avatar_api::user_avatar))
+        .route("/api/v1/avatars/{kind}/{name}", get(avatar_api::avatar))
+        .route("/api/v1/inbox", get(inbox::inbox))
         .route("/api/v1/inbox/refresh", post(refresh_inbox))
         .route("/api/v1/inbox/read-all", post(mark_all_notifications_read))
+        .route(
+            "/api/v1/inbox/{thread_id}/preview",
+            get(inbox::notification_preview).post(inbox::request_notification_preview),
+        )
         .route(
             "/api/v1/inbox/{thread_id}/read",
             post(mark_notification_read),
         )
         .route(
             "/api/v1/inbox/{thread_id}/add-review",
-            post(inbox_add_review),
+            post(inbox::inbox_add_review),
         )
         .route("/api/v1/events", get(events_ws))
         .route("/api/{*path}", any(api_not_found))
@@ -2173,9 +2133,10 @@ pub(crate) fn run(
         let address = SocketAddr::new(bind, port);
         let listener = tokio::net::TcpListener::bind(address).await?;
         tracing::info!("PR Desk Web listening on http://{address}");
-        begin_operation(&state, Operation::Refresh)
+        begin_operation(&state, Operation::Refresh, None)
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        begin_operation(&state, Operation::Sync).map_err(|error| anyhow::anyhow!(error.message))?;
+        begin_operation(&state, Operation::Sync, None)
+            .map_err(|error| anyhow::anyhow!(error.message))?;
         let auto_state = state.clone();
         let auto = tokio::spawn(async move {
             loop {
@@ -2184,7 +2145,7 @@ pub(crate) fn run(
                     normalize_poll_interval_min(minutes) * 60,
                 ))
                 .await;
-                let _ = begin_operation(&auto_state, Operation::Sync);
+                let _ = begin_operation(&auto_state, Operation::Sync, None);
             }
         });
         let result =
@@ -2204,6 +2165,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use pr_desk_rs::workbench::{NotificationPreviewData, ViewError};
     use tower::ServiceExt;
 
     const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -2250,6 +2212,20 @@ mod tests {
             builder = builder.header(ORIGIN, "http://localhost");
         }
         builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn authenticated_for_profile(
+        fixture: &Fixture,
+        method: Method,
+        uri: &str,
+        body: Value,
+        profile: &str,
+    ) -> Request<Body> {
+        let mut request = authenticated(fixture, method, uri, body);
+        request
+            .headers_mut()
+            .insert(PROFILE_HEADER, HeaderValue::from_str(profile).unwrap());
+        request
     }
 
     async fn response_json(response: Response) -> Value {
@@ -2706,6 +2682,39 @@ mod tests {
         ] {
             assert!(rows[0].get(field).is_some(), "missing row field {field}");
         }
+        assert_eq!(rows[0]["priority_label"], "");
+
+        let workbench = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/workbench/prs",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(workbench.status(), StatusCode::OK);
+        let workbench = response_json(workbench).await;
+        assert_eq!(workbench["view"]["load"], "ready");
+        assert_eq!(workbench["view"]["content"], "complete");
+        assert_eq!(workbench["rows"].as_array().unwrap().len(), 1);
+        fixture.state.app.lock_recover().gh_refreshing = true;
+        let refreshing = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/workbench/prs",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        let refreshing = response_json(refreshing).await;
+        assert_eq!(refreshing["view"]["load"], "loading");
+        assert_eq!(refreshing["view"]["pending"], true);
+        assert_eq!(refreshing["view"]["content"], "complete");
+        fixture.state.app.lock_recover().gh_refreshing = false;
 
         let detail = app
             .clone()
@@ -2723,10 +2732,63 @@ mod tests {
         assert_eq!(detail["head_sha"], "head-1");
         assert_eq!(detail["has_diff"], true);
         assert_eq!(detail["convo"][0]["kind"], "review");
+        assert_eq!(detail["convo"][0]["timestamp"], "2026-01-01T00:00:00Z");
+        assert_eq!(detail["status"], "pending");
+        assert_eq!(detail["priority_label"], "");
         assert_eq!(detail["checks"][0]["name"], "test");
+        assert_eq!(detail["checks"][0]["status"], "completed");
+        assert_eq!(detail["checks"][0]["conclusion"], "success");
+        assert_eq!(detail["checks"][0]["normalized"], "success");
         assert_eq!(detail["files"][0]["path"], "a.txt");
         assert_eq!(detail["review"]["has"], true);
         assert_eq!(detail["importance"]["score"], 7.5);
+        assert_eq!(detail["view"]["content"], "complete");
+        assert_eq!(
+            detail["sections"]["checks"]["data"][0]["normalized"],
+            "success"
+        );
+        assert_eq!(
+            detail["sections"]["conversation"]["data"][0]["timestamp"],
+            "2026-01-01T00:00:00Z"
+        );
+
+        let markdown = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/prs/o/r/7/review/markdown",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(markdown.status(), StatusCode::OK);
+        let markdown = response_json(markdown).await;
+        assert_eq!(markdown["head_sha"], "head-1");
+        assert!(
+            markdown["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Review: o/r#7")
+        );
+        assert!(
+            markdown["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Score: 8.5/10")
+        );
+        insert_pr(&fixture, 8);
+        let no_review = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/prs/o/r/8/review/markdown",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(no_review.status(), StatusCode::NOT_FOUND);
 
         let page = app
             .clone()
@@ -2770,6 +2832,415 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(invalid_limit.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn copy_and_delete_enforce_profile_rules_and_use_existing_side_effects() {
+        let mut fixture = test_fixture();
+        insert_pr(&fixture, 1);
+        insert_pr(&fixture, 2);
+        fixture.state.app.lock_recover().cfg.sync_token = "sync-token".into();
+        let app = router(fixture.state.clone(), None);
+
+        let same_profile = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                "/api/v1/prs/copy-profile",
+                json!({"target": "local", "keys": [{"repo": "o/r", "number": 1}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(same_profile.status(), StatusCode::BAD_REQUEST);
+
+        let copied = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                "/api/v1/prs/copy-profile",
+                json!({"target": "default", "keys": [{"repo": "o/r", "number": 1}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(copied.status(), StatusCode::ACCEPTED);
+        match fixture.cmd_rx.try_recv().unwrap() {
+            Cmd::Scoped { scope, command } => {
+                assert_eq!(scope, pr_desk_rs::workbench::MutationScope::new("local", 1));
+                match *command {
+                    Cmd::CopyToProfile { target, keys } => {
+                        assert_eq!(target, "default");
+                        assert_eq!(keys, vec![("o/r".into(), 1)]);
+                    }
+                    _ => panic!("unexpected scoped command"),
+                }
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let missing = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                "/api/v1/prs/copy-profile",
+                json!({"target": "default", "keys": [{"repo": "o/r", "number": 999}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let mut events = fixture.state.events.tx.subscribe();
+        let deleted = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::DELETE,
+                "/api/v1/prs",
+                json!({"keys": [{"repo": "o/r", "number": 1}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(response_json(deleted).await["deleted"], 1);
+        {
+            let app = fixture.state.app.lock_recover();
+            assert!(!app.db.pr_exists("o/r", 1).unwrap());
+            assert!(app.db.is_tombstoned("o/r", 1).unwrap());
+        }
+        assert_eq!(events.recv().await.unwrap().kind, "rows_changed");
+        assert_eq!(events.recv().await.unwrap().kind, "pr_changed");
+
+        fixture.state.app.lock_recover().cfg.active_profile = "default".into();
+        let forbidden = app
+            .oneshot(authenticated(
+                &fixture,
+                Method::DELETE,
+                "/api/v1/prs",
+                json!({"keys": [{"repo": "o/r", "number": 2}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(
+            fixture
+                .state
+                .app
+                .lock_recover()
+                .db
+                .pr_exists("o/r", 2)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_profile_header_rejects_stale_aba_without_losing_compatibility() {
+        let fixture = test_fixture();
+        insert_pr(&fixture, 1);
+        let app = router(fixture.state.clone(), None);
+        let path = "/api/v1/prs/o/r/1";
+
+        let matched = app
+            .clone()
+            .oneshot(authenticated_for_profile(
+                &fixture,
+                Method::PATCH,
+                path,
+                json!({"priority": 2}),
+                "local",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(matched.status(), StatusCode::OK);
+        fixture.state.app.lock_recover().cfg.active_profile = "default".into();
+
+        let stale = app
+            .clone()
+            .oneshot(authenticated_for_profile(
+                &fixture,
+                Method::PATCH,
+                path,
+                json!({"priority": 3}),
+                "local",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(stale).await["code"], "profile_mismatch");
+        assert_eq!(
+            fixture
+                .state
+                .app
+                .lock_recover()
+                .db
+                .get_pr_full("o/r", 1)
+                .unwrap()
+                .unwrap()["priority"],
+            2
+        );
+
+        let current = app
+            .clone()
+            .oneshot(authenticated_for_profile(
+                &fixture,
+                Method::PATCH,
+                path,
+                json!({"priority": 3}),
+                "default",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(current.status(), StatusCode::OK);
+        let legacy = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::PATCH,
+                path,
+                json!({"priority": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+
+        let mut duplicated = authenticated_for_profile(
+            &fixture,
+            Method::PATCH,
+            path,
+            json!({"priority": 2}),
+            "default",
+        );
+        duplicated
+            .headers_mut()
+            .append(PROFILE_HEADER, HeaderValue::from_static("default"));
+        let duplicated = app.oneshot(duplicated).await.unwrap();
+        assert_eq!(duplicated.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn mutation_generation_header_rejects_aba_without_db_writes() {
+        let fixture = test_fixture();
+        insert_pr(&fixture, 1);
+        let app = router(fixture.state.clone(), None);
+        let path = "/api/v1/prs/o/r/1";
+        let with_generation = |generation: u64| {
+            let mut request = authenticated_for_profile(
+                &fixture,
+                Method::PATCH,
+                path,
+                json!({"priority": 2}),
+                "local",
+            );
+            request.headers_mut().insert(
+                GENERATION_HEADER,
+                HeaderValue::from_str(&generation.to_string()).unwrap(),
+            );
+            request
+        };
+
+        let accepted = app.clone().oneshot(with_generation(1)).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        fixture.state.app.lock_recover().profile_generation = 3;
+        let rejected = app.clone().oneshot(with_generation(1)).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(rejected).await["code"], "generation_mismatch");
+        assert_eq!(
+            fixture
+                .state
+                .app
+                .lock_recover()
+                .db
+                .get_pr_full("o/r", 1)
+                .unwrap()
+                .unwrap()["priority"],
+            2
+        );
+        let current = app.oneshot(with_generation(3)).await.unwrap();
+        assert_eq!(current.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn notification_preview_uses_worker_and_reports_added_and_section_states() {
+        let mut fixture = test_fixture();
+        insert_pr(&fixture, 7);
+        process_worker_message(
+            &fixture.state,
+            Msg::InboxRows(vec![
+                json!({
+                    "id": "123", "repo": "o/r", "number": 7, "title": "Fix",
+                    "kind": "PullRequest", "url": "https://github.com/o/r/pull/7", "state": "open"
+                }),
+                json!({
+                    "id": "124", "repo": "o/r", "title": "Issue",
+                    "kind": "Issue", "url": "https://github.com/o/r/issues/8", "state": "open"
+                }),
+            ]),
+        );
+        let app = router(fixture.state.clone(), None);
+        let inbox = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/inbox",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        let inbox = response_json(inbox).await;
+        assert_eq!(inbox["rows"][0]["added"], true);
+        assert_eq!(inbox["rows"][1]["added"], false);
+        assert_eq!(inbox["view"]["content"], "complete");
+
+        let not_requested = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/inbox/123/preview",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(not_requested.status(), StatusCode::NOT_FOUND);
+
+        let requested = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                "/api/v1/inbox/123/preview",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(requested.status(), StatusCode::ACCEPTED);
+        let requested = response_json(requested).await;
+        assert_eq!(requested["view"]["load"], "loading");
+        assert_eq!(requested["conversation"]["data"], Value::Null);
+        let request_id = requested["request_id"].as_u64().unwrap();
+        assert!(matches!(
+            fixture.cmd_rx.try_recv().unwrap(),
+            Cmd::FetchNotifDetailScoped { thread_id, request_id: id, repo, number: 7, kind }
+                if thread_id == "123" && id == request_id && repo == "o/r" && kind == "PullRequest"
+        ));
+
+        let mut events = fixture.state.events.tx.subscribe();
+        process_worker_message(
+            &fixture.state,
+            Msg::NotifDetailScoped {
+                profile: "local".into(),
+                thread_id: "123".into(),
+                request_id,
+                data: NotificationPreviewData::Ready {
+                    convo: Ok(crate::state::plain_convo_entries(&[json!({
+                        "author": "reviewer", "time": "2026-01-01T00:00:00Z", "text": "Looks good"
+                    })])),
+                    files_json: Ok(json!([{"path": "a.txt", "adds": 1, "dels": 0}]).to_string()),
+                    diff: Ok(crate::state::parse_diff(
+                        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1 @@\n+new\n",
+                    )
+                    .into_iter()
+                    .map(crate::state::notification_diff_file)
+                    .collect()),
+                },
+            },
+        );
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.kind, "notification_preview_changed");
+        assert_eq!(event.thread_id.as_deref(), Some("123"));
+        assert_eq!(event.request_id, Some(request_id));
+        assert_eq!(event.profile.as_deref(), Some("local"));
+        let preview = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/inbox/123/preview",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let preview = response_json(preview).await;
+        assert_eq!(preview["added"], true);
+        assert_eq!(preview["view"]["content"], "complete");
+        assert_eq!(
+            preview["conversation"]["data"][0]["timestamp"],
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(preview["files"]["data"][0]["path"], "a.txt");
+        assert!(!preview["diff"]["data"].as_array().unwrap().is_empty());
+        process_worker_message(
+            &fixture.state,
+            Msg::NotifDetailScoped {
+                profile: "local".into(),
+                thread_id: "123".into(),
+                request_id: request_id.wrapping_sub(1),
+                data: NotificationPreviewData::Failed {
+                    error: ViewError::new("stale", "stale response"),
+                },
+            },
+        );
+        assert!(events.try_recv().is_err());
+
+        let failed_request = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                "/api/v1/inbox/124/preview",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(failed_request.status(), StatusCode::ACCEPTED);
+        let failed_request = response_json(failed_request).await;
+        let failed_request_id = failed_request["request_id"].as_u64().unwrap();
+        assert!(matches!(
+            fixture.cmd_rx.try_recv().unwrap(),
+            Cmd::FetchNotifDetailScoped { thread_id, request_id: id, repo, number: 8, kind }
+                if thread_id == "124" && id == failed_request_id && repo == "o/r" && kind == "Issue"
+        ));
+        process_worker_message(
+            &fixture.state,
+            Msg::NotifDetailScoped {
+                profile: "local".into(),
+                thread_id: "124".into(),
+                request_id: failed_request_id,
+                data: NotificationPreviewData::Failed {
+                    error: ViewError::new("offline", "offline"),
+                },
+            },
+        );
+        let failed = app
+            .oneshot(authenticated(
+                &fixture,
+                Method::GET,
+                "/api/v1/inbox/124/preview",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        let failed = response_json(failed).await;
+        assert_eq!(failed["view"]["load"], "error");
+        assert_eq!(failed["view"]["error"]["message"], "offline");
+        assert_eq!(failed["added"], false);
+    }
+
+    #[tokio::test]
+    async fn avatar_api_rejects_arbitrary_identities() {
+        let fixture = test_fixture();
+        let app = router(fixture.state.clone(), None);
+        for uri in ["/api/v1/avatars/bad!name", "/api/v1/avatars/team/octocat"] {
+            let response = app
+                .clone()
+                .oneshot(authenticated(&fixture, Method::GET, uri, Value::Null))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]
@@ -2920,7 +3391,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-        assert!(matches!(fixture.cmd_rx.try_recv().unwrap(), Cmd::Sync));
+        assert!(matches!(
+            fixture.cmd_rx.try_recv().unwrap(),
+            Cmd::Scoped { command, .. } if matches!(*command, Cmd::Sync)
+        ));
         let conflict = app
             .clone()
             .oneshot(authenticated(
@@ -2955,15 +3429,65 @@ mod tests {
             .unwrap();
         assert_eq!(imported.status(), StatusCode::ACCEPTED);
         match fixture.cmd_rx.try_recv().unwrap() {
-            Cmd::AddNotifReview {
-                repo, number, url, ..
-            } => {
-                assert_eq!(repo, "o/r");
-                assert_eq!(number, 4);
-                assert_eq!(url, "https://github.com/o/r/pull/4");
+            Cmd::Scoped { scope, command } => {
+                assert_eq!(scope, pr_desk_rs::workbench::MutationScope::new("local", 1));
+                match *command {
+                    Cmd::AddNotifReview {
+                        repo, number, url, ..
+                    } => {
+                        assert_eq!(repo, "o/r");
+                        assert_eq!(number, 4);
+                        assert_eq!(url, "https://github.com/o/r/pull/4");
+                    }
+                    _ => panic!("unexpected scoped command"),
+                }
             }
             _ => panic!("unexpected command"),
         }
+    }
+
+    #[tokio::test]
+    async fn stale_scope_between_read_and_write_cannot_leave_flags_or_inbox_changed() {
+        let mut fixture = test_fixture();
+        let scope = mutation_scope_from_headers(&fixture.state, &HeaderMap::new()).unwrap();
+        assert_eq!(scope.generation, 1);
+        fixture.state.app.lock_recover().profile_generation = 2;
+        for operation in [Operation::Refresh, Operation::Sync, Operation::Assigned] {
+            let error =
+                begin_operation(&fixture.state, operation, Some(scope.clone())).unwrap_err();
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert_eq!(error.code, "generation_mismatch");
+            let app = fixture.state.app.lock_recover();
+            assert!(!app.gh_refreshing);
+            assert!(!app.sync_inflight);
+            assert!(!app.assigned_sync_inflight);
+        }
+        assert!(fixture.cmd_rx.try_recv().is_err());
+
+        let scope = mutation_scope_from_headers(&fixture.state, &HeaderMap::new()).unwrap();
+        {
+            let mut app = fixture.state.app.lock_recover();
+            app.inbox_all = false;
+            app.inbox_page = 4;
+            app.inbox_has_more = true;
+            app.profile_generation = 3;
+        }
+        let error = refresh_inbox_with_scope(
+            &fixture.state,
+            scope,
+            InboxRefresh {
+                all: Some(true),
+                more: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "generation_mismatch");
+        let app = fixture.state.app.lock_recover();
+        assert!(!app.inbox_all);
+        assert_eq!(app.inbox_page, 4);
+        assert!(app.inbox_has_more);
+        assert!(fixture.cmd_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2998,12 +3522,44 @@ mod tests {
         let snapshot = worker::assemble_detail(&fixture.state.app, "o/r", 7)
             .unwrap()
             .unwrap();
-        let detail = detail_json(&fixture.state, snapshot);
+        let detail = serde_json::to_value(detail_view(&fixture.state, snapshot)).unwrap();
         assert_eq!(detail["review_status"], "running");
         assert_eq!(detail["review_progress"], "halfway");
 
         process_worker_message(&fixture.state, Msg::ClosePanel);
         assert_eq!(events.recv().await.unwrap().kind, "profile_changed");
+    }
+
+    #[tokio::test]
+    async fn structured_review_settlement_carries_identity_and_updates_detail() {
+        let fixture = test_fixture();
+        insert_pr(&fixture, 7);
+        let mut events = fixture.state.events.tx.subscribe();
+        process_worker_message(
+            &fixture.state,
+            Msg::ReviewSettled(crate::state::ReviewSettlement {
+                profile: "local".into(),
+                generation: 3,
+                repo: "o/r".into(),
+                number: 7,
+                head_sha: Some("head-1".into()),
+                success: false,
+                code: "llm_not_configured",
+                error: Some("missing LLM".into()),
+            }),
+        );
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.kind, "review_settled");
+        assert_eq!(event.code.as_deref(), Some("llm_not_configured"));
+        assert_eq!(event.profile.as_deref(), Some("local"));
+        assert_eq!(event.generation, Some(3));
+        assert_eq!(event.head_sha.as_deref(), Some("head-1"));
+        let snapshot = worker::assemble_detail(&fixture.state.app, "o/r", 7)
+            .unwrap()
+            .unwrap();
+        let detail = serde_json::to_value(detail_view(&fixture.state, snapshot)).unwrap();
+        assert_eq!(detail["review_status"], "failed");
+        assert_eq!(detail["review_progress"], "missing LLM");
     }
 
     #[test]

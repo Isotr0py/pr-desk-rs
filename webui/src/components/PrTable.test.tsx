@@ -12,7 +12,7 @@ describe('PrTable metrics', () => {
     render(<PrTable groups={[{ key: 'repo', label: 'acme/orbit', rows }]} selected={null} checked={new Set()} loading={false} onSelect={vi.fn()} onCheck={vi.fn()} onCheckGroup={vi.fn()} onPin={vi.fn()} />);
 
     expect(screen.getByRole('columnheader', { name: 'Imp' })).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Rev' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Quality' })).toBeInTheDocument();
 
     const metricsRow = screen.getByRole('row', { name: 'acme/orbit #1: Metrics' });
     expect(within(metricsRow).getByTitle('Importance score')).toHaveTextContent('6.8');

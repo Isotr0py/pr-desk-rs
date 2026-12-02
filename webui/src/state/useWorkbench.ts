@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import type { ApiClient } from '../lib/api';
-import { ApiError } from '../lib/api';
+import { ApiError, isProfileMismatch } from '../lib/api';
 import { EventsClient } from '../lib/events';
 import type { ConnectionStatus } from '../lib/events';
-import { prId, samePr } from '../lib/utils';
+import { failedView, loadingView, readyView } from './viewState';
+import { notificationPreviewKey, prId, samePr } from '../lib/utils';
 import type {
   Bootstrap,
   InboxPage,
   InboxRow,
+  MutationScope,
+  NotificationPreview,
   PrChanges,
   PrDetail,
   PrKey,
@@ -17,11 +20,16 @@ import type {
   ToastMessage,
 } from '../types';
 
-export type SessionState = 'loading' | 'authenticated' | 'unauthenticated';
+export type SessionState = 'loading' | 'authenticated' | 'unauthenticated' | 'error';
 
 interface DetailState {
   key: PrKey;
   data: PrDetail;
+}
+
+interface PreviewState {
+  row: InboxRow;
+  key: PrKey | null;
 }
 
 function messageFor(error: unknown): string {
@@ -30,39 +38,70 @@ function messageFor(error: unknown): string {
 
 export function useWorkbench(client: ApiClient = api) {
   const [session, setSession] = useState<SessionState>('loading');
+  const [sessionRevision, setSessionRevision] = useState(0);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [rows, setRows] = useState<PrRow[]>([]);
   const [rowsLoading, setRowsLoading] = useState(true);
+  const [rowsError, setRowsError] = useState<string | null>(null);
   const [inbox, setInbox] = useState<InboxPage | null>(null);
   const [inboxLoading, setInboxLoading] = useState(true);
+  const [inboxError, setInboxError] = useState<string | null>(null);
   const [selected, setSelected] = useState<PrKey | null>(null);
   const [detail, setDetail] = useState<DetailState | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [previewDetail, setPreviewDetail] = useState<NotificationPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [pending, setPending] = useState<Set<string>>(new Set());
   const [connection, setConnection] = useState<ConnectionStatus>('closed');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [profileRevision, setProfileRevision] = useState(0);
 
   const selectedRef = useRef<PrKey | null>(null);
+  const previewRef = useRef<PreviewState | null>(null);
   const detailRequest = useRef(0);
+  const previewRequest = useRef(0);
   const bootstrapRequest = useRef(0);
   const rowsRequest = useRef(0);
   const inboxRequest = useRef(0);
   const expectedHeads = useRef(new Map<string, string>());
-  const pendingRef = useRef(new Set<string>());
+  const pendingRef = useRef(new Map<string, number>());
+  const pendingSequence = useRef(0);
   const toastId = useRef(0);
   const toastTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const reconcileRequest = useRef<string | null>(null);
   const committedProfile = useRef<string | null>(null);
+  const committedGeneration = useRef<number | null>(null);
   const profileReset = useRef<{ from: string | null } | null>(null);
+  const profileEpoch = useRef(0);
+  const reloadAllRef = useRef<() => void>(() => undefined);
+
+  const mutationScope = useCallback((): MutationScope => ({
+    profile: committedProfile.current ?? '',
+    generation: committedGeneration.current,
+  }), []);
+
+  const recoverMutationError = useCallback((error: unknown, epoch: number): boolean => {
+    if (!isProfileMismatch(error)) return false;
+    if (epoch === profileEpoch.current) reloadAllRef.current();
+    return true;
+  }, []);
+
+  const clearToasts = useCallback(() => {
+    toastTimers.current.forEach(clearTimeout);
+    toastTimers.current.clear();
+    setToasts([]);
+  }, []);
 
   const dismissToast = useCallback((id: number) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
-  const addToast = useCallback((tone: ToastMessage['tone'], title: string, message?: string) => {
+  const addToast = useCallback((tone: ToastMessage['tone'], title: string, message?: string, epoch = profileEpoch.current) => {
+    if (epoch !== profileEpoch.current) return;
     const id = ++toastId.current;
     setToasts((current) => [...current.slice(-3), { id, tone, title, message }]);
     const timer = setTimeout(() => {
@@ -77,61 +116,91 @@ export function useWorkbench(client: ApiClient = api) {
     toastTimers.current.clear();
   }, []);
 
-  const beginPending = useCallback((key: string): boolean => {
-    if (pendingRef.current.has(key)) return false;
-    pendingRef.current.add(key);
-    setPending(new Set(pendingRef.current));
-    return true;
+  const beginPending = useCallback((key: string, epoch = profileEpoch.current): number | null => {
+    if (epoch !== profileEpoch.current || pendingRef.current.has(key)) return null;
+    const token = ++pendingSequence.current;
+    pendingRef.current.set(key, token);
+    setPending(new Set(pendingRef.current.keys()));
+    return token;
   }, []);
 
-  const endPending = useCallback((key: string) => {
+  const endPending = useCallback((key: string, token: number, epoch: number) => {
+    if (epoch !== profileEpoch.current || pendingRef.current.get(key) !== token) return;
     pendingRef.current.delete(key);
-    setPending(new Set(pendingRef.current));
+    setPending(new Set(pendingRef.current.keys()));
+  }, []);
+
+  const clearPending = useCallback(() => {
+    pendingRef.current.clear();
+    setPending(new Set());
   }, []);
 
   const invalidateRequests = useCallback(() => {
     detailRequest.current += 1;
+    previewRequest.current += 1;
     bootstrapRequest.current += 1;
     rowsRequest.current += 1;
     inboxRequest.current += 1;
   }, []);
 
   const resetProfileState = useCallback((incrementRevision = true) => {
+    profileEpoch.current += 1;
     invalidateRequests();
     expectedHeads.current.clear();
     reconcileRequest.current = null;
     selectedRef.current = null;
+    previewRef.current = null;
+    clearPending();
+    clearToasts();
     setSelected(null);
     setDetail(null);
     setDetailError(null);
     setDetailLoading(false);
-    setRowsLoading(false);
-    setInboxLoading(false);
+    setPreview(null);
+    setPreviewDetail(null);
+    setPreviewError(null);
+    setPreviewLoading(false);
+    setRows([]);
+    setInbox(null);
+    setRowsError(null);
+    setInboxError(null);
+    setRowsLoading(true);
+    setInboxLoading(true);
     if (incrementRevision) setProfileRevision((current) => current + 1);
-  }, [invalidateRequests]);
+  }, [clearPending, clearToasts, invalidateRequests]);
 
   const loadBootstrap = useCallback(async () => {
+    const epoch = profileEpoch.current;
     const request = ++bootstrapRequest.current;
     try {
       const value = await client.bootstrap();
-      if (request !== bootstrapRequest.current) return null;
+      if (epoch !== profileEpoch.current || request !== bootstrapRequest.current) return null;
+      committedGeneration.current = value.generation ?? value.profile_generation ?? (
+        committedProfile.current && committedProfile.current !== value.active_profile
+          ? (committedGeneration.current ?? 1) + 1
+          : committedGeneration.current ?? 1
+      );
       committedProfile.current = value.active_profile;
       setBootstrap(value);
       return value;
     } catch (error) {
-      if (request === bootstrapRequest.current && !(error instanceof ApiError && error.status === 401)) {
-        addToast('error', 'Couldn’t refresh workspace', messageFor(error));
+      if (epoch === profileEpoch.current && request === bootstrapRequest.current && !(error instanceof ApiError && error.status === 401)) {
+        addToast('error', 'Couldn’t refresh workspace', messageFor(error), epoch);
       }
       throw error;
     }
   }, [addToast, client]);
 
   const loadRows = useCallback(async () => {
+    const epoch = profileEpoch.current;
     const request = ++rowsRequest.current;
-    setRowsLoading(true);
+    if (epoch === profileEpoch.current) {
+      setRowsLoading(true);
+      setRowsError(null);
+    }
     try {
       const value = await client.prs();
-      if (request === rowsRequest.current) {
+      if (epoch === profileEpoch.current && request === rowsRequest.current) {
         for (const row of value) {
           if (row.head_sha) expectedHeads.current.set(prId(row), row.head_sha);
         }
@@ -139,42 +208,51 @@ export function useWorkbench(client: ApiClient = api) {
       }
       return value;
     } catch (error) {
-      if (request === rowsRequest.current && !(error instanceof ApiError && error.status === 401)) {
-        addToast('error', 'Couldn’t refresh pull requests', messageFor(error));
+      if (epoch === profileEpoch.current && request === rowsRequest.current && !(error instanceof ApiError && error.status === 401)) {
+        setRowsError(messageFor(error));
+        addToast('error', 'Couldn’t refresh pull requests', messageFor(error), epoch);
       }
       throw error;
     } finally {
-      if (request === rowsRequest.current) setRowsLoading(false);
+      if (epoch === profileEpoch.current && request === rowsRequest.current) setRowsLoading(false);
     }
   }, [addToast, client]);
 
   const loadInbox = useCallback(async () => {
+    const epoch = profileEpoch.current;
     const request = ++inboxRequest.current;
-    setInboxLoading(true);
+    if (epoch === profileEpoch.current) {
+      setInboxLoading(true);
+      setInboxError(null);
+    }
     try {
       const value = await client.inbox();
-      if (request === inboxRequest.current) setInbox(value);
+      if (epoch === profileEpoch.current && request === inboxRequest.current) setInbox(value);
       return value;
     } catch (error) {
-      if (request === inboxRequest.current && !(error instanceof ApiError && error.status === 401)) {
-        addToast('error', 'Couldn’t refresh inbox', messageFor(error));
+      if (epoch === profileEpoch.current && request === inboxRequest.current && !(error instanceof ApiError && error.status === 401)) {
+        setInboxError(messageFor(error));
+        addToast('error', 'Couldn’t refresh inbox', messageFor(error), epoch);
       }
       throw error;
     } finally {
-      if (request === inboxRequest.current) setInboxLoading(false);
+      if (epoch === profileEpoch.current && request === inboxRequest.current) setInboxLoading(false);
     }
   }, [addToast, client]);
 
   const loadDetail = useCallback(async (key: PrKey) => {
+    const epoch = profileEpoch.current;
     const id = prId(key);
     const request = ++detailRequest.current;
     const expectedAtStart = expectedHeads.current.get(id);
-    setDetailLoading(true);
-    setDetailError(null);
-    setDetail((current) => current && samePr(current.key, key) ? current : null);
+    if (epoch === profileEpoch.current) {
+      setDetailLoading(true);
+      setDetailError(null);
+      setDetail((current) => current && samePr(current.key, key) ? current : null);
+    }
     try {
       const value = await client.pr(key);
-      if (request !== detailRequest.current || !samePr(selectedRef.current, key)) return null;
+      if (epoch !== profileEpoch.current || request !== detailRequest.current || !samePr(selectedRef.current, key)) return null;
       const expectedNow = expectedHeads.current.get(id);
       const identityMatches = value.repo === key.repo && Number(value.number) === Number(key.number);
       const headChangedWhileLoading = expectedAtStart && expectedNow && expectedAtStart !== expectedNow;
@@ -182,7 +260,7 @@ export function useWorkbench(client: ApiClient = api) {
       if (!identityMatches || headChangedWhileLoading || responseIsStale) {
         if (headChangedWhileLoading) {
           queueMicrotask(() => {
-            if (samePr(selectedRef.current, key)) void loadDetail(key);
+            if (epoch === profileEpoch.current && samePr(selectedRef.current, key)) void loadDetail(key);
           });
         } else {
           setDetailError('This pull request changed while loading. Refresh it to reconcile the latest head commit.');
@@ -193,12 +271,12 @@ export function useWorkbench(client: ApiClient = api) {
       setDetail({ key: { repo: key.repo, number: key.number }, data: value });
       return value;
     } catch (error) {
-      if (request === detailRequest.current && samePr(selectedRef.current, key)) {
+      if (epoch === profileEpoch.current && request === detailRequest.current && samePr(selectedRef.current, key)) {
         setDetailError(messageFor(error));
       }
       return null;
     } finally {
-      if (request === detailRequest.current) setDetailLoading(false);
+      if (epoch === profileEpoch.current && request === detailRequest.current) setDetailLoading(false);
     }
   }, [client]);
 
@@ -219,6 +297,72 @@ export function useWorkbench(client: ApiClient = api) {
     setDetailLoading(false);
   }, []);
 
+  const loadPreview = useCallback(async (state: PreviewState, refresh = false) => {
+    const epoch = profileEpoch.current;
+    const scope = mutationScope();
+    const request = ++previewRequest.current;
+    const previous = previewRef.current;
+    const sameSelection = previous && String(previous.row.id) === String(state.row.id);
+    previewRef.current = state;
+    setPreview(state);
+    if (!sameSelection) setPreviewDetail(null);
+    setPreviewError(null);
+    if (!state.key) {
+      setPreviewDetail(null);
+      setPreviewLoading(false);
+      return null;
+    }
+    if (refresh && scope.generation === null) {
+      setPreviewError('The workspace is changing profiles. Try again after it finishes loading.');
+      setPreviewLoading(false);
+      return null;
+    }
+    setPreviewLoading(true);
+    try {
+      const value = refresh
+        ? await client.requestNotificationPreview(state.row.id, scope.profile, scope.generation)
+        : await client.notificationPreview(state.row.id);
+      const current = previewRef.current;
+      const currentId = current ? String(current.row.id) : null;
+      if (epoch !== profileEpoch.current || request !== previewRequest.current || currentId !== String(state.row.id)) return null;
+      const identityMatches = value.thread_id === String(state.row.id)
+        && state.key
+        && value.repo === state.key.repo
+        && Number(value.number) === Number(state.key.number);
+      if (!identityMatches) {
+        setPreviewError('The notification changed while its preview was loading. Refresh to try again.');
+        return null;
+      }
+      setPreviewDetail(value);
+      setPreviewError(value.view.error?.message ?? null);
+      return value;
+    } catch (error) {
+      if (recoverMutationError(error, epoch)) return null;
+      if (epoch === profileEpoch.current && request === previewRequest.current) setPreviewError(messageFor(error));
+      return null;
+    } finally {
+      if (epoch === profileEpoch.current && request === previewRequest.current) setPreviewLoading(false);
+    }
+  }, [client, mutationScope, recoverMutationError]);
+
+  const selectInboxPreview = useCallback((row: InboxRow) => {
+    const key = notificationPreviewKey(row);
+    void loadPreview({ row, key }, true);
+  }, [loadPreview]);
+
+  const closeInboxPreview = useCallback(() => {
+    previewRequest.current += 1;
+    previewRef.current = null;
+    setPreview(null);
+    setPreviewDetail(null);
+    setPreviewError(null);
+    setPreviewLoading(false);
+  }, []);
+
+  const refreshInboxPreview = useCallback(() => {
+    if (previewRef.current) void loadPreview(previewRef.current, true);
+  }, [loadPreview]);
+
   const reloadAll = useCallback(async () => {
     const previousProfile = committedProfile.current;
     const [bootstrapResult] = await Promise.allSettled([loadBootstrap()]);
@@ -232,25 +376,40 @@ export function useWorkbench(client: ApiClient = api) {
     }
 
     const key = selectedRef.current;
+    const currentPreview = previewRef.current;
     const results = await Promise.allSettled([
       loadRows(),
       loadInbox(),
       ...(key ? [loadDetail(key)] : []),
+      ...(currentPreview?.key ? [loadPreview(currentPreview)] : []),
     ]);
     return [bootstrapResult, ...results];
-  }, [loadBootstrap, loadDetail, loadInbox, loadRows, resetProfileState]);
+  }, [loadBootstrap, loadDetail, loadInbox, loadPreview, loadRows, resetProfileState]);
+  reloadAllRef.current = () => void reloadAll();
 
   useEffect(() => {
     const unauthorized = () => {
+      profileEpoch.current += 1;
       invalidateRequests();
       expectedHeads.current.clear();
       reconcileRequest.current = null;
       selectedRef.current = null;
+      previewRef.current = null;
+      clearPending();
+      clearToasts();
       setSession('unauthenticated');
       setSelected(null);
       setDetail(null);
       setDetailError(null);
       setDetailLoading(false);
+      setPreview(null);
+      setPreviewDetail(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      setRows([]);
+      setInbox(null);
+      setRowsError(null);
+      setInboxError(null);
       setRowsLoading(false);
       setInboxLoading(false);
       committedProfile.current = null;
@@ -260,27 +419,39 @@ export function useWorkbench(client: ApiClient = api) {
     };
     window.addEventListener('prdesk:unauthorized', unauthorized);
     return () => window.removeEventListener('prdesk:unauthorized', unauthorized);
-  }, [invalidateRequests]);
+  }, [clearPending, clearToasts, invalidateRequests]);
 
   useEffect(() => {
     let active = true;
+    const epoch = ++profileEpoch.current;
+    invalidateRequests();
+    clearPending();
     setSession('loading');
     void client.bootstrap().then((value) => {
-      if (!active) return;
+      if (!active || epoch !== profileEpoch.current) return;
+      committedGeneration.current = value.generation ?? value.profile_generation ?? (
+        committedProfile.current && committedProfile.current !== value.active_profile
+          ? (committedGeneration.current ?? 1) + 1
+          : committedGeneration.current ?? 1
+      );
       committedProfile.current = value.active_profile;
       setBootstrap(value);
       setLoginError(null);
       setSession('authenticated');
       void Promise.allSettled([loadRows(), loadInbox()]);
     }).catch((error: unknown) => {
-      if (!active) return;
-      setSession('unauthenticated');
+      if (!active || epoch !== profileEpoch.current) return;
+      setSession(error instanceof ApiError && error.status === 401 ? 'unauthenticated' : 'error');
       setLoginError(error instanceof ApiError && error.status === 401 ? null : messageFor(error));
     });
     return () => {
       active = false;
     };
-  }, [client, loadInbox, loadRows]);
+  }, [clearPending, client, invalidateRequests, loadInbox, loadRows, sessionRevision]);
+
+  const retrySession = useCallback(() => {
+    setSessionRevision((current) => current + 1);
+  }, []);
 
   useEffect(() => {
     if (session !== 'authenticated') return;
@@ -289,6 +460,8 @@ export function useWorkbench(client: ApiClient = api) {
       url: `${protocol}//${window.location.host}/api/v1/events`,
       onStatus: setConnection,
       onEvent: (event: ServerEvent) => {
+        if (event.profile && committedProfile.current && event.profile !== committedProfile.current) return;
+        const epoch = profileEpoch.current;
         const key = event.repo && typeof event.number === 'number' ? { repo: event.repo, number: event.number } : null;
         if (key && event.head_sha) expectedHeads.current.set(prId(key), event.head_sha);
         const isSelected = samePr(selectedRef.current, key);
@@ -298,13 +471,19 @@ export function useWorkbench(client: ApiClient = api) {
             break;
           case 'rows_changed':
             void loadRows().catch(() => undefined);
+            if (previewRef.current) void loadPreview(previewRef.current);
             break;
           case 'pr_changed':
             void loadRows().catch(() => undefined);
             if (isSelected && key) void loadDetail(key);
+            if (key && previewRef.current?.key && samePr(previewRef.current.key, key) && previewRef.current) void loadPreview(previewRef.current);
             break;
           case 'inbox_changed':
             void loadInbox().catch(() => undefined);
+            break;
+          case 'notification_changed':
+          case 'notification_preview_changed':
+            if (previewRef.current) void loadPreview(previewRef.current);
             break;
           case 'bootstrap_changed':
             void loadBootstrap().catch(() => undefined);
@@ -317,7 +496,7 @@ export function useWorkbench(client: ApiClient = api) {
           case 'review_progress':
             if (isSelected && key) {
               setDetail((current) => {
-                if (!current || !samePr(current.key, key)) return current;
+                if (epoch !== profileEpoch.current || !current || !samePr(current.key, key)) return current;
                 if (event.head_sha && current.data.head_sha && event.head_sha !== current.data.head_sha) return current;
                 return { ...current, data: { ...current.data, review_status: event.status ?? 'running', review_progress: event.text ?? '' } };
               });
@@ -326,13 +505,13 @@ export function useWorkbench(client: ApiClient = api) {
           case 'review_done':
           case 'review_failed': {
             const failed = event.type === 'review_failed';
-            addToast(failed ? 'error' : 'success', failed ? 'Review failed' : 'Review complete', event.text || (key ? `${key.repo} #${key.number}` : undefined));
+            addToast(failed ? 'error' : 'success', failed ? 'Review failed' : 'Review complete', event.text || (key ? `${key.repo} #${key.number}` : undefined), epoch);
             void loadRows().catch(() => undefined);
             if (isSelected && key) void loadDetail(key);
             break;
           }
           case 'operation_status':
-            if (event.text) addToast(event.status?.includes('fail') ? 'error' : 'info', event.status === 'done' ? 'Operation complete' : event.status || 'Server update', event.text);
+            if (event.text) addToast(event.status?.includes('fail') ? 'error' : 'info', event.status === 'done' ? 'Operation complete' : event.status || 'Server update', event.text, epoch);
             break;
           default:
             break;
@@ -344,7 +523,7 @@ export function useWorkbench(client: ApiClient = api) {
       events.close();
       setConnection('closed');
     };
-  }, [addToast, loadBootstrap, loadDetail, loadInbox, loadRows, reloadAll, resetProfileState, session]);
+  }, [addToast, loadBootstrap, loadDetail, loadInbox, loadPreview, loadRows, reloadAll, resetProfileState, session]);
 
   useEffect(() => {
     if (!selected || !detail || detailLoading || !samePr(selected, detail.key)) return;
@@ -359,49 +538,80 @@ export function useWorkbench(client: ApiClient = api) {
     void loadDetail(selected);
   }, [detail, detailLoading, loadDetail, rows, selected]);
 
-  const runOperation = useCallback(async (key: string, title: string, operation: () => Promise<number>): Promise<boolean> => {
-    if (!beginPending(key)) return false;
+  useEffect(() => {
+    if (!selected || detail || detailLoading) return;
+    const row = rows.find((candidate) => samePr(candidate, selected));
+    if (!row?.head_sha) return;
+    const expected = expectedHeads.current.get(prId(selected));
+    if (expected === row.head_sha && !detailError) {
+      reconcileRequest.current = null;
+      void loadDetail(selected);
+    }
+  }, [detail, detailError, detailLoading, loadDetail, rows, selected]);
+
+  const runOperation = useCallback(async (key: string, title: string, operation: (scope: MutationScope) => Promise<number>): Promise<boolean> => {
+    const epoch = profileEpoch.current;
+    const scope = mutationScope();
+    if (scope.generation === null) return false;
+    const token = beginPending(key, epoch);
+    if (token === null) return false;
     try {
-      const status = await operation();
-      addToast('success', status === 202 ? `${title} queued` : title, status === 202 ? 'The server will send live progress updates.' : undefined);
-      return true;
+      const status = await operation(scope);
+      if (epoch === profileEpoch.current) addToast('success', status === 202 ? `${title} queued` : title, status === 202 ? 'The server will send live progress updates.' : undefined, epoch);
+      return epoch === profileEpoch.current;
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 401)) addToast('error', `${title} failed`, messageFor(error));
+      if (recoverMutationError(error, epoch)) return false;
+      if (epoch === profileEpoch.current && !(error instanceof ApiError && error.status === 401)) addToast('error', `${title} failed`, messageFor(error), epoch);
       return false;
     } finally {
-      endPending(key);
+      endPending(key, token, epoch);
     }
-  }, [addToast, beginPending, endPending]);
+  }, [addToast, beginPending, endPending, mutationScope, recoverMutationError]);
 
-  const login = useCallback(async (token: string) => {
-    if (!beginPending('login')) return;
+  const login = useCallback(async (tokenValue: string): Promise<boolean> => {
+    const epoch = profileEpoch.current;
+    const token = beginPending('login', epoch);
+    if (token === null) return false;
     setLoginError(null);
     try {
-      await client.login(token);
+      await client.login(tokenValue);
       const value = await client.bootstrap();
+      if (epoch !== profileEpoch.current) return false;
+      committedGeneration.current = value.generation ?? value.profile_generation ?? (
+        committedProfile.current && committedProfile.current !== value.active_profile
+          ? (committedGeneration.current ?? 1) + 1
+          : committedGeneration.current ?? 1
+      );
       committedProfile.current = value.active_profile;
       setBootstrap(value);
       setSession('authenticated');
       void Promise.allSettled([loadRows(), loadInbox()]);
+      return true;
     } catch (error) {
-      setSession('unauthenticated');
-      setLoginError(error instanceof ApiError && error.status === 401 ? 'The server rejected that token. Check it and try again.' : messageFor(error));
+      if (epoch === profileEpoch.current) {
+        setSession('unauthenticated');
+        setLoginError(error instanceof ApiError && error.status === 401 ? 'The server rejected that token. Check it and try again.' : messageFor(error));
+      }
+      return false;
     } finally {
-      endPending('login');
+      endPending('login', token, epoch);
     }
   }, [beginPending, client, endPending, loadInbox, loadRows]);
 
   const logout = useCallback(async () => {
+    profileEpoch.current += 1;
     invalidateRequests();
+    clearPending();
+    clearToasts();
     try {
       await client.logout();
     } catch {
       // Local session state is still cleared if the server is unavailable.
     } finally {
-      invalidateRequests();
       expectedHeads.current.clear();
       reconcileRequest.current = null;
       selectedRef.current = null;
+      previewRef.current = null;
       setSession('unauthenticated');
       setLoginError(null);
       committedProfile.current = null;
@@ -411,93 +621,179 @@ export function useWorkbench(client: ApiClient = api) {
       setDetail(null);
       setDetailError(null);
       setDetailLoading(false);
-      setRowsLoading(false);
-      setInboxLoading(false);
+      setPreview(null);
+      setPreviewDetail(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
       setRows([]);
       setInbox(null);
+      setRowsError(null);
+      setInboxError(null);
+      setRowsLoading(false);
+      setInboxLoading(false);
     }
-  }, [client, invalidateRequests]);
+  }, [clearPending, clearToasts, client, invalidateRequests]);
 
   const updatePr = useCallback(async (key: PrKey, changes: PrChanges) => {
     const id = prId(key);
-    if (!beginPending(`patch-${id}`)) return false;
+    const epoch = profileEpoch.current;
+    const scope = mutationScope();
+    if (scope.generation === null) return false;
+    const token = beginPending(`patch-${id}`, epoch);
+    if (token === null) return false;
     try {
-      const result = await client.patchPr(key, changes);
-      if ('repo' in result) setRows((current) => current.map((row) => samePr(row, key) ? result : row));
+      const result = await client.patchPr(key, changes, scope.profile, scope.generation);
+      if (epoch !== profileEpoch.current) return false;
+      if ('repo' in result) setRows((current) => current.map((row) => samePr(row, key) ? { ...row, ...result } : row));
       else {
         setRows((current) => current.map((row) => samePr(row, key) ? { ...row, ...changes } : row));
         setDetail((current) => current && samePr(current.key, key) ? { ...current, data: { ...current.data, ...changes } } : current);
       }
-      addToast('success', 'Pull request updated', `${key.repo} #${key.number}`);
+      addToast('success', 'Pull request updated', `${key.repo} #${key.number}`, epoch);
       return true;
     } catch (error) {
-      addToast('error', 'Couldn’t update pull request', messageFor(error));
+      if (recoverMutationError(error, epoch)) return false;
+      if (epoch === profileEpoch.current) addToast('error', 'Couldn’t update pull request', messageFor(error), epoch);
       return false;
     } finally {
-      endPending(`patch-${id}`);
+      endPending(`patch-${id}`, token, epoch);
     }
-  }, [addToast, beginPending, client, endPending]);
+  }, [addToast, beginPending, client, endPending, mutationScope, recoverMutationError]);
 
   const batchUpdate = useCallback(async (keys: PrKey[], changes: PrChanges) => {
-    if (!keys.length || !beginPending('batch')) return false;
+    const epoch = profileEpoch.current;
+    const scope = mutationScope();
+    const uniqueKeys = keys.filter((key, index) => keys.findIndex((candidate) => samePr(candidate, key)) === index);
+    const token = scope.generation === null ? null : beginPending('batch', epoch);
+    if (!uniqueKeys.length || token === null) {
+      if (token !== null) endPending('batch', token, epoch);
+      return false;
+    }
     try {
-      await client.patchPrs(keys, changes);
-      setRows((current) => current.map((row) => keys.some((key) => samePr(key, row)) ? { ...row, ...changes } : row));
-      setDetail((current) => current && keys.some((key) => samePr(key, current.key)) ? { ...current, data: { ...current.data, ...changes } } : current);
-      addToast('success', `Updated ${keys.length} pull request${keys.length === 1 ? '' : 's'}`);
+      for (let offset = 0; offset < uniqueKeys.length; offset += 100) {
+        await client.patchPrs(uniqueKeys.slice(offset, offset + 100), changes, scope.profile, scope.generation);
+      }
+      if (epoch !== profileEpoch.current) return false;
+      setRows((current) => current.map((row) => uniqueKeys.some((key) => samePr(key, row)) ? { ...row, ...changes } : row));
+      setDetail((current) => current && uniqueKeys.some((key) => samePr(key, current.key)) ? { ...current, data: { ...current.data, ...changes } } : current);
+      addToast('success', `Updated ${uniqueKeys.length} pull request${uniqueKeys.length === 1 ? '' : 's'}`, undefined, epoch);
       return true;
     } catch (error) {
-      addToast('error', 'Batch update failed', messageFor(error));
+      if (recoverMutationError(error, epoch)) return false;
+      if (epoch === profileEpoch.current) {
+        addToast('error', 'Batch update failed', messageFor(error), epoch);
+        void loadRows().catch(() => undefined);
+      }
       return false;
     } finally {
-      endPending('batch');
+      endPending('batch', token, epoch);
     }
-  }, [addToast, beginPending, client, endPending]);
+  }, [addToast, beginPending, client, endPending, loadRows, mutationScope, recoverMutationError]);
 
-  const refreshPr = useCallback((key: PrKey) => runOperation(`refresh-${prId(key)}`, 'Pull request refresh', () => client.refreshPr(key)), [client, runOperation]);
+  const refreshPr = useCallback((key: PrKey) => runOperation(`refresh-${prId(key)}`, 'Pull request refresh', (scope) => client.refreshPr(key, scope.profile, scope.generation)), [client, runOperation]);
   const reviewPr = useCallback(async (key: PrKey) => {
-    const started = await runOperation(`review-${prId(key)}`, 'AI review', () => client.reviewPr(key));
-    if (started) setDetail((current) => current && samePr(current.key, key) ? { ...current, data: { ...current.data, review_status: 'queued', review_progress: 'Review queued by the server.' } } : current);
+    const epoch = profileEpoch.current;
+    const started = await runOperation(`review-${prId(key)}`, 'AI review', (scope) => client.reviewPr(key, scope.profile, scope.generation));
+    if (started && epoch === profileEpoch.current) {
+      setDetail((current) => current && samePr(current.key, key) ? { ...current, data: { ...current.data, review_status: 'queued', review_progress: 'Review queued by the server.' } } : current);
+    }
     return started;
   }, [client, runOperation]);
-  const importPr = useCallback((url: string) => runOperation('import', 'Pull request import', () => client.importPr(url)), [client, runOperation]);
-  const refresh = useCallback(() => runOperation('refresh', 'Data refresh', () => client.refresh()), [client, runOperation]);
-  const sync = useCallback(() => runOperation('sync', 'Repository sync', () => client.sync()), [client, runOperation]);
-  const syncAssigned = useCallback(() => runOperation('sync-assigned', 'Assigned PR sync', () => client.syncAssigned()), [client, runOperation]);
+  const importPr = useCallback((url: string) => runOperation('import', 'Pull request import', (scope) => client.importPr(url, scope.profile, scope.generation)), [client, runOperation]);
+  const refresh = useCallback(() => runOperation('refresh', 'Data refresh', (scope) => client.refresh(scope.profile, scope.generation)), [client, runOperation]);
+  const sync = useCallback(() => runOperation('sync', 'Repository sync', (scope) => client.sync(scope.profile, scope.generation)), [client, runOperation]);
+  const syncAssigned = useCallback(() => runOperation('sync-assigned', 'Assigned PR sync', (scope) => client.syncAssigned(scope.profile, scope.generation)), [client, runOperation]);
   const setProfile = useCallback(async (name: string) => {
-    const changed = await runOperation('profile', 'Profile change', () => client.setProfile(name));
+    const changed = await runOperation('profile', 'Profile change', (scope) => client.setProfile(name, scope.profile, scope.generation));
     if (changed) await reloadAll();
     return changed;
   }, [client, reloadAll, runOperation]);
 
   const refreshInbox = useCallback(async (options: { all?: boolean; more?: boolean } = {}) => {
-    const started = await runOperation('inbox-refresh', 'Inbox refresh', () => client.refreshInbox(options));
-    if (started) await loadInbox().catch(() => undefined);
+    const epoch = profileEpoch.current;
+    const started = await runOperation('inbox-refresh', 'Inbox refresh', (scope) => client.refreshInbox(options, scope.profile, scope.generation));
+    if (started && epoch === profileEpoch.current) await loadInbox().catch(() => undefined);
     return started;
   }, [client, loadInbox, runOperation]);
 
   const markInboxRead = useCallback(async (row: InboxRow) => {
+    const epoch = profileEpoch.current;
     setInbox((current) => current ? { ...current, rows: current.rows.map((item) => item.id === row.id ? { ...item, unread: false } : item) } : current);
-    const started = await runOperation(`inbox-read-${row.id}`, 'Mark as read', () => client.markInboxRead(row.id));
-    if (!started) await loadInbox().catch(() => undefined);
+    const started = await runOperation(`inbox-read-${row.id}`, 'Mark as read', (scope) => client.markInboxRead(row.id, scope.profile, scope.generation));
+    if (!started && epoch === profileEpoch.current) await loadInbox().catch(() => undefined);
     return started;
   }, [client, loadInbox, runOperation]);
 
   const markAllInboxRead = useCallback(async () => {
+    const epoch = profileEpoch.current;
     setInbox((current) => current ? { ...current, rows: current.rows.map((row) => ({ ...row, unread: false })) } : current);
-    const started = await runOperation('inbox-read-all', 'Mark all read', () => client.markAllInboxRead());
-    if (!started) await loadInbox().catch(() => undefined);
+    const started = await runOperation('inbox-read-all', 'Mark all read', (scope) => client.markAllInboxRead(scope.profile, scope.generation));
+    if (!started && epoch === profileEpoch.current) await loadInbox().catch(() => undefined);
     return started;
   }, [client, loadInbox, runOperation]);
 
   const addInboxReview = useCallback(async (row: InboxRow) => {
-    const started = await runOperation(`inbox-add-${row.id}`, 'Add to review queue', () => client.addInboxReview(row.id));
-    if (started) {
-      setInbox((current) => current ? { ...current, rows: current.rows.map((item) => item.id === row.id ? { ...item, added: true } : item) } : current);
-      void loadRows().catch(() => undefined);
-    }
+    const epoch = profileEpoch.current;
+    const started = await runOperation(`inbox-add-${row.id}`, 'Add to review queue', (scope) => client.addInboxReview(row.id, scope.profile, scope.generation));
+    if (started && epoch === profileEpoch.current) void loadRows().catch(() => undefined);
     return started;
   }, [client, loadRows, runOperation]);
+
+  const copyToProfile = useCallback((keys: PrKey[], target: string) => runOperation('copy-profile', 'Copy to profile', async (scope) => {
+    const uniqueKeys = keys.filter((key, index) => keys.findIndex((candidate) => samePr(candidate, key)) === index);
+    if (!uniqueKeys.length) throw new Error('No pull requests selected');
+    let status = 202;
+    for (let offset = 0; offset < uniqueKeys.length; offset += 100) {
+      status = await client.copyPrsToProfile(uniqueKeys.slice(offset, offset + 100), target, scope.profile, scope.generation);
+    }
+    return status;
+  }), [client, runOperation]);
+
+  const deletePrs = useCallback(async (keys: PrKey[]): Promise<boolean> => {
+    const epoch = profileEpoch.current;
+    const scope = mutationScope();
+    const uniqueKeys = keys.filter((key, index) => keys.findIndex((candidate) => samePr(candidate, key)) === index);
+    const token = scope.generation === null ? null : beginPending('delete-prs', epoch);
+    if (!uniqueKeys.length || token === null) {
+      if (token !== null) endPending('delete-prs', token, epoch);
+      return false;
+    }
+    try {
+      let deleted = 0;
+      for (let offset = 0; offset < uniqueKeys.length; offset += 100) {
+        const result = await client.deletePrs(uniqueKeys.slice(offset, offset + 100), scope.profile, scope.generation);
+        deleted += result.deleted;
+      }
+      if (epoch !== profileEpoch.current) return false;
+      setRows((current) => current.filter((row) => !uniqueKeys.some((key) => samePr(key, row))));
+      if (selectedRef.current && uniqueKeys.some((key) => samePr(key, selectedRef.current))) closeDetail();
+      if (previewRef.current?.key && uniqueKeys.some((key) => samePr(key, previewRef.current?.key))) closeInboxPreview();
+      addToast('success', `Deleted ${deleted} pull request${deleted === 1 ? '' : 's'}`, undefined, epoch);
+      return true;
+    } catch (error) {
+      if (recoverMutationError(error, epoch)) return false;
+      if (epoch === profileEpoch.current) addToast('error', 'Delete failed', messageFor(error), epoch);
+      return false;
+    } finally {
+      endPending('delete-prs', token, epoch);
+    }
+  }, [addToast, beginPending, client, closeDetail, closeInboxPreview, endPending, mutationScope, recoverMutationError]);
+
+  const notify = useCallback((tone: ToastMessage['tone'], title: string, message?: string) => {
+    addToast(tone, title, message);
+  }, [addToast]);
+
+  const rowsView = useMemo(() => {
+    if (rowsError) return failedView('rows', rowsError, rows.length > 0);
+    if (rowsLoading) return loadingView(rows.length > 0);
+    return { ...readyView(rows.length > 0), stale: rows.length > 0 && connection !== 'connected' };
+  }, [connection, rows.length, rowsError, rowsLoading]);
+
+  const inboxView = useMemo(() => {
+    if (inboxError) return failedView('inbox', inboxError, Boolean(inbox?.rows.length));
+    if (inboxLoading) return loadingView(Boolean(inbox?.rows.length));
+    return { ...readyView(Boolean(inbox?.rows.length)), stale: Boolean(inbox?.rows.length) && connection !== 'connected' };
+  }, [connection, inbox?.rows.length, inboxError, inboxLoading]);
 
   return {
     session,
@@ -505,20 +801,32 @@ export function useWorkbench(client: ApiClient = api) {
     bootstrap,
     rows,
     rowsLoading,
+    rowsError,
+    rowsView,
     inbox,
     inboxLoading,
+    inboxError,
+    inboxView,
     selected,
     detail: detail && selected && samePr(detail.key, selected) ? detail.data : null,
     detailLoading,
     detailError,
+    preview,
+    previewDetail,
+    previewLoading,
+    previewError,
     pending,
     connection,
     toasts,
     profileRevision,
     login,
     logout,
+    retrySession,
     selectPr,
     closeDetail,
+    selectInboxPreview,
+    closeInboxPreview,
+    refreshInboxPreview,
     loadBootstrap,
     loadDetail,
     loadInbox,
@@ -536,6 +844,9 @@ export function useWorkbench(client: ApiClient = api) {
     markInboxRead,
     markAllInboxRead,
     addInboxReview,
+    copyToProfile,
+    deletePrs,
+    notify,
     dismissToast,
   };
 }

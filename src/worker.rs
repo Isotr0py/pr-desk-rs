@@ -2,6 +2,10 @@
 //! 注释里标明的竞态守卫（档案切换串库防护、节流标记乐观记账、在飞去重、
 //! 身份守卫）都是踩坑换来的，不得简化。
 
+mod diff;
+mod notification;
+mod review;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +20,8 @@ use pr_desk_rs::db::{self, Db};
 use pr_desk_rs::diffview;
 use pr_desk_rs::i18n::{tr, trf};
 use pr_desk_rs::reviewer::LlmSettings;
-use pr_desk_rs::{github, ocr, reviewer, sync};
+use pr_desk_rs::workbench::mutation as mutation_ops;
+use pr_desk_rs::{github, ocr, sync};
 
 use crate::avatars;
 use crate::state::*;
@@ -109,6 +114,61 @@ fn task_identity(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> TaskIdentity
 
 fn scope_matches(a: &App, scope: &WorkScope) -> bool {
     a.cfg.active_profile == scope.profile && a.profile_generation == scope.generation
+}
+
+fn mutation_scope(a: &App) -> MutationScope {
+    MutationScope::new(a.cfg.active_profile.clone(), a.profile_generation)
+}
+
+fn mutation_command_identity(command: &Cmd) -> (String, i64) {
+    match command {
+        Cmd::RunReview { repo, number }
+        | Cmd::AddNotifReview { repo, number, .. }
+        | Cmd::FetchPrMeta { repo, number }
+        | Cmd::FetchPrLive { repo, number, .. }
+        | Cmd::FetchDiff { repo, number }
+        | Cmd::FetchDiffScoped { repo, number, .. }
+        | Cmd::OpenDrawer { repo, number, .. } => (repo.clone(), *number),
+        Cmd::CopyToProfile { keys, .. } => keys.first().cloned().unwrap_or_default(),
+        _ => (String::new(), 0),
+    }
+}
+
+fn reject_scoped_mutation(
+    msg_tx: &mpsc::Sender<Msg>,
+    scope: &MutationScope,
+    mismatch: &MutationScopeMismatch,
+    command: &Cmd,
+) {
+    let (repo, number) = mutation_command_identity(command);
+    let error = mismatch.to_string();
+    if matches!(command, Cmd::RunReview { .. }) {
+        send(
+            msg_tx,
+            Msg::ReviewSettled(ReviewSettlement {
+                profile: scope.profile.clone(),
+                generation: scope.generation,
+                repo,
+                number,
+                head_sha: None,
+                success: false,
+                code: "generation_mismatch",
+                error: Some(error),
+            }),
+        );
+    } else {
+        send(
+            msg_tx,
+            Msg::PanelFailed {
+                profile: scope.profile.clone(),
+                generation: scope.generation,
+                repo,
+                number,
+                code: "generation_mismatch",
+                error,
+            },
+        );
+    }
 }
 
 fn live_response_head_matches(
@@ -255,11 +315,19 @@ pub fn local_update<V: Into<Value>>(
 ) {
     let mut a = app.lock_recover();
     refresh_generation(&mut a);
-    let generation = SYNC_GENERATION;
     let endpoint = endpoint_of(&a.cfg);
-    if a.db
-        .local_pr_update_scoped(&endpoint, generation, repo, number, field, &value.into())
-        .is_ok()
+    let expected = mutation_scope(&a);
+    if mutation_ops::local_pr_update_checked(
+        &a.db,
+        &expected,
+        &expected,
+        &endpoint,
+        repo,
+        number,
+        field,
+        &value.into(),
+    )
+    .is_ok()
     {
         let lang = a.cfg.language.clone();
         drop(a);
@@ -290,20 +358,21 @@ pub fn batch_local_update<V: Into<Value> + Clone>(
     let (n, lang) = {
         let mut a = app.lock_recover();
         refresh_generation(&mut a);
-        let generation = SYNC_GENERATION;
         let endpoint = endpoint_of(&a.cfg);
+        let expected = mutation_scope(&a);
         let mut n = 0usize;
         for (repo, number) in keys {
-            if a.db
-                .local_pr_update_scoped(
-                    &endpoint,
-                    generation,
-                    repo,
-                    *number,
-                    field,
-                    &value.clone().into(),
-                )
-                .is_ok()
+            if mutation_ops::local_pr_update_checked(
+                &a.db,
+                &expected,
+                &expected,
+                &endpoint,
+                repo,
+                *number,
+                field,
+                &value.clone().into(),
+            )
+            .is_ok()
             {
                 n += 1;
             }
@@ -784,45 +853,7 @@ where
     }
 }
 
-struct StablePrSnapshot {
-    meta: Value,
-    diff: String,
-    head_sha: String,
-}
-
-async fn fetch_stable_pr_snapshot(
-    gh: &github::GitHub,
-    repo: &str,
-    number: i64,
-    cancel: Option<&Arc<AtomicBool>>,
-    lang: &str,
-) -> anyhow::Result<StablePrSnapshot> {
-    for _ in 0..3 {
-        let meta = wait_cancellable(gh.fetch_pr_meta(repo, number), cancel, lang).await?;
-        let head_sha = meta["head"]["sha"].as_str().unwrap_or("").to_string();
-        if head_sha.is_empty() {
-            anyhow::bail!("{}", tr(lang, "err_missing_sha"));
-        }
-        let diff = wait_cancellable(gh.fetch_diff(repo, number), cancel, lang).await?;
-        let confirmed = wait_cancellable(gh.fetch_pr_meta(repo, number), cancel, lang).await?;
-        if confirmed["head"]["sha"].as_str() == Some(head_sha.as_str()) {
-            return Ok(StablePrSnapshot {
-                meta,
-                diff,
-                head_sha,
-            });
-        }
-    }
-    anyhow::bail!("PR head 在快照拉取期间持续变化")
-}
-
-fn snapshot_matches_review(snapshot: &StablePrSnapshot, review: &Value) -> bool {
-    !snapshot.head_sha.is_empty() && review["head_sha"].as_str() == Some(snapshot.head_sha.as_str())
-}
-
-/// 单个预评审任务体：质量评分 + 重要性校准 + OCR 行级评论，结果入库并回送消息。
-/// 由 Cmd::RunReview 臂在并发槽位内 tokio::spawn 调用（GitHub 客户端每任务自建）。
-async fn run_review_task(
+pub(in crate::worker) async fn run_review_task(
     cfg: &Config,
     llm: &LlmSettings,
     g: &github::GitHub,
@@ -830,201 +861,7 @@ async fn run_review_task(
     msg_tx: &mpsc::Sender<Msg>,
     identity: &TaskIdentity,
 ) -> bool {
-    let lang = cfg.language.as_str();
-    let repo = identity.repo.as_str();
-    let number = identity.number;
-    let cancel = register_cancel(app, &identity.scope);
-    send_task(
-        msg_tx,
-        app,
-        identity,
-        Msg::ReviewProgress {
-            repo: repo.to_string(),
-            number,
-            text: trf(lang, "review_start", &[repo, &number.to_string()]),
-        },
-    );
-    let tx = msg_tx.clone();
-    let app2 = app.clone();
-    let identity2 = identity.clone();
-    let mut progress = move |text: String| {
-        send_task(
-            &tx,
-            &app2,
-            &identity2,
-            Msg::ReviewProgress {
-                repo: identity2.repo.clone(),
-                number: identity2.number,
-                text,
-            },
-        );
-    };
-    let custom_prompt = std::fs::read_to_string(pr_desk_rs::exe_dir().join("review_prompt.md"))
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    match wait_cancellable(
-        reviewer::run_review(
-            llm,
-            g,
-            repo,
-            number,
-            &mut progress,
-            lang,
-            custom_prompt.as_deref(),
-        ),
-        Some(&cancel),
-        lang,
-    )
-    .await
-    {
-        Ok(mut v) => {
-            progress(tr(lang, "importance_running").into());
-            let importance = wait_cancellable(
-                async {
-                    refresh_importance_for_keys(
-                        g,
-                        app,
-                        msg_tx,
-                        &identity.scope,
-                        vec![(repo.to_string(), number)],
-                    )
-                    .await;
-                    Ok(())
-                },
-                Some(&cancel),
-                lang,
-            )
-            .await;
-            if importance.is_err()
-                || lock_for_task(app, identity).is_none()
-                || cancel.load(Ordering::Relaxed)
-            {
-                return false;
-            }
-            let mut ocr_snapshot = None;
-            let mut snapshot_error = None;
-            for _ in 0..2 {
-                match fetch_stable_pr_snapshot(g, repo, number, Some(&cancel), lang).await {
-                    Ok(snapshot) if snapshot_matches_review(&snapshot, &v) => {
-                        ocr_snapshot = Some(snapshot);
-                        break;
-                    }
-                    Ok(_) => {
-                        snapshot_error =
-                            Some("评分后 PR head 已变化，丢弃不一致的 OCR 快照".to_string());
-                    }
-                    Err(error) => {
-                        snapshot_error = Some(error.to_string());
-                        break;
-                    }
-                }
-            }
-            if let Some(snapshot) = ocr_snapshot {
-                match ocr::run_ocr_review_with_diff(
-                    cfg,
-                    repo,
-                    &snapshot.meta,
-                    &snapshot.diff,
-                    &mut progress,
-                    lang,
-                    Some(cancel.clone()),
-                    None,
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        send_task(
-                            msg_tx,
-                            app,
-                            identity,
-                            Msg::ReviewProgress {
-                                repo: repo.to_string(),
-                                number,
-                                text: trf(
-                                    lang,
-                                    "ocr_done_status",
-                                    &[
-                                        &outcome.comments.len().to_string(),
-                                        &outcome.files_reviewed.to_string(),
-                                    ],
-                                ),
-                            },
-                        );
-                        v["comments"] = Value::Array(outcome.comments);
-                    }
-                    Err(error) => {
-                        tracing::warn!("OCR 明细获取失败 {repo} #{number}: {error}");
-                        send_task(
-                            msg_tx,
-                            app,
-                            identity,
-                            Msg::Status(trf(lang, "ocr_detail_failed", &[&error.to_string()])),
-                        );
-                    }
-                }
-            } else if let Some(error) = snapshot_error {
-                tracing::warn!("OCR 稳定快照获取失败 {repo} #{number}: {error}");
-                send_task(
-                    msg_tx,
-                    app,
-                    identity,
-                    Msg::Status(trf(lang, "ocr_detail_failed", &[&error])),
-                );
-            }
-            if cancel.load(Ordering::Relaxed) {
-                return false;
-            }
-            let ok = lock_for_task(app, identity).is_some_and(|a| {
-                let saved =
-                    a.db.upsert_local_review_scoped(&identity.scope.endpoint, SYNC_GENERATION, &v)
-                        .is_ok();
-                if saved && v["summary"].as_str().unwrap_or("").trim().is_empty() {
-                    let _ = a.db.conn.execute(
-                        "UPDATE prs SET review_decision=NULL WHERE repo=?1 AND number=?2",
-                        rusqlite::params![repo, number],
-                    );
-                }
-                saved
-            });
-            if ok {
-                send_task(
-                    msg_tx,
-                    app,
-                    identity,
-                    Msg::ReviewDone {
-                        repo: repo.to_string(),
-                        number,
-                    },
-                );
-                true
-            } else {
-                send_task(
-                    msg_tx,
-                    app,
-                    identity,
-                    Msg::ReviewFailed {
-                        repo: repo.to_string(),
-                        number,
-                        err: tr(lang, "review_save_failed").into(),
-                    },
-                );
-                false
-            }
-        }
-        Err(e) => {
-            send_task(
-                msg_tx,
-                app,
-                identity,
-                Msg::ReviewFailed {
-                    repo: repo.to_string(),
-                    number,
-                    err: e.to_string(),
-                },
-            );
-            false
-        }
-    }
+    review::run_review_task(cfg, llm, g, app, msg_tx, identity).await
 }
 
 type AutoReviewKey = (String, String, i64);
@@ -1101,6 +938,7 @@ fn spawn_auto_review(
         let success = match github::GitHub::new(cfg.token(), &cfg.proxy) {
             Ok(g) => run_review_task(&cfg, &llm, &g, &app2, &tx, &identity).await,
             Err(e) => {
+                let error = trf(&cfg.language, "gh_client_init_failed", &[&e.to_string()]);
                 send_task(
                     &tx,
                     &app2,
@@ -1108,8 +946,16 @@ fn spawn_auto_review(
                     Msg::ReviewFailed {
                         repo: job.repo.clone(),
                         number: job.number,
-                        err: trf(&cfg.language, "gh_client_init_failed", &[&e.to_string()]),
+                        err: error.clone(),
                     },
+                );
+                review::send_review_settlement(
+                    &tx,
+                    &app2,
+                    &identity,
+                    false,
+                    "github_client_init_failed",
+                    Some(error),
                 );
                 false
             }
@@ -1157,6 +1003,15 @@ fn pump_auto_reviews(
             }
             let job = queue.pending.remove(index).expect("queue index checked");
             queue.running.insert(AutoReviewQueue::key(&job));
+            let identity = auto_review_identity(&cfg, &job);
+            review::send_review_settlement(
+                msg_tx,
+                app,
+                &identity,
+                false,
+                "llm_not_configured",
+                Some(tr(&cfg.language, "llm_not_configured").into()),
+            );
             queue.settle(job);
             continue;
         };
@@ -2549,7 +2404,8 @@ pub(crate) fn assemble_detail(
         )
     };
     let head_sha = row["head_sha"].as_str().unwrap_or("").to_string();
-    let (convo_json, checks_json) = drawer_extras_json(&row);
+    let (convo_json, checks_json, conversation_error, checks_error) =
+        drawer_extras_json_with_errors(&row);
     let convo =
         plain_convo_entries(&serde_json::from_str::<Vec<Value>>(&convo_json).unwrap_or_default());
     let files_json = match &diff {
@@ -2585,6 +2441,8 @@ pub(crate) fn assemble_detail(
     } else {
         String::new()
     };
+    let (importance, importance_error) = importance_props_with_error(Some(&row), &lang);
+    let (review, review_error) = review_props_with_error(review.as_ref(), &lang);
     Ok(Some(DetailSnapshot {
         panel: PanelData {
             repo: repo.to_string(),
@@ -2607,8 +2465,8 @@ pub(crate) fn assemble_detail(
             convo,
             checks_json,
             files_json,
-            importance: importance_props(Some(&row), &lang),
-            review: review_props(review.as_ref(), &lang),
+            importance,
+            review,
             agent_review,
             review_status: if running {
                 "running".into()
@@ -2617,6 +2475,12 @@ pub(crate) fn assemble_detail(
             },
             review_progress,
             head_sha,
+            errors: PrDetailErrors {
+                conversation: conversation_error,
+                checks: checks_error,
+                importance: importance_error,
+                review: review_error,
+            },
         },
         row,
         diff,
@@ -2635,12 +2499,40 @@ fn open_drawer_work(
     number: i64,
     refetch: bool,
 ) {
+    let identity = task_identity(app, &repo, number);
     let snapshot = match assemble_detail(app, &repo, number) {
         Ok(Some(snapshot)) => snapshot,
-        Ok(None) => return,
+        Ok(None) => {
+            send_task(
+                msg_tx,
+                app,
+                &identity,
+                Msg::PanelFailed {
+                    profile: identity.scope.profile.clone(),
+                    generation: identity.scope.generation,
+                    repo,
+                    number,
+                    code: "panel_not_found",
+                    error: "pull request not found".into(),
+                },
+            );
+            return;
+        }
         Err(error) => {
             tracing::warn!("装配 PR 详情失败 {repo} #{number}: {error}");
-            send(&msg_tx, Msg::Status(error.to_string()));
+            send_task(
+                msg_tx,
+                app,
+                &identity,
+                Msg::PanelFailed {
+                    profile: identity.scope.profile.clone(),
+                    generation: identity.scope.generation,
+                    repo: repo.clone(),
+                    number,
+                    code: "panel_assembly_failed",
+                    error: error.to_string(),
+                },
+            );
             return;
         }
     };
@@ -2779,7 +2671,8 @@ pub(crate) async fn prepare_kimi_context(
     let gh = github::GitHub::new(cfg.token(), &cfg.proxy)?;
     let cancel = register_cancel(app, &identity.scope);
     let stable =
-        fetch_stable_pr_snapshot(&gh, &key.repo, key.number, Some(&cancel), &cfg.language).await?;
+        review::fetch_stable_pr_snapshot(&gh, &key.repo, key.number, Some(&cancel), &cfg.language)
+            .await?;
     let snapshot = ocr::build_ocr_git_snapshot(
         &cfg,
         &key.repo,
@@ -2858,7 +2751,19 @@ async fn worker(
     while let Some(cmd) = rx.recv().await {
         refresh_generation(&mut app.lock_recover());
         let lang = lang_of(&app);
+        let cmd = match cmd {
+            Cmd::Scoped { scope, command } => {
+                let current = mutation_scope(&app.lock_recover());
+                if let Err(mismatch) = scope.ensure_current(&current) {
+                    reject_scoped_mutation(&msg_tx, &scope, &mismatch, &command);
+                    continue;
+                }
+                *command
+            }
+            other => other,
+        };
         match cmd {
+            Cmd::Scoped { .. } => unreachable!("scoped commands are unwrapped before dispatch"),
             Cmd::Shutdown => break,
             Cmd::RefreshGithub => {
                 // 先把本地库现有内容装进列表（本地模式手动策展的 PR 启动/刷新时立刻可见，
@@ -2969,78 +2874,22 @@ async fn worker(
                 });
             }
             Cmd::FetchDiff { repo, number } => {
-                let identity = task_identity(&app, &repo, number);
-                let (head_sha, cached) = {
-                    let Some(a) = lock_for_task(&app, &identity) else {
-                        continue;
-                    };
-                    let head =
-                        a.db.pr_head_sha(&repo, number)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                    let cached = a.db.get_diff_for_head(&repo, number, &head).ok().flatten();
-                    (head, cached)
-                };
-                if head_sha.is_empty() {
-                    let _ = cmd_tx.send(Cmd::FetchPrMeta { repo, number });
-                    continue;
-                }
-                if let Some(diff) = cached {
-                    send_task(
-                        &msg_tx,
-                        &app,
-                        &identity,
-                        Msg::DiffParsed {
-                            repo,
-                            number,
-                            head_sha,
-                            files: parse_diff(&diff),
-                        },
-                    );
-                    continue;
-                }
-                if let Some(g) = gh.clone() {
-                    let app2 = app.clone();
-                    let tx = msg_tx.clone();
-                    tokio::spawn(async move {
-                        match g.fetch_diff(&repo, number).await {
-                            Ok(diff) => {
-                                if let Some(a) = lock_for_task(&app2, &identity) {
-                                    if let Err(e) =
-                                        a.db.put_diff_for_head(&repo, number, &head_sha, &diff)
-                                    {
-                                        tracing::warn!("diff 缓存写入失败 {repo} #{number}: {e}");
-                                    }
-                                } else {
-                                    return;
-                                }
-                                let files = parse_diff(&diff);
-                                send_task(
-                                    &tx,
-                                    &app2,
-                                    &identity,
-                                    Msg::DiffParsed {
-                                        repo,
-                                        number,
-                                        head_sha,
-                                        files,
-                                    },
-                                );
-                                send_task(&tx, &app2, &identity, Msg::StatusBarRefresh);
-                            }
-                            Err(e) => {
-                                let lang = lang_of(&app2);
-                                send_task(
-                                    &tx,
-                                    &app2,
-                                    &identity,
-                                    Msg::Status(trf(&lang, "diff_fetch_failed", &[&e.to_string()])),
-                                );
-                            }
-                        }
-                    });
-                }
+                diff::fetch_diff(&app, &msg_tx, &cmd_tx, gh.clone(), repo, number, None);
+            }
+            Cmd::FetchDiffScoped {
+                request_id,
+                repo,
+                number,
+            } => {
+                diff::fetch_diff(
+                    &app,
+                    &msg_tx,
+                    &cmd_tx,
+                    gh.clone(),
+                    repo,
+                    number,
+                    Some(request_id),
+                );
             }
             Cmd::FetchInbox => {
                 // spawn：通知拉取是纯网络活；InboxRows 是全量替换语义，无需身份守卫
@@ -3180,6 +3029,24 @@ async fn worker(
                     }
                 });
             }
+            Cmd::FetchNotifDetailScoped {
+                thread_id,
+                request_id,
+                repo,
+                number,
+                kind,
+            } => {
+                notification::spawn_scoped_notification(
+                    &app,
+                    &msg_tx,
+                    gh.clone(),
+                    thread_id,
+                    request_id,
+                    repo,
+                    number,
+                    kind,
+                );
+            }
             Cmd::OpenDrawer {
                 repo,
                 number,
@@ -3222,23 +3089,25 @@ async fn worker(
             Cmd::CopyToProfile { target, keys } => {
                 // 跨档案复制：目标库文件本进程未持有，外部占用由 busy_timeout(3s) 兜底。
                 // 本地 SQLite 微秒级；源档案列表无需刷新（复制不改源）。
-                let result =
-                    {
-                        let a = app.lock_recover();
-                        if target == a.cfg.active_profile {
-                            None // UI 名单已排除当前档案，双保险
-                        } else {
-                            let dst_path = profile_db_path(&pr_desk_rs::data_dir(), &target);
-                            // 与 SwitchProfile 换库同款：profiles/ 子目录可能尚不存在
-                            if let Some(parent) = dst_path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let endpoint = endpoint_for_profile(&a.cfg, &target);
-                            Some(Db::open(&dst_path).and_then(|dst| {
-                                Db::copy_prs_to_scoped(&a.db, &dst, &endpoint, &keys)
-                            }))
+                let result = {
+                    let a = app.lock_recover();
+                    if target == a.cfg.active_profile {
+                        None // UI 名单已排除当前档案，双保险
+                    } else {
+                        let dst_path = profile_db_path(&pr_desk_rs::data_dir(), &target);
+                        // 与 SwitchProfile 换库同款：profiles/ 子目录可能尚不存在
+                        if let Some(parent) = dst_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
                         }
-                    };
+                        let endpoint = endpoint_for_profile(&a.cfg, &target);
+                        let scope = mutation_scope(&a);
+                        Some(Db::open(&dst_path).and_then(|dst| {
+                            mutation_ops::copy_prs_to_scoped_checked(
+                                &a.db, &dst, &scope, &scope, &endpoint, &keys,
+                            )
+                        }))
+                    }
+                };
                 if let Some(r) = result {
                     match r {
                         Ok((inserted, skipped, n_reviews)) => {
@@ -3331,12 +3200,18 @@ async fn worker(
             } => {
                 let (outcome, scope) = {
                     let a = app.lock_recover();
-                    let outcome = a.db.insert_pr_from_inbox(&serde_json::json!({
-                        "repo": repo, "number": number, "title": title,
-                        "author": "", "url": url, "head_sha": "",
-                        "status": "pending", "updated_at": db::now(),
-                        "source": "inbox",
-                    }));
+                    let expected = mutation_scope(&a);
+                    let outcome = mutation_ops::insert_pr_from_inbox_checked(
+                        &a.db,
+                        &expected,
+                        &expected,
+                        &serde_json::json!({
+                            "repo": repo, "number": number, "title": title,
+                            "author": "", "url": url, "head_sha": "",
+                            "status": "pending", "updated_at": db::now(),
+                            "source": "inbox",
+                        }),
+                    );
                     (outcome, work_scope(&a))
                 };
                 match outcome {
@@ -3582,7 +3457,16 @@ async fn worker(
                 };
                 // LLM 配置缺失：立即提示，不占并发槽
                 let Some(llm) = LlmSettings::from_config(&cfg) else {
-                    send(&msg_tx, Msg::Status(tr(&lang, "llm_not_configured").into()));
+                    let error: String = tr(&lang, "llm_not_configured").into();
+                    send(&msg_tx, Msg::Status(error.clone()));
+                    review::send_review_settlement(
+                        &msg_tx,
+                        &app,
+                        &identity,
+                        false,
+                        "llm_not_configured",
+                        Some(error),
+                    );
                     continue;
                 };
                 // 并发槽：同一 PR 重入 / 超额都立即拒绝（槽位由任务内 SlotGuard 释放）
@@ -3591,17 +3475,29 @@ async fn worker(
                 match acquired {
                     Ok(()) => {}
                     Err(SlotError::AlreadyRunning) => {
-                        send(
+                        let error: String = tr(&lang, "review_already_running").into();
+                        send(&msg_tx, Msg::Status(error.clone()));
+                        review::send_review_settlement(
                             &msg_tx,
-                            Msg::Status(tr(&lang, "review_already_running").into()),
+                            &app,
+                            &identity,
+                            false,
+                            "review_already_running",
+                            Some(error),
                         );
                         continue;
                     }
                     Err(SlotError::AtCapacity) => {
                         let cap = slots.lock_recover().capacity.to_string();
-                        send(
+                        let error = trf(&lang, "review_slots_full", &[&cap]);
+                        send(&msg_tx, Msg::Status(error.clone()));
+                        review::send_review_settlement(
                             &msg_tx,
-                            Msg::Status(trf(&lang, "review_slots_full", &[&cap])),
+                            &app,
+                            &identity,
+                            false,
+                            "review_slots_full",
+                            Some(error),
                         );
                         continue;
                     }
@@ -3623,6 +3519,8 @@ async fn worker(
                             run_review_task(&cfg, &llm, &g, &app2, &tx, &identity).await;
                         }
                         Err(e) => {
+                            let error =
+                                trf(&cfg.language, "gh_client_init_failed", &[&e.to_string()]);
                             send_task(
                                 &tx,
                                 &app2,
@@ -3630,12 +3528,16 @@ async fn worker(
                                 Msg::ReviewFailed {
                                     repo: repo.clone(),
                                     number,
-                                    err: trf(
-                                        &cfg.language,
-                                        "gh_client_init_failed",
-                                        &[&e.to_string()],
-                                    ),
+                                    err: error.clone(),
                                 },
+                            );
+                            review::send_review_settlement(
+                                &tx,
+                                &app2,
+                                &identity,
+                                false,
+                                "github_client_init_failed",
+                                Some(error),
                             );
                         }
                     }
@@ -4924,16 +4826,16 @@ mod tests {
 
     #[test]
     fn ocr_snapshot_must_have_the_scored_head() {
-        let snapshot = StablePrSnapshot {
+        let snapshot = review::StablePrSnapshot {
             meta: Value::Null,
             diff: String::new(),
             head_sha: "h2".into(),
         };
-        assert!(snapshot_matches_review(
+        assert!(review::snapshot_matches_review(
             &snapshot,
             &serde_json::json!({"head_sha": "h2"})
         ));
-        assert!(!snapshot_matches_review(
+        assert!(!review::snapshot_matches_review(
             &snapshot,
             &serde_json::json!({"head_sha": "h1"})
         ));
@@ -5347,6 +5249,343 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "decision");
         assert_eq!(rows[0].decision_kind, "clarification");
+    }
+
+    #[test]
+    fn detail_snapshot_propagates_real_database_parse_failures_to_sections() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        {
+            let a = app.lock_recover();
+            a.db.upsert_pr(&serde_json::json!({
+                "repo": "o/r", "number": 7, "title": "Bad cache", "head_sha": "head-1",
+                "status": "pending", "source": "inbox"
+            }))
+            .unwrap();
+            a.db.upsert_local_review_scoped(
+                "",
+                0,
+                &serde_json::json!({
+                    "repo": "o/r", "number": 7, "head_sha": "head-1", "score": 8.0,
+                    "summary": "kept", "dimensions": "{}", "comments": []
+                }),
+            )
+            .unwrap();
+            a.db.conn
+                .execute(
+                    "UPDATE prs SET extras_detail='{bad', recent_commits='{bad', importance_score=0, importance_factors='{bad' WHERE repo='o/r' AND number=7",
+                    [],
+                )
+                .unwrap();
+            a.db.conn
+                .execute(
+                    "UPDATE reviews SET dimensions='{bad', comments='{bad' WHERE repo='o/r' AND number=7",
+                    [],
+                )
+                .unwrap();
+        }
+        let snapshot = assemble_detail(&app, "o/r", 7).unwrap().unwrap();
+        assert!(snapshot.panel.errors.conversation.is_some());
+        assert!(snapshot.panel.errors.checks.is_some());
+        assert!(snapshot.panel.errors.importance.is_some());
+        assert!(snapshot.panel.errors.review.is_some());
+        let detail = pr_desk_rs::workbench::PrDetail::new(snapshot.panel, &snapshot.row, false);
+        for section in ["conversation", "checks", "importance", "review"] {
+            let value = serde_json::to_value(&detail).unwrap();
+            assert_eq!(value["sections"][section]["state"]["load"], "error");
+        }
+        assert_eq!(
+            detail.sections.review.data.as_ref().unwrap().summary,
+            "kept"
+        );
+        assert_eq!(
+            detail.view.content,
+            pr_desk_rs::workbench::ContentState::Partial
+        );
+    }
+
+    #[test]
+    fn detail_snapshot_propagates_only_broken_comments_to_review_section() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        {
+            let a = app.lock_recover();
+            a.db.upsert_pr(&serde_json::json!({
+                "repo": "o/r", "number": 7, "head_sha": "head-1", "source": "inbox"
+            }))
+            .unwrap();
+            a.db.upsert_local_review_scoped(
+                "",
+                0,
+                &serde_json::json!({
+                    "repo": "o/r", "number": 7, "head_sha": "head-1", "score": 8.0,
+                    "summary": "kept", "dimensions": "{}", "comments": []
+                }),
+            )
+            .unwrap();
+            a.db.conn
+                .execute(
+                    "UPDATE reviews SET comments='not-json' WHERE repo='o/r' AND number=7",
+                    [],
+                )
+                .unwrap();
+        }
+        let snapshot = assemble_detail(&app, "o/r", 7).unwrap().unwrap();
+        assert_eq!(
+            snapshot.panel.errors.review.as_ref().unwrap().code,
+            "invalid_review_comments"
+        );
+        let detail = pr_desk_rs::workbench::PrDetail::new(snapshot.panel, &snapshot.row, true);
+        assert_eq!(
+            detail.sections.review.state.error.as_ref().unwrap().code,
+            "invalid_review_comments"
+        );
+        assert_eq!(
+            detail.sections.review.data.as_ref().unwrap().summary,
+            "kept"
+        );
+    }
+
+    #[test]
+    fn manual_review_rejections_emit_structured_settlements() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, handle) = spawn_headless(
+            app.clone(),
+            msg_tx,
+            std::env::temp_dir().join("pr-desk-review-settlement-test.toml"),
+        );
+        let receive = |expected: &str| {
+            loop {
+                match msg_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok(Msg::ReviewSettled(settlement)) if settlement.code == expected => {
+                        assert!(!settlement.success);
+                        assert!(settlement.error.is_some());
+                        return settlement;
+                    }
+                    Ok(_) => {}
+                    Err(error) => panic!("missing settlement {expected}: {error}"),
+                }
+            }
+        };
+
+        cmd_tx
+            .send(Cmd::RunReview {
+                repo: "o/r".into(),
+                number: 1,
+            })
+            .unwrap();
+        assert_eq!(receive("llm_not_configured").code, "llm_not_configured");
+
+        {
+            let mut a = app.lock_recover();
+            a.cfg.llm_api_key = Some("test".into());
+            a.cfg.llm_model = "test".into();
+            a.review_slots = Arc::new(Mutex::new(ReviewSlots::new(1)));
+            a.review_slots
+                .lock_recover()
+                .try_acquire("local", "o/r", 1)
+                .unwrap();
+        }
+        cmd_tx
+            .send(Cmd::RunReview {
+                repo: "o/r".into(),
+                number: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            receive("review_already_running").code,
+            "review_already_running"
+        );
+
+        cmd_tx
+            .send(Cmd::RunReview {
+                repo: "o/r".into(),
+                number: 2,
+            })
+            .unwrap();
+        assert_eq!(receive("review_slots_full").code, "review_slots_full");
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn panel_and_diff_failures_carry_request_identity() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        app.lock_recover()
+            .db
+            .conn
+            .execute("DROP TABLE prs", [])
+            .unwrap();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        open_drawer_work(&app, &msg_tx, &cmd_tx, "o/r".into(), 7, false);
+        match msg_rx.recv().unwrap() {
+            Msg::PanelFailed {
+                profile,
+                generation,
+                repo,
+                number,
+                code,
+                ..
+            } => {
+                assert_eq!(profile, "local");
+                assert!(generation > 0);
+                assert_eq!(repo, "o/r");
+                assert_eq!(number, 7);
+                assert_eq!(code, "panel_assembly_failed");
+            }
+            _ => panic!("expected PanelFailed"),
+        }
+
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        {
+            let mut a = app.lock_recover();
+            a.cfg.proxy = "not-a-proxy".into();
+            a.db.upsert_pr(&serde_json::json!({
+                "repo": "o/r", "number": 7, "head_sha": "head-1", "source": "inbox"
+            }))
+            .unwrap();
+        }
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, handle) = spawn_headless(
+            app,
+            msg_tx,
+            std::env::temp_dir().join("pr-desk-diff-failure-test.toml"),
+        );
+        cmd_tx
+            .send(Cmd::FetchDiff {
+                repo: "o/r".into(),
+                number: 7,
+            })
+            .unwrap();
+        loop {
+            match msg_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(Msg::DiffFailed {
+                    repo,
+                    number,
+                    head_sha,
+                    code,
+                    ..
+                }) => {
+                    assert_eq!(repo, "o/r");
+                    assert_eq!(number, 7);
+                    assert_eq!(head_sha, "head-1");
+                    assert_eq!(code, "github_unconfigured");
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("missing DiffFailed: {error}"),
+            }
+        }
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn queued_switch_aba_rejects_scoped_mutations_without_writes() {
+        let root = std::env::temp_dir().join(format!("pr-desk-aba-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        pr_desk_rs::set_data_dir(root.clone());
+        let mut cfg = Config::default();
+        cfg.proxy = "not-a-proxy".into();
+        cfg.profiles.push(pr_desk_rs::config::Profile {
+            name: "b".into(),
+            server_url: String::new(),
+            sync_token: String::new(),
+            api_key: String::new(),
+        });
+        let app = Arc::new(Mutex::new(App::new(cfg, Db::open_memory().unwrap())));
+        let stale = MutationScope::new("local", 1);
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let cfg_path = root.join("config.toml");
+        let (cmd_tx, handle) = spawn_headless(app.clone(), msg_tx, cfg_path.clone());
+        cmd_tx.send(Cmd::SwitchProfile("b".into())).unwrap();
+        cmd_tx.send(Cmd::SwitchProfile("local".into())).unwrap();
+        for command in [
+            Cmd::AddNotifReview {
+                repo: "o/r".into(),
+                number: 99,
+                title: "must not insert".into(),
+                url: "https://github.com/o/r/pull/99".into(),
+            },
+            Cmd::RunReview {
+                repo: "o/r".into(),
+                number: 99,
+            },
+            Cmd::CopyToProfile {
+                target: "b".into(),
+                keys: vec![("o/r".into(), 99)],
+            },
+        ] {
+            cmd_tx
+                .send(Cmd::Scoped {
+                    scope: stale.clone(),
+                    command: Box::new(command),
+                })
+                .unwrap();
+        }
+
+        let mut failures = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while failures.len() < 3 && std::time::Instant::now() < deadline {
+            match msg_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(Msg::PanelFailed {
+                    profile,
+                    generation,
+                    number,
+                    code,
+                    ..
+                }) => {
+                    assert_eq!(code, "generation_mismatch");
+                    failures.push((profile, generation, number));
+                }
+                Ok(Msg::ReviewSettled(settlement)) => {
+                    assert_eq!(settlement.code, "generation_mismatch");
+                    failures.push((settlement.profile, settlement.generation, settlement.number));
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("message channel failed: {error}"),
+            }
+        }
+        assert_eq!(
+            failures.len(),
+            3,
+            "missing structured failures: {failures:?}"
+        );
+        assert!(
+            failures
+                .iter()
+                .all(|(profile, generation, _)| { profile == "local" && *generation == 1 })
+        );
+        {
+            let app = app.lock_recover();
+            assert_eq!(app.cfg.active_profile, "local");
+            assert!(app.profile_generation >= 3);
+            assert!(!app.db.pr_exists("o/r", 99).unwrap());
+            assert!(app.db.get_review("o/r", 99).unwrap().is_none());
+        }
+        let target = Db::open(&crate::state::profile_db_path(&root, "b")).unwrap();
+        assert!(!target.pr_exists("o/r", 99).unwrap());
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        handle.join().unwrap();
+        drop(target);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

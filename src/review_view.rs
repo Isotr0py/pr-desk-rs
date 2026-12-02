@@ -1,11 +1,13 @@
 //! 评审与重要性展示模型：将数据库 JSON 转换为界面展示数据和 Markdown。
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::i18n::{tr, trf};
+use crate::workbench::ViewError;
 
 /// OCR 行级评论展示数据。
-#[derive(Clone)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OcrCommentRow {
     pub severity: String,
     pub category: String,
@@ -13,12 +15,35 @@ pub struct OcrCommentRow {
     pub content: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewMarkdown {
+    pub repo: String,
+    pub number: i64,
+    pub head_sha: String,
+    pub markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ViewError>,
+}
+
+impl ReviewMarkdown {
+    pub fn new(repo: &str, number: i64, review: &Value, lang: &str) -> Self {
+        Self {
+            repo: repo.to_string(),
+            number,
+            head_sha: review["head_sha"].as_str().unwrap_or("").to_string(),
+            markdown: build_review_markdown(repo, number, review, lang),
+            error: review_props_with_error(Some(review), lang).1,
+        }
+    }
+}
+
 /// 详情面板「评审」tab 的展示数据（从 db.get_review 的 JSON 格式化而来）。
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReviewProps {
     pub has: bool,
     pub score: Option<f32>,
     // 结构化分项（当前语言的标签 + 分数）
+    #[serde(with = "dimension_serde")]
     pub dimensions: Vec<(String, f32)>,
     pub summary: String,
     // 体量行，如 "XL（+2122/-23，24 个文件）"；缺字段时给空串
@@ -28,9 +53,11 @@ pub struct ReviewProps {
     pub comments: Vec<OcrCommentRow>,
     pub head_sha: String,
     pub scoring_version: String,
+    #[serde(default)]
+    pub legacy_score: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportanceFactorProps {
     pub group: String,
     pub label: String,
@@ -41,13 +68,156 @@ pub struct ImportanceFactorProps {
     pub rule_evidence: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportanceProps {
     pub score: Option<f32>,
     pub factors: Vec<ImportanceFactorProps>,
+    #[serde(default)]
+    pub groups: Vec<ImportanceGroupProps>,
     pub method: String,
     pub version: String,
     pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportanceGroupProps {
+    pub group: String,
+    pub label: String,
+    pub points: i32,
+    pub max_points: u32,
+    pub fraction: f32,
+    pub factors: Vec<ImportanceFactorProps>,
+}
+
+pub const IMPORTANCE_GROUP_ORDER: &[&str] = &[
+    "how_bad",
+    "who_it_hits",
+    "release",
+    "evidence",
+    "community",
+    "pr_signals",
+    "penalty",
+];
+
+pub fn importance_group_label(group: &str, lang: &str) -> String {
+    let key = match group {
+        "how_bad" => "importance_group_how_bad",
+        "who_it_hits" => "importance_group_who_it_hits",
+        "release" => "importance_group_release",
+        "evidence" => "importance_group_evidence",
+        "community" => "importance_group_community",
+        "pr_signals" => "importance_group_pr_signals",
+        "penalty" => "importance_group_penalty",
+        _ => "importance_factor_unknown",
+    };
+    tr(lang, key).to_string()
+}
+
+pub fn importance_groups(props: &ImportanceProps, lang: &str) -> Vec<ImportanceGroupProps> {
+    let mut names: Vec<String> = IMPORTANCE_GROUP_ORDER
+        .iter()
+        .map(|group| (*group).into())
+        .collect();
+    for factor in &props.factors {
+        if !names.contains(&factor.group) {
+            names.push(factor.group.clone());
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|group| {
+            let factors: Vec<_> = props
+                .factors
+                .iter()
+                .filter(|factor| factor.group == group)
+                .cloned()
+                .collect();
+            if factors.is_empty() {
+                return None;
+            }
+            let label = factors
+                .iter()
+                .find_map(|factor| {
+                    if factor.label_key.is_empty() {
+                        return None;
+                    }
+                    let translated = tr(lang, &factor.label_key);
+                    (translated != factor.label_key
+                        || factor.label_key == "importance_factor_unknown")
+                        .then(|| translated.to_string())
+                })
+                .or_else(|| {
+                    factors
+                        .iter()
+                        .find(|factor| !factor.label.trim().is_empty())
+                        .map(|factor| factor.label.clone())
+                })
+                .unwrap_or_else(|| importance_group_label(&group, lang));
+            let points = factors.iter().map(|factor| factor.points).sum::<i32>();
+            let max_points = factors.iter().map(|factor| factor.max_points).sum::<u32>();
+            let fraction = if max_points == 0 {
+                0.0
+            } else {
+                (points as f32).abs() / max_points as f32
+            }
+            .clamp(0.0, 1.0);
+            Some(ImportanceGroupProps {
+                group,
+                label,
+                points,
+                max_points,
+                fraction,
+                factors,
+            })
+        })
+        .collect()
+}
+
+mod dimension_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S>(dimensions: &[(String, f32)], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        dimensions
+            .iter()
+            .map(|(label, score)| serde_json::json!({"label": label, "score": score}))
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<(String, f32)>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::<Value>::deserialize(deserializer)?
+            .into_iter()
+            .map(|value| {
+                let invalid = || serde::de::Error::custom("invalid review dimension");
+                match value {
+                    Value::Object(mut object) => {
+                        let label = object
+                            .remove("label")
+                            .and_then(|value| value.as_str().map(str::to_string))
+                            .ok_or_else(invalid)?;
+                        let score = object
+                            .remove("score")
+                            .and_then(|value| value.as_f64())
+                            .ok_or_else(invalid)? as f32;
+                        Ok((label, score))
+                    }
+                    Value::Array(values) if values.len() == 2 => {
+                        let label = values[0].as_str().ok_or_else(invalid)?.to_string();
+                        let score = values[1].as_f64().ok_or_else(invalid)? as f32;
+                        Ok((label, score))
+                    }
+                    _ => Err(invalid()),
+                }
+            })
+            .collect()
+    }
 }
 
 /// 评审分项键名 → 界面语言名（未知键原样展示）。
@@ -61,15 +231,49 @@ pub fn dim_label<'a>(key: &'a str, lang: &str) -> std::borrow::Cow<'a, str> {
     }
 }
 
-/// 评审字段可能是 JSON 字符串（旧数据）或内联对象/数组，两种都解析。
-fn json_field(rv: &Value, key: &str) -> Option<Value> {
-    let v = &rv[key];
-    if let Some(s) = v.as_str() {
-        serde_json::from_str(s).ok()
-    } else if v.is_null() {
-        None
+fn json_field_shape(
+    rv: &Value,
+    key: &str,
+    code: &str,
+    expect_array: bool,
+) -> Result<Option<Value>, ViewError> {
+    let value = &rv[key];
+    if value.is_null() {
+        return Ok(None);
+    }
+    let parsed = if let Some(json) = value.as_str() {
+        serde_json::from_str::<Value>(json)
+            .map_err(|error| ViewError::new(code, format!("{key}: {error}")))?
     } else {
-        Some(v.clone())
+        value.clone()
+    };
+    let valid = if expect_array {
+        parsed.is_array()
+    } else {
+        parsed.is_object()
+    };
+    if valid {
+        Ok(Some(parsed))
+    } else {
+        Err(ViewError::new(
+            code,
+            format!(
+                "{key} must be a JSON {}",
+                if expect_array { "array" } else { "object" }
+            ),
+        ))
+    }
+}
+
+fn keep_ok<T>(result: Result<T, ViewError>, error: &mut Option<ViewError>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(next) => {
+            if error.is_none() {
+                *error = Some(next);
+            }
+            None
+        }
     }
 }
 
@@ -144,6 +348,12 @@ pub fn build_review_markdown(repo: &str, number: i64, rv: &Value, lang: &str) ->
             ));
         }
     }
+    if let Some(error) = review_props_with_error(Some(rv), lang).1 {
+        s.push_str(&format!(
+            "\n> Review data warning: {}: {}\n",
+            error.code, error.message
+        ));
+    }
     s.trim_end().to_string() + "\n"
 }
 
@@ -161,11 +371,8 @@ fn ocr_comment_location(c: &Value) -> String {
     }
 }
 
-/// db.get_review 的 "comments" 数组 → 行级评论展示数据（按 severity 分组排序，组内保持原序）。
-fn ocr_comment_rows(rv: &Value) -> Vec<OcrCommentRow> {
-    let mut rows: Vec<OcrCommentRow> = json_field(rv, "comments")
-        .and_then(|c| c.as_array().cloned())
-        .unwrap_or_default()
+fn ocr_comment_rows_from(comments: &[Value]) -> Vec<OcrCommentRow> {
+    let mut rows: Vec<OcrCommentRow> = comments
         .iter()
         .map(|c| OcrCommentRow {
             severity: c["severity"]
@@ -215,12 +422,24 @@ fn size_line(rv: &Value, lang: &str) -> String {
 }
 
 pub fn review_props(review: Option<&Value>, lang: &str) -> ReviewProps {
+    review_props_with_error(review, lang).0
+}
+
+pub fn review_props_with_error(
+    review: Option<&Value>,
+    lang: &str,
+) -> (ReviewProps, Option<ViewError>) {
     let Some(rv) = review else {
-        return ReviewProps::default();
+        return (ReviewProps::default(), None);
     };
-    let dims = json_field(rv, "dimensions")
-        .and_then(|d| d.as_object().cloned())
-        .unwrap_or_default();
+    let mut error = None;
+    let dims = keep_ok(
+        json_field_shape(rv, "dimensions", "invalid_review_dimensions", false),
+        &mut error,
+    )
+    .flatten()
+    .and_then(|value| value.as_object().cloned())
+    .unwrap_or_default();
     let dimensions = dims
         .iter()
         .map(|(k, v)| {
@@ -231,42 +450,83 @@ pub fn review_props(review: Option<&Value>, lang: &str) -> ReviewProps {
         })
         .collect();
     let summary = rv["summary"].as_str().unwrap_or("").to_string();
-    let flagged = json_field(rv, "flagged_files")
-        .and_then(|f| f.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .map(|f| {
-            format!(
-                "{} — {}",
-                f["path"].as_str().unwrap_or("?"),
-                f["issue"].as_str().unwrap_or("")
-            )
-        })
-        .collect();
-    ReviewProps {
-        has: true,
-        score: rv["score"].as_f64().map(|score| score as f32),
-        dimensions,
-        summary,
-        size_line: size_line(rv, lang),
-        flagged,
-        reviewed_at: rv["reviewed_at"].as_str().unwrap_or("").to_string(),
-        comments: ocr_comment_rows(rv),
-        head_sha: rv["head_sha"].as_str().unwrap_or("").to_string(),
-        scoring_version: rv["scoring_version"].as_str().unwrap_or("").to_string(),
-    }
+    let flagged = keep_ok(
+        json_field_shape(rv, "flagged_files", "invalid_review_flagged_files", true),
+        &mut error,
+    )
+    .flatten()
+    .and_then(|value| value.as_array().cloned())
+    .unwrap_or_default()
+    .iter()
+    .map(|f| {
+        format!(
+            "{} — {}",
+            f["path"].as_str().unwrap_or("?"),
+            f["issue"].as_str().unwrap_or("")
+        )
+    })
+    .collect();
+    let comments_key = if rv.get("comments_raw").is_some_and(|value| !value.is_null()) {
+        "comments_raw"
+    } else {
+        "comments"
+    };
+    let comments = keep_ok(
+        json_field_shape(rv, comments_key, "invalid_review_comments", true),
+        &mut error,
+    )
+    .flatten()
+    .and_then(|value| value.as_array().cloned())
+    .map(|comments| ocr_comment_rows_from(&comments))
+    .unwrap_or_default();
+    let scoring_version = rv["scoring_version"].as_str().unwrap_or("").to_string();
+    let legacy_score = scoring_version != crate::reviewer::QUALITY_SCORING_VERSION;
+    (
+        ReviewProps {
+            has: true,
+            score: rv["score"].as_f64().map(|score| score as f32),
+            dimensions,
+            summary,
+            size_line: size_line(rv, lang),
+            flagged,
+            reviewed_at: rv["reviewed_at"].as_str().unwrap_or("").to_string(),
+            comments,
+            head_sha: rv["head_sha"].as_str().unwrap_or("").to_string(),
+            scoring_version,
+            legacy_score,
+        },
+        error,
+    )
 }
 
 pub fn importance_props(row: Option<&Value>, lang: &str) -> ImportanceProps {
+    importance_props_with_error(row, lang).0
+}
+
+pub fn importance_props_with_error(
+    row: Option<&Value>,
+    lang: &str,
+) -> (ImportanceProps, Option<ViewError>) {
     let Some(row) = row else {
-        return ImportanceProps::default();
+        return (ImportanceProps::default(), None);
     };
+    let mut error = None;
+    let raw_factors = keep_ok(
+        json_field_shape(
+            row,
+            "importance_factors",
+            "invalid_importance_factors",
+            true,
+        ),
+        &mut error,
+    )
+    .flatten()
+    .and_then(|value| value.as_array().cloned())
+    .unwrap_or_default();
     let Some(score) = row["importance_score"].as_f64() else {
-        return ImportanceProps::default();
+        return (ImportanceProps::default(), error);
     };
-    let factors = json_field(row, "importance_factors")
-        .and_then(|factors| factors.as_array().cloned())
-        .unwrap_or_default()
+    let factors = raw_factors
         .iter()
         .map(|factor| {
             let key = factor["key"].as_str().unwrap_or("");
@@ -306,16 +566,19 @@ pub fn importance_props(row: Option<&Value>, lang: &str) -> ImportanceProps {
             }
         })
         .collect();
-    ImportanceProps {
+    let mut props = ImportanceProps {
         score: Some(score as f32),
         factors,
+        groups: Vec::new(),
         method: row["importance_method"].as_str().unwrap_or("").to_string(),
         version: row["importance_version"].as_str().unwrap_or("").to_string(),
         updated_at: row["importance_updated_at"]
             .as_str()
             .unwrap_or("")
             .to_string(),
-    }
+    };
+    props.groups = importance_groups(&props, lang);
+    (props, error)
 }
 
 #[cfg(test)]
@@ -467,7 +730,7 @@ Looks good\n\n\
                 {"path":"src/other.rs", "content":"defaults"}
             ]
         });
-        let rows = ocr_comment_rows(&rv);
+        let rows = review_props(Some(&rv), "zh").comments;
         assert_eq!(
             rows.iter()
                 .map(|row| row.content.as_str())
@@ -479,5 +742,128 @@ Looks good\n\n\
         assert_eq!(rows[3].location, "src/low.rs");
         assert_eq!(rows[4].severity, "other");
         assert_eq!(rows[4].category, "other");
+    }
+}
+
+#[cfg(test)]
+mod serde_tests {
+    use super::*;
+
+    #[test]
+    fn review_dimensions_keep_web_object_shape_and_accept_legacy_tuples() {
+        let props = ReviewProps {
+            has: true,
+            score: Some(0.0),
+            dimensions: vec![("Readability".into(), 8.0)],
+            comments: vec![OcrCommentRow {
+                severity: "high".into(),
+                category: "correctness".into(),
+                location: "src/lib.rs:7".into(),
+                content: "Guard input".into(),
+            }],
+            ..ReviewProps::default()
+        };
+        let encoded = serde_json::to_value(&props).unwrap();
+        assert_eq!(
+            encoded["dimensions"],
+            serde_json::json!([{"label": "Readability", "score": 8.0}])
+        );
+        assert_eq!(encoded["comments"][0]["location"], "src/lib.rs:7");
+        let decoded: ReviewProps = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, props);
+
+        let mut legacy = serde_json::to_value(&props).unwrap();
+        legacy["dimensions"] = serde_json::json!([["Readability", 8.0]]);
+        let decoded: ReviewProps = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.dimensions, props.dimensions);
+    }
+}
+
+#[cfg(test)]
+mod semantic_tests {
+    use super::*;
+
+    #[test]
+    fn review_parse_errors_preserve_good_fields_and_mark_legacy_scores() {
+        let (props, error) = review_props_with_error(
+            Some(&serde_json::json!({
+                "summary": "still readable",
+                "dimensions": "not-json",
+                "scoring_version": "legacy-v0"
+            })),
+            "en",
+        );
+        assert_eq!(props.summary, "still readable");
+        assert!(props.legacy_score);
+        assert_eq!(error.unwrap().code, "invalid_review_dimensions");
+
+        let (current, _) = review_props_with_error(
+            Some(&serde_json::json!({
+                "scoring_version": crate::reviewer::QUALITY_SCORING_VERSION
+            })),
+            "en",
+        );
+        assert!(!current.legacy_score);
+    }
+
+    #[test]
+    fn only_broken_comments_reach_sections_and_markdown_warning() {
+        let review = serde_json::json!({
+            "score": 8.0,
+            "summary": "kept",
+            "dimensions": "{}",
+            "comments": null,
+            "comments_raw": "not-json"
+        });
+        let (props, error) = review_props_with_error(Some(&review), "en");
+        assert_eq!(props.summary, "kept");
+        assert_eq!(error.as_ref().unwrap().code, "invalid_review_comments");
+        let markdown = ReviewMarkdown::new("o/r", 7, &review, "en");
+        assert_eq!(
+            markdown.error.as_ref().unwrap().code,
+            "invalid_review_comments"
+        );
+        assert!(
+            markdown
+                .markdown
+                .contains("Review data warning: invalid_review_comments")
+        );
+    }
+
+    #[test]
+    fn importance_groups_share_order_fallbacks_zero_limits_and_parse_errors() {
+        let (props, error) = importance_props_with_error(
+            Some(&serde_json::json!({
+                "importance_score": 0.0,
+                "importance_factors": [
+                    {"group": "penalty", "points": -5, "max_points": 0},
+                    {"group": "mystery", "label": "Mystery", "points": 2, "max_points": 4},
+                    {"group": "how_bad", "points": 7, "max_points": 10}
+                ]
+            })),
+            "en",
+        );
+        assert!(error.is_none());
+        assert_eq!(
+            props
+                .groups
+                .iter()
+                .map(|group| group.group.as_str())
+                .collect::<Vec<_>>(),
+            ["how_bad", "penalty", "mystery"]
+        );
+        assert_eq!(props.groups[0].label, "How bad");
+        assert_eq!(props.groups[1].fraction, 0.0);
+        assert_eq!(props.groups[2].label, "Other");
+
+        let (props, error) = importance_props_with_error(
+            Some(&serde_json::json!({
+                "importance_score": 0.0,
+                "importance_factors": "not-json"
+            })),
+            "en",
+        );
+        assert_eq!(props.score, Some(0.0));
+        assert_eq!(error.unwrap().code, "invalid_importance_factors");
     }
 }

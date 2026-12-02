@@ -15,6 +15,7 @@ pub mod review_view;
 pub mod reviewer;
 pub mod selection;
 pub mod sync;
+pub mod workbench;
 
 /// exe 所在目录（便携应用锚点）；取不到 exe 路径时回退当前目录。
 pub fn exe_dir() -> std::path::PathBuf {
@@ -95,7 +96,7 @@ pub fn passes_high_quality_filter(score: Option<f64>, min_score: f32) -> bool {
 /// 行数据 → 分组。分区顺序固定：Pinned → 看板 → 待评审 → 已评审 → 不采纳 → 已合入/已关闭；
 /// 行只出现在一个组里；pinned 独立成组（不再出现在其状态组）。空组不返回。
 /// sort_col / sort_asc：组内排序（Excel 式点列标题）。sort_col="upd"（默认）=
-/// updated_at 降序，即 SQL 输入序，不动。
+/// updated_at 降序；所有列在主值相同时统一按 repo 升序、number 升序打破平局。
 /// lang："zh"/"en"，组标题文案经 i18n::tr 取对应语言（key 不受影响）。
 pub fn build_sections(
     rows: &[serde_json::Value],
@@ -104,29 +105,24 @@ pub fn build_sections(
     sort_asc: bool,
 ) -> Vec<GroupSection> {
     let mut out: Vec<GroupSection> = Vec::new();
-    let mut emit =
-        |key: &'static str, title_key: &str, pred: &dyn Fn(&serde_json::Value) -> bool| {
-            let mut idx: Vec<usize> = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| pred(r))
-                .map(|(i, _)| i)
-                .collect();
-            if sort_col != "upd" {
-                // 默认列之外才重排（upd 降序 = SQL 输入序，省一次排序且零风险）
-                idx.sort_by(|&a, &b| compare_rows(&rows[a], &rows[b], sort_col, sort_asc));
-            } else if sort_asc {
-                // upd 升序（最旧在前）：输入序反转
-                idx.reverse();
-            }
-            if !idx.is_empty() {
-                out.push(GroupSection {
-                    key,
-                    title: i18n::tr(lang, title_key).to_string(),
-                    idxs: idx,
-                });
-            }
-        };
+    let mut emit = |key: &'static str,
+                    title_key: &str,
+                    pred: &dyn Fn(&serde_json::Value) -> bool| {
+        let mut idx: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| pred(r))
+            .map(|(i, _)| i)
+            .collect();
+        idx.sort_by(|&a, &b| compare_rows_with_identity(&rows[a], &rows[b], sort_col, sort_asc));
+        if !idx.is_empty() {
+            out.push(GroupSection {
+                key,
+                title: i18n::tr(lang, title_key).to_string(),
+                idxs: idx,
+            });
+        }
+    };
     // 组标题纯文本（图标由 UI 层按 PrGroup.key 画 SVG；📌 等字形在部分字体下会豆腐块）
     emit("pinned", "section_pinned", &|r| {
         r["pinned"].as_i64() == Some(1)
@@ -155,6 +151,21 @@ pub fn build_sections(
             && matches!(r["status"].as_str(), Some("merged") | Some("closed"))
     });
     out
+}
+
+pub fn compare_rows_with_identity(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    col: &str,
+    sort_asc: bool,
+) -> std::cmp::Ordering {
+    compare_rows(a, b, col, sort_asc).then_with(|| row_identity_cmp(a, b))
+}
+
+fn row_identity_cmp(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
+    str_of(a, "repo")
+        .cmp(&str_of(b, "repo"))
+        .then_with(|| num(a, "number").cmp(&num(b, "number")))
 }
 
 type RowComparator = fn(&serde_json::Value, &serde_json::Value, bool) -> std::cmp::Ordering;
@@ -395,7 +406,7 @@ pub fn next_sort_direction(current_col: &str, current_asc: bool, next: &ColSortS
 }
 
 /// 未知列回退 updated_at。
-fn compare_rows(
+pub fn compare_rows(
     a: &serde_json::Value,
     b: &serde_json::Value,
     col: &str,
