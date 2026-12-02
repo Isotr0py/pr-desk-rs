@@ -72,9 +72,262 @@
     "comments": [],
     "head_sha": "head-old",
     "scoring_version": "v1",
-    "legacy_score": true
+    "legacy_score": true,
+    "run": {
+      "id": "review-run-42-old",
+      "repo": "acme/widgets",
+      "number": 42,
+      "head_sha": "head-old",
+      "base_sha": "base-old",
+      "snapshot_id": "snapshot-42-old",
+      "diff_hash": "diff-hash-42-old",
+      "status": "partial",
+      "phase": "complete",
+      "agent_id": null,
+      "instructions": "Check authorization and cache invalidation",
+      "error": null,
+      "created_at": "2026-01-01T00:00:00Z",
+      "started_at": "2026-01-01T00:00:01Z",
+      "finished_at": "2026-01-01T00:01:00Z",
+      "updated_at": "2026-01-01T00:01:00Z"
+    },
+    "report": {
+      "schema_version": 2,
+      "snapshot_id": "snapshot-42-old",
+      "repo": "acme/widgets",
+      "number": 42,
+      "base_sha": "base-old",
+      "head_sha": "head-old",
+      "captured_at": "2026-01-01T00:00:00Z",
+      "status": "partial",
+      "verdict": "needs_changes",
+      "summary": "Review was generated for an older head.",
+      "change_guide": [
+        {
+          "title": "Refresh cached entries asynchronously",
+          "detail": "The cache now refreshes entries and notifies waiting readers.",
+          "citations": [
+            {
+              "hunk_id": "h0001",
+              "path": "src/cache.rs",
+              "side": "new",
+              "start_line": 11,
+              "end_line": 12,
+              "excerpt": "11 | +refresh();\n12 | +notify_waiters();"
+            }
+          ],
+          "agent_ids": ["cache-expert"]
+        }
+      ],
+      "findings": [
+        {
+          "id": "finding-cache-invalidation",
+          "severity": "high",
+          "category": "correctness",
+          "title": "Invalidation can race a refresh",
+          "detail": "A stale refresh can overwrite a newer invalidation before waiters are notified.",
+          "suggestion": "Serialize invalidation with refresh completion and add a regression test.",
+          "citations": [
+            {
+              "hunk_id": "h0001",
+              "path": "src/cache.rs",
+              "side": "new",
+              "start_line": 11,
+              "end_line": 12,
+              "excerpt": "11 | +refresh();\n12 | +notify_waiters();"
+            }
+          ],
+          "agent_ids": ["cache-expert"]
+        }
+      ],
+      "validation": {
+        "status": "partial",
+        "checks": [
+          {
+            "name": "cargo test cache",
+            "status": "failed",
+            "detail": "The invalidation regression test was not run.",
+            "agent_id": "test-expert"
+          },
+          {
+            "name": "Source citations",
+            "status": "inspected",
+            "detail": "The retained finding cites verified snapshot lines.",
+            "agent_id": "coordinator"
+          }
+        ],
+        "note": "Validation is incomplete because one agent returned an invalid citation."
+      },
+      "coverage": {
+        "total_hunks": 2,
+        "covered_hunks": 1,
+        "percent": 50.0,
+        "uncovered_hunk_ids": ["h0002"],
+        "files": [
+          {
+            "path": "src/cache.rs",
+            "total_hunks": 2,
+            "covered_hunks": 1
+          }
+        ],
+        "excluded_files": [
+          {
+            "path": "package-lock.json",
+            "reason": "lock_or_generated"
+          }
+        ]
+      },
+      "orchestration": {
+        "calls_used": 3,
+        "max_calls": 8,
+        "rounds": [
+          {
+            "round": 1,
+            "coordinator_calls": 1,
+            "agent_ids": ["cache-expert"]
+          },
+          {
+            "round": 2,
+            "coordinator_calls": 1,
+            "agent_ids": ["test-expert"]
+          }
+        ],
+        "agents": [
+          {
+            "id": "cache-expert",
+            "role": "Cache correctness",
+            "focus": "Invalidation and refresh ordering",
+            "rationale": "The main hunk changes cache behavior.",
+            "round": 1,
+            "hunk_ids": ["h0001"],
+            "coverage_fill": false,
+            "status": "completed",
+            "summary": "Found a refresh and invalidation ordering risk.",
+            "error": null
+          },
+          {
+            "id": "test-expert",
+            "role": "Test coverage",
+            "focus": "Regression coverage",
+            "rationale": "The ordering risk needs concurrent test coverage.",
+            "round": 2,
+            "hunk_ids": ["h0002"],
+            "coverage_fill": true,
+            "status": "invalid_references",
+            "summary": "The proposed test citation could not be verified.",
+            "error": "Unknown hunk h9999"
+          }
+        ],
+        "warnings": ["One unverifiable finding was discarded."]
+      },
+      "dimensions": {
+        "readability": 0,
+        "correctness_risk": 0,
+        "test_coverage": 0,
+        "security": 0
+      },
+      "score": null
+    },
+    "activity": [
+      {
+        "run_id": "review-run-42-old",
+        "agent_id": "cache-expert",
+        "role": "Cache correctness",
+        "focus": "Invalidation and refresh ordering",
+        "wave": 1,
+        "hunk_ids": ["h0001"],
+        "status": "completed",
+        "summary": "Found a refresh and invalidation ordering risk.",
+        "result": {},
+        "error": null,
+        "created_at": "2026-01-01T00:00:05Z",
+        "finished_at": "2026-01-01T00:00:30Z"
+      },
+      {
+        "run_id": "review-run-42-old",
+        "agent_id": "test-expert",
+        "role": "Test coverage",
+        "focus": "Regression coverage",
+        "wave": 2,
+        "hunk_ids": ["h0002"],
+        "status": "invalid_references",
+        "summary": "The proposed test citation could not be verified.",
+        "result": {},
+        "error": "Unknown hunk h9999",
+        "created_at": "2026-01-01T00:00:31Z",
+        "finished_at": "2026-01-01T00:01:00Z"
+      }
+    ],
+    "discussion": [
+      {
+        "id": 1,
+        "run_id": "review-run-42-old",
+        "repo": "acme/widgets",
+        "number": 42,
+        "client_id": "request-cache-race",
+        "role": "user",
+        "content": "Explain the cache race",
+        "anchor": {
+          "finding_id": "finding-cache-invalidation",
+          "hunk_id": "h0001"
+        },
+        "status": "complete",
+        "draft": {
+          "request": {
+            "repo": "acme/widgets",
+            "number": 42,
+            "client_id": "request-cache-race",
+            "text": "Explain the cache race",
+            "anchor": {
+              "finding_id": "finding-cache-invalidation",
+              "hunk_id": "h0001"
+            },
+            "retry": false
+          }
+        },
+        "response": null,
+        "error": null,
+        "created_at": "2026-01-01T00:02:00Z",
+        "updated_at": "2026-01-01T00:02:00Z"
+      },
+      {
+        "id": 2,
+        "run_id": "review-run-42-old",
+        "repo": "acme/widgets",
+        "number": 42,
+        "client_id": null,
+        "role": "assistant",
+        "content": "The refresh can overwrite a newer invalidation. Add a regression test around completion ordering.",
+        "anchor": null,
+        "status": "complete",
+        "draft": null,
+        "response": {
+          "turn_id": "turn-1",
+          "status": "partial",
+          "answer": "The refresh can overwrite a newer invalidation. Add a regression test around completion ordering.",
+          "citations": [
+            {
+              "hunk_id": "h0001",
+              "path": "src/cache.rs",
+              "side": "new",
+              "start_line": 11,
+              "end_line": 12,
+              "excerpt": "11 | +refresh();\n12 | +notify_waiters();"
+            }
+          ],
+          "participant_ids": ["cache-expert"],
+          "new_expert_ids": [],
+          "warnings": []
+        },
+        "error": null,
+        "created_at": "2026-01-01T00:02:05Z",
+        "updated_at": "2026-01-01T00:02:05Z"
+      }
+    ],
+    "stale": true,
+    "read_only": true
   },
-  "review_status": "done",
+  "review_status": "partial",
   "review_progress": "",
   "head_sha": "head-current",
   "status": "pending",

@@ -37,6 +37,10 @@ impl ReviewMarkdown {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// 详情面板「评审」tab 的展示数据（从 db.get_review 的 JSON 格式化而来）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReviewProps {
@@ -55,6 +59,20 @@ pub struct ReviewProps {
     pub scoring_version: String,
     #[serde(default)]
     pub legacy_score: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::review::store::ReviewRunSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::review::report::ReviewReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<crate::review::store::ReviewRoleResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discussion: Vec<crate::review::store::ReviewMessage>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -445,6 +463,83 @@ pub fn review_props(review: Option<&Value>, lang: &str) -> ReviewProps {
     review_props_with_error(review, lang).0
 }
 
+pub fn review_props_from_bundle(
+    review: Option<&Value>,
+    bundle: Option<crate::review::store::ReviewBundle>,
+    lang: &str,
+) -> (ReviewProps, Option<ViewError>) {
+    let (mut props, error) = review_props_with_error(review, lang);
+    let Some(bundle) = bundle else {
+        return (props, error);
+    };
+    props.stale = bundle.stale;
+    props.read_only = bundle.read_only;
+    props.activity = bundle.activity;
+    props.discussion = bundle.messages;
+    props.run = bundle.run;
+    props.has |= props.run.is_some();
+    if let Some(report) = bundle.report {
+        props.has = true;
+        props.head_sha = report.head_sha.clone();
+        props.summary = report.summary.clone();
+        props.score = report.score.map(|score| score as f32);
+        props.dimensions = report
+            .dimensions
+            .as_object()
+            .map(|dimensions| {
+                dimensions
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            dim_label(key, lang).to_string(),
+                            value.as_f64().unwrap_or(0.0) as f32,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        props.flagged = report
+            .findings
+            .iter()
+            .flat_map(|finding| {
+                finding
+                    .citations
+                    .iter()
+                    .map(move |citation| format!("{} — {}", citation.path, finding.title))
+            })
+            .collect();
+        if let Some(run) = &props.run {
+            props.reviewed_at = run
+                .finished_at
+                .clone()
+                .unwrap_or_else(|| run.updated_at.clone());
+        }
+        props.report = Some(report);
+    }
+    if let (Some(run), Some(report)) = (&props.run, &props.report) {
+        if run.snapshot_id == report.snapshot_id {
+            props.report_run_id = Some(run.id.clone());
+        } else {
+            props.report_run_id = props
+                .activity
+                .first()
+                .map(|activity| activity.run_id.clone());
+        }
+    }
+    (props, error)
+}
+
+pub fn review_props_from_projection(
+    review: Option<&Value>,
+    projection: crate::review::store::ReviewProjection,
+    lang: &str,
+) -> (ReviewProps, Option<ViewError>) {
+    let report_run_id = projection.report_run_id;
+    let (mut props, error) = review_props_from_bundle(review, Some(projection.bundle), lang);
+    props.report_run_id = report_run_id;
+    (props, error)
+}
+
 pub fn review_props_with_error(
     review: Option<&Value>,
     lang: &str,
@@ -514,6 +609,7 @@ pub fn review_props_with_error(
             head_sha: rv["head_sha"].as_str().unwrap_or("").to_string(),
             scoring_version,
             legacy_score,
+            ..ReviewProps::default()
         },
         error,
     )

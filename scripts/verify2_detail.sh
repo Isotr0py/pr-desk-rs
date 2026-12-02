@@ -38,7 +38,10 @@ cmd "focusdetail"
 assert "恢复覆盖视图" "d['detail_focused']==False"
 
 cmd "tab 1"; sleep 1
-assert "普通预审阅 tab" "d['panel_tab']==1"
+assert "动态多 Agent 评审 tab" "d['panel_tab']==1"
+assert "评审 run/activity/discussion 调试契约" "'panel_review_run_phase' in d and 'panel_review_activity' in d and 'panel_review_discussion' in d"
+cmd "reviewinput 验证核心改动、finding 和测试覆盖"
+assert "自然语言草稿进入当前 PR/run/head 隔离槽位" "d['panel_review_draft'][0]>0 and d['panel_review_draft'][3]>=1"
 shot "detail-review-tab"
 cmd "tab 2"; sleep 2
 assert "会话 tab" "d['panel_tab']==2"
@@ -61,11 +64,19 @@ shot "detail-files-tab"
 
 cmd "copyreview"
 assert "Copy review 保留且无评审时不崩" "d['panel_open']==True"
-cmd "review"
-wait_state "d['panel_review_status'] in ['running','failed','done']" || true
-assert "未配置/重复/槽满不会卡在 queued" "d['panel_review_status'] in ['running','failed','done']"
+cmd "tab 1"
+if state | python -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('panel_review_run_status') is None and d.get('panel_review_status') not in ['queued','running'] else 1)"; then
+  cmd "reviewsend"
+  wait_state "d['panel_review_status'] in ['running','failed','done','partial']" || true
+  assert "无 run 时自然语言要求通过 ReviewInteraction 发起且不会卡在 queued" "d['panel_review_status'] in ['running','failed','done','partial']"
+else
+  cmd "review"
+  wait_state "d['panel_review_status'] in ['running','failed','done','partial']" || true
+  assert "RunReview 仅作辅助且未配置/重复/槽满不会卡在 queued" "d['panel_review_status'] in ['running','failed','done','partial']"
+fi
 SM=$(state | python -c "import json,sys; print(json.load(sys.stdin)['status_msg'])")
 echo "  [status] $SM"
+shot "detail-review-activity-and-discussion"
 
 cmd "tab 4"
 pmkey ESC

@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { makeDetail } from '../test/fixtures';
+import { makeDetail, makeRichReview } from '../test/fixtures';
 import type { DetailTab, PrDetail } from '../types';
 import { DetailPanel } from './DetailPanel';
 import { failedView } from '../state/viewState';
@@ -14,6 +14,8 @@ function detailPanel(detail: PrDetail, activeTab: DetailTab = 'overview', focuse
     language={language}
     theme="dark"
     pending={new Set()}
+    reviewDraft={{ text: '', anchor: {} }}
+    reviewError={null}
     status="pending"
     focused={focused}
     onToggleFocus={onToggleFocus}
@@ -22,6 +24,9 @@ function detailPanel(detail: PrDetail, activeTab: DetailTab = 'overview', focuse
     onPatch={vi.fn()}
     onRefresh={vi.fn()}
     onReview={vi.fn()}
+    onReviewDraftChange={vi.fn()}
+    onReviewInteraction={vi.fn().mockResolvedValue(true)}
+    onRetryReviewInteraction={vi.fn().mockResolvedValue(true)}
   />;
 }
 
@@ -167,6 +172,15 @@ describe('DetailPanel runtime semantics', () => {
     renderDetail(makeDetail({ review_status: 'running', review_progress: 'Checking' }), 'review');
     expect(screen.getByRole('button', { name: 'Review running…' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Start review' })).not.toBeInTheDocument();
+  });
+
+  it('blocks rerun and discussion when outer running is newer than a completed run', () => {
+    const previous = makeRichReview({ stale: false, read_only: false });
+    const review = { ...previous, run: { ...previous.run!, status: 'complete', phase: 'complete' } };
+    renderDetail(makeDetail({ review, review_status: 'running', review_progress: 'Replacement review', head_sha: 'head-old' }), 'review');
+
+    expect(screen.getByRole('button', { name: 'Review running…' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Agents are working…' })).toBeDisabled();
   });
 
   it('uses raw_time for conversation timestamps', () => {

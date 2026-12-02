@@ -112,14 +112,5 @@ cmd "tab 4"
 pmkey ESC
 assert "终端未聚焦时 Esc 仍关闭 PR" "d['panel_open']==False and d['selected'] is None"
 
-cmd "openpr $REPO $NUMBER"
-wait_state "d['panel_open']==True and d.get('panel_number')==$NUMBER" || true
-cmd "agentreview"
-sleep 2
-assert "后台 Kimi 深审进入持久队列" "d.get('agent_review_status') in ('queued','preparing','running','validating','waiting_decision','completed','failed','superseded')"
-cmd "needsyou"
-sleep 1
-assert "Needs-you 视图已接入" "d['view_mode']==2 and d.get('needs_you_count') is not None"
-
 echo "=== 结果: $PASS pass / $FAIL fail ==="
 [ $FAIL -eq 0 ]

@@ -1,4 +1,5 @@
-import type { Bootstrap, InboxPage, PrDetail, PrRow } from '../types';
+import type { Bootstrap, InboxPage, PrDetail, PrRow, Review } from '../types';
+import sharedDetailFixture from './fixtures/workbench-detail.json';
 
 export function makeRow(overrides: Partial<PrRow> = {}): PrRow {
   return {
@@ -55,6 +56,11 @@ export function makeDetail(overrides: Partial<PrDetail> = {}): PrDetail {
     has_diff: false,
     ...overrides,
   };
+}
+
+export function makeRichReview(overrides: Partial<Review> = {}): Review {
+  const review = structuredClone(sharedDetailFixture.review) as Review;
+  return { report_run_id: review.run?.id ?? null, ...review, ...overrides };
 }
 
 export function makeBootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
