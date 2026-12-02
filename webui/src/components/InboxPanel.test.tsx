@@ -32,7 +32,7 @@ describe('InboxPanel', () => {
     expect(onAddReview).toHaveBeenCalledWith(notification);
     expect(onRead).toHaveBeenCalledWith(notification);
     expect(onRefresh).toHaveBeenCalledWith({ all: false });
-    expect(screen.getByRole('link', { name: notification.title })).toHaveAttribute('href', notification.url);
+    expect(screen.getByRole('link', { name: `Open ${notification.title} on GitHub` })).toHaveAttribute('href', notification.url);
   });
 
   it('requests All and Unread modes from the server without redundant calls', async () => {
@@ -68,6 +68,8 @@ describe('InboxPanel', () => {
     await user.click(screen.getByRole('button', { name: 'Unread 1' }));
     expect(screen.queryByText('Already read')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Mark all read' }));
+    expect(onReadAll).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Confirm mark all read?' }));
     expect(onReadAll).toHaveBeenCalledTimes(1);
   });
 

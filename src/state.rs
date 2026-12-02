@@ -39,10 +39,19 @@ pub struct AutoReviewJob {
 }
 
 pub enum Cmd {
+    Scoped {
+        scope: MutationScope,
+        command: Box<Cmd>,
+    },
     RefreshGithub,
     Sync,
     SyncAssigned,
     FetchDiff {
+        repo: String,
+        number: i64,
+    },
+    FetchDiffScoped {
+        request_id: u64,
         repo: String,
         number: i64,
     },
@@ -61,6 +70,13 @@ pub enum Cmd {
         number: i64,
         kind: String,
     }, // Inbox 预览面板：拉会话/Files/Diff
+    FetchNotifDetailScoped {
+        thread_id: String,
+        request_id: u64,
+        repo: String,
+        number: i64,
+        kind: String,
+    },
     // 详情面板装配（原 UI 线程 open_drawer）：DB 读写 + diff 解析全在 worker，
     // UI 线程只把 Msg::Panel/DiffParsed 落地。refetch=false 用于 ReopenPanel（防 FetchPrMeta 死循环）
     OpenDrawer {
@@ -177,6 +193,18 @@ pub fn lang_of(app: &Arc<Mutex<App>>) -> String {
     app.lock_recover().cfg.language.clone()
 }
 
+#[derive(Clone, Debug)]
+pub struct ReviewSettlement {
+    pub profile: String,
+    pub generation: u64,
+    pub repo: String,
+    pub number: i64,
+    pub head_sha: Option<String>,
+    pub success: bool,
+    pub code: &'static str,
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub enum Msg {
     Status(String),
@@ -201,6 +229,7 @@ pub enum Msg {
         number: i64,
         err: String,
     },
+    ReviewSettled(ReviewSettlement),
     AgentReviewUpdated {
         profile: String,
         repo: String,
@@ -223,6 +252,42 @@ pub enum Msg {
         head_sha: String,
         files: Vec<DiffFileData>,
     },
+    DiffParsedScoped {
+        profile: String,
+        generation: u64,
+        request_id: u64,
+        repo: String,
+        number: i64,
+        head_sha: String,
+        files: Vec<DiffFileData>,
+    },
+    PanelFailed {
+        profile: String,
+        generation: u64,
+        repo: String,
+        number: i64,
+        code: &'static str,
+        error: String,
+    },
+    DiffFailed {
+        profile: String,
+        generation: u64,
+        repo: String,
+        number: i64,
+        head_sha: String,
+        code: &'static str,
+        error: String,
+    },
+    DiffFailedScoped {
+        profile: String,
+        generation: u64,
+        request_id: u64,
+        repo: String,
+        number: i64,
+        head_sha: String,
+        code: &'static str,
+        error: String,
+    },
     InboxRows(Vec<Value>),
     // Inbox 预览面板：会话条目已在 worker 完成 markdown 解析。携带身份：
     // apply 前与 app.inbox_detail 比对，快速连点两条通知时旧结果丢弃
@@ -237,6 +302,12 @@ pub enum Msg {
         repo: String,
         number: i64,
         err: String,
+    },
+    NotifDetailScoped {
+        profile: String,
+        thread_id: String,
+        request_id: u64,
+        data: NotificationPreviewData,
     },
     RefreshDone(usize),
     SyncFinished,
@@ -279,18 +350,14 @@ pub enum Msg {
     TestCmd(String),
 }
 
-/// 会话条目展示数据（markdown 由 UI 侧 egui_commonmark 渲染；text 是原文）。
-#[derive(Clone)]
-pub struct PlainConvoEntry {
-    pub kind: String,
-    pub author: String,
-    pub time: String,
-    pub text: String,
-}
-
 pub use pr_desk_rs::review_view::{
     ImportanceFactorProps, ImportanceProps, ReviewProps, build_review_markdown, dim_label,
-    importance_props, review_props,
+    importance_props, importance_props_with_error, review_props, review_props_with_error,
+};
+pub use pr_desk_rs::workbench::{
+    AgentDecisionRow, AgentFindingRow, AgentReviewProps, MutationScope, MutationScopeMismatch,
+    NotificationDiffFile, NotificationDiffLine, NotificationPreviewData, PlainConvoEntry,
+    PrDetailData as PanelData, PrDetailErrors, ViewError,
 };
 
 /// diff 文件的结构化解析结果（纯 Rust 数据可跨线程）。
@@ -303,48 +370,26 @@ pub struct DiffFileData {
     pub expanded: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct AgentFindingRow {
-    pub id: i64,
-    pub fingerprint: String,
-    pub severity: String,
-    pub category: String,
-    pub location: String,
-    pub title: String,
-    pub evidence: String,
-    pub suggestion: String,
-    pub status: String,
-    pub human_status: String,
-    pub resolution_note: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct AgentDecisionRow {
-    pub id: i64,
-    pub run_id: i64,
-    pub kind: String,
-    pub title: String,
-    pub context: String,
-    pub options: Vec<(String, String)>,
-    pub status: String,
-    pub result: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct AgentReviewProps {
-    pub has: bool,
-    pub run_id: i64,
-    pub session_id: String,
-    pub status: String,
-    pub requested_head_sha: String,
-    pub reviewed_head_sha: String,
-    pub verdict: String,
-    pub summary: String,
-    pub validation: String,
-    pub error: String,
-    pub stale: bool,
-    pub findings: Vec<AgentFindingRow>,
-    pub decisions: Vec<AgentDecisionRow>,
+pub fn notification_diff_file(file: DiffFileData) -> NotificationDiffFile {
+    NotificationDiffFile {
+        path: file.path,
+        lines: file
+            .lines
+            .into_iter()
+            .map(|(kind, text, number)| NotificationDiffLine {
+                kind: match kind {
+                    diffview::LineKind::Add => "add",
+                    diffview::LineKind::Del => "del",
+                    diffview::LineKind::Hunk => "hunk",
+                    diffview::LineKind::Meta => "meta",
+                    diffview::LineKind::Ctx => "ctx",
+                }
+                .into(),
+                text,
+                number,
+            })
+            .collect(),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -436,9 +481,7 @@ pub fn agent_review_props(
         summary: review["summary"].as_str().unwrap_or("").into(),
         validation: review["validation"].as_str().unwrap_or("").into(),
         error: review["error"].as_str().unwrap_or("").into(),
-        stale: !reviewed_head.is_empty()
-            && !current_head.is_empty()
-            && reviewed_head != current_head,
+        stale: pr_desk_rs::workbench::head_is_stale(current_head, &reviewed_head),
         findings: findings.iter().map(agent_finding_row).collect(),
         decisions: decisions
             .iter()
@@ -446,31 +489,6 @@ pub fn agent_review_props(
             .map(agent_decision_row)
             .collect(),
     }
-}
-
-/// 详情面板一次装配的全部数据（Msg::Panel 负载）。
-#[derive(Clone)]
-pub struct PanelData {
-    pub repo: String,
-    pub number: i64,
-    pub title: String,
-    pub author: String,
-    pub state: String,
-    pub ci: String,
-    pub updated: String,
-    pub priority: i32,
-    pub pinned: bool,
-    pub on_board: bool,
-    pub convo: Vec<PlainConvoEntry>,
-    pub checks_json: String,
-    pub files_json: String,
-    pub importance: ImportanceProps,
-    pub review: ReviewProps,
-    pub agent_review: AgentReviewProps,
-    // 评审三态："" = 无活动；"running" / "failed" / "done"
-    pub review_status: String,
-    pub review_progress: String,
-    pub head_sha: String,
 }
 
 // ── 预评审并发槽 ──
@@ -674,20 +692,6 @@ pub fn find_row(a: &App, repo: &str, number: i64) -> Option<usize> {
     a.rows
         .iter()
         .position(|r| r["repo"].as_str() == Some(repo) && r["number"].as_i64() == Some(number))
-}
-
-/// 详情面板当前是否正打开指定 PR（评审进度/结果只刷对应面板）。
-/// 选中态存身份（repo, number），刷新后行序变化/行被移除都不影响匹配。
-pub fn panel_matches(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> bool {
-    let a = app.lock_recover();
-    a.selected
-        .as_ref()
-        .map(|(r, n)| r == repo && *n == number)
-        .unwrap_or(false)
-}
-
-pub fn head_matches(current: Option<&str>, expected: &str) -> bool {
-    !expected.is_empty() && current == Some(expected)
 }
 
 /// 当前过滤词 + 高分快筛下可见行的原始下标。
@@ -976,59 +980,91 @@ pub fn derive_review_decision(reviews: &[Value]) -> Option<&'static str> {
         .then_some("commented")
 }
 
-/// extras_detail / recent_commits → (会话条目 JSON, Checks JSON)。
-pub fn drawer_extras_json(r: &Value) -> (String, String) {
+pub fn drawer_extras_json_with_errors(
+    r: &Value,
+) -> (String, String, Option<ViewError>, Option<ViewError>) {
     let mut convo: Vec<Value> = Vec::new();
     let mut checks: Vec<Value> = Vec::new();
+    let mut conversation_error = None;
+    let mut checks_error = None;
     if let Some(detail_str) = r["extras_detail"].as_str() {
-        if let Ok(detail) = serde_json::from_str::<Value>(detail_str) {
-            if let Some(rvs) = detail["reviews"].as_array() {
-                for rv in rvs {
-                    convo.push(serde_json::json!({
-                        "kind": "review",
-                        "author": rv["author"].as_str().unwrap_or(""),
-                        "time": rv["submitted_at"].as_str().unwrap_or(""),
-                        "text": rv["body"].as_str().unwrap_or(""),
-                    }));
+        match serde_json::from_str::<Value>(detail_str) {
+            Ok(detail) => {
+                if detail["reviews"].is_null() {
+                } else if let Some(rvs) = detail["reviews"].as_array() {
+                    for rv in rvs {
+                        convo.push(serde_json::json!({
+                            "kind": "review",
+                            "author": rv["author"].as_str().unwrap_or(""),
+                            "time": rv["submitted_at"].as_str().unwrap_or(""),
+                            "text": rv["body"].as_str().unwrap_or(""),
+                        }));
+                    }
+                } else {
+                    conversation_error = Some(ViewError::new(
+                        "invalid_extras_reviews",
+                        "reviews must be a JSON array",
+                    ));
+                }
+                if detail["check_runs"].is_null() {
+                } else if let Some(runs) = detail["check_runs"].as_array() {
+                    for c in runs {
+                        let mut check = c.clone();
+                        let state = pr_desk_rs::github::CheckState::from_check_run(
+                            c["status"].as_str(),
+                            c["conclusion"].as_str(),
+                        );
+                        check["name"] = serde_json::json!(c["name"].as_str().unwrap_or(""));
+                        check["normalized"] = serde_json::json!(state.as_str());
+                        checks.push(check);
+                    }
+                } else {
+                    checks_error = Some(ViewError::new(
+                        "invalid_extras_check_runs",
+                        "check_runs must be a JSON array",
+                    ));
+                }
+                if detail["commits"].is_null() {
+                } else if let Some(cs) = detail["commits"].as_array() {
+                    for c in cs {
+                        convo.push(serde_json::json!({
+                            "kind": "commit",
+                            "author": c["author"].as_str().unwrap_or(""),
+                            "time": c["date"].as_str().unwrap_or(""),
+                            "text": c["title"].as_str().unwrap_or(""),
+                        }));
+                    }
+                } else if conversation_error.is_none() {
+                    conversation_error = Some(ViewError::new(
+                        "invalid_extras_commits",
+                        "commits must be a JSON array",
+                    ));
                 }
             }
-            if let Some(runs) = detail["check_runs"].as_array() {
-                for c in runs {
-                    let state = pr_desk_rs::github::CheckState::from_check_run(
-                        c["status"].as_str(),
-                        c["conclusion"].as_str(),
-                    );
-                    checks.push(serde_json::json!({
-                        "name": c["name"].as_str().unwrap_or(""),
-                        "conclusion": state.as_str(),
-                    }));
-                }
-            }
-            if let Some(cs) = detail["commits"].as_array() {
-                for c in cs {
-                    convo.push(serde_json::json!({
-                        "kind": "commit",
-                        "author": c["author"].as_str().unwrap_or(""),
-                        "time": c["date"].as_str().unwrap_or(""),
-                        "text": c["title"].as_str().unwrap_or(""),
-                    }));
-                }
+            Err(error) => {
+                conversation_error = Some(ViewError::new("invalid_extras_json", error.to_string()));
+                checks_error = Some(ViewError::new("invalid_extras_json", error.to_string()));
             }
         }
     }
-    // 无 extras_detail 时退回 recent_commits 标题列表
     if convo.is_empty() {
         if let Some(rc) = r["recent_commits"].as_str() {
-            if let Ok(cs) = serde_json::from_str::<Vec<String>>(rc) {
-                for c in cs {
-                    convo.push(
-                        serde_json::json!({"kind": "commit", "author": "", "time": "", "text": c}),
-                    );
+            match serde_json::from_str::<Vec<String>>(rc) {
+                Ok(cs) => {
+                    for c in cs {
+                        convo.push(
+                            serde_json::json!({"kind": "commit", "author": "", "time": "", "text": c}),
+                        );
+                    }
                 }
+                Err(error) if conversation_error.is_none() => {
+                    conversation_error =
+                        Some(ViewError::new("invalid_recent_commits", error.to_string()));
+                }
+                Err(_) => {}
             }
         }
     }
-    // 时间线按时间升序（空时间排最后）
     convo.sort_by(|a, b| {
         let ta = a["time"].as_str().unwrap_or("~");
         let tb = b["time"].as_str().unwrap_or("~");
@@ -1037,6 +1073,8 @@ pub fn drawer_extras_json(r: &Value) -> (String, String) {
     (
         serde_json::to_string(&convo).unwrap_or_else(|_| "[]".into()),
         serde_json::to_string(&checks).unwrap_or_else(|_| "[]".into()),
+        conversation_error,
+        checks_error,
     )
 }
 
@@ -1078,6 +1116,7 @@ pub fn plain_convo_entries(entries: &[Value]) -> Vec<PlainConvoEntry> {
             kind: e["kind"].as_str().unwrap_or("comment").to_string(),
             author: e["author"].as_str().unwrap_or("").to_string(),
             time: rel_time(e["time"].as_str().unwrap_or("")),
+            timestamp: e["time"].as_str().unwrap_or("").to_string(),
             text: e["text"].as_str().unwrap_or("").to_string(),
         })
         .collect()
@@ -1297,19 +1336,6 @@ mod tests {
     }
 
     #[test]
-    fn panel_matches_identity_surviving_row_removal() {
-        let app = test_app(vec![serde_json::json!({"repo": "o/r", "number": 1})]);
-        app.lock_recover().selected = Some(("o/r".into(), 1));
-        assert!(panel_matches(&app, "o/r", 1));
-        assert!(!panel_matches(&app, "o/r", 2));
-        assert!(!panel_matches(&app, "x/y", 1));
-        app.lock_recover().rows = Vec::new();
-        assert!(panel_matches(&app, "o/r", 1));
-        app.lock_recover().selected = None;
-        assert!(!panel_matches(&app, "o/r", 1));
-    }
-
-    #[test]
     fn recompute_flat_groups_and_trims_selection() {
         let app = test_app(vec![
             serde_json::json!({"repo": "o/r", "number": 1, "status": "pending"}),
@@ -1368,12 +1394,18 @@ mod tests {
             }))
             .unwrap()
         });
-        let (convo, checks) = drawer_extras_json(&row);
+        let (convo, checks, conversation_error, checks_error) =
+            drawer_extras_json_with_errors(&row);
+        assert!(conversation_error.is_none());
+        assert!(checks_error.is_none());
         let convo: Vec<Value> = serde_json::from_str(&convo).unwrap();
         assert_eq!(convo[0]["text"].as_str().unwrap().chars().count(), 2500);
         let checks: Vec<Value> = serde_json::from_str(&checks).unwrap();
-        assert_eq!(checks[0]["conclusion"], "success");
-        assert_eq!(checks[1]["conclusion"], "pending");
+        assert_eq!(checks[0]["status"], "completed");
+        assert_eq!(checks[0]["conclusion"], "neutral");
+        assert_eq!(checks[0]["normalized"], "success");
+        assert_eq!(checks[1]["conclusion"], "stale");
+        assert_eq!(checks[1]["normalized"], "pending");
     }
 
     fn review(state: &str, time: &str) -> Value {
@@ -1427,10 +1459,10 @@ mod tests {
             serde_json::json!({"score": null, "status": "pending"}),
         ];
         assert_eq!(filtered_view(&rows, "", 99.0), vec![1]);
-        assert!(head_matches(Some("h2"), "h2"));
-        assert!(!head_matches(Some("h2"), "h1"));
-        assert!(!head_matches(None, "h1"));
-        assert!(!head_matches(Some(""), ""));
+        assert!(pr_desk_rs::workbench::head_is_current("h2", "h2"));
+        assert!(!pr_desk_rs::workbench::head_is_current("h2", "h1"));
+        assert!(!pr_desk_rs::workbench::head_is_current("", "h1"));
+        assert!(!pr_desk_rs::workbench::head_is_current("", ""));
     }
 
     #[test]

@@ -33,7 +33,9 @@ interface TopBarProps {
 
 export function TopBar(props: TopBarProps) {
   const { bootstrap, view, unread, pending, connection, theme } = props;
-  const running = bootstrap.gh_refreshing || bootstrap.sync_inflight || bootstrap.assigned_sync_inflight;
+  const refreshing = pending.has('refresh') || bootstrap.gh_refreshing;
+  const syncing = pending.has('sync') || bootstrap.sync_inflight;
+  const assignedSyncing = pending.has('sync-assigned') || bootstrap.assigned_sync_inflight;
   return (
     <header className="topbar">
       <div className="topbar__brand"><Brand /></div>
@@ -48,27 +50,27 @@ export function TopBar(props: TopBarProps) {
         </button>
       </nav>
       <div className="topbar__actions">
-        <span className={`connection-pill connection-pill--${connection}`} title={`Live updates: ${connection}`}>
+        <span className={`connection-pill connection-pill--${connection}`} title={`Live updates: ${connection}`} role="status">
           <span className="status-dot" /> <span className="connection-label">{connection === 'connected' ? 'Live' : connection}</span>
         </span>
         <div className="sync-actions" aria-label="Synchronization">
-          <button className="icon-button" title="Refresh pull request data" aria-label="Refresh pull request data" onClick={() => props.onOperation('refresh')} disabled={pending.has('refresh')}>
-            <RefreshCw size={16} className={pending.has('refresh') || running ? 'spin' : ''} />
+          <button className="icon-button" title="Refresh pull request data" aria-label="Refresh pull request data" onClick={() => props.onOperation('refresh')} disabled={refreshing}>
+            <RefreshCw size={16} className={refreshing ? 'spin' : ''} />
           </button>
-          <button className="button button--subtle sync-button" onClick={() => props.onOperation('sync')} disabled={!bootstrap.sync_enabled || pending.has('sync')} title={bootstrap.sync_enabled ? 'Sync configured repositories' : 'Repository sync is disabled'}>
-            <Download size={15} /> Sync
+          <button className="button button--subtle sync-button" onClick={() => props.onOperation('sync')} disabled={!bootstrap.sync_enabled || syncing} title={bootstrap.sync_enabled ? 'Sync configured repositories' : 'Repository sync is disabled'}>
+            <Download size={15} className={syncing ? 'spin' : ''} /> {syncing ? 'Syncing…' : 'Sync'}
           </button>
-          <button className="icon-button assigned-sync" title="Sync assigned pull requests" aria-label="Sync assigned pull requests" onClick={() => props.onOperation('sync-assigned')} disabled={pending.has('sync-assigned')}>
-            <UsersRound size={16} />
+          <button className="icon-button assigned-sync" title="Sync assigned pull requests" aria-label="Sync assigned pull requests" onClick={() => props.onOperation('sync-assigned')} disabled={assignedSyncing}>
+            <UsersRound size={16} className={assignedSyncing ? 'spin' : ''} />
           </button>
         </div>
-        <button className="button button--primary import-button" onClick={props.onImport}><Plus size={16} /> Import PR</button>
+        <button className="button button--primary import-button" aria-label="Import PR" onClick={props.onImport}><Plus size={16} /> Import PR</button>
         <div className="topbar__secondary">
           {bootstrap.rate_limit !== null && <span className="rate-limit" title="GitHub API requests remaining"><Github size={14} /> {bootstrap.rate_limit.toLocaleString()}</span>}
           <label className="profile-picker" title="Active server profile">
             <span className="sr-only">Active profile</span>
             <select value={bootstrap.active_profile} onChange={(event) => props.onProfile(event.target.value)} disabled={pending.has('profile')}>
-              {bootstrap.profiles.map((profile) => <option key={profile} value={profile}>{profile}</option>)}
+              {bootstrap.profiles.map((profile) => <option key={profile} value={profile}>{profile === 'local' ? 'Local' : profile}</option>)}
             </select>
             <ChevronDown size={13} aria-hidden="true" />
           </label>

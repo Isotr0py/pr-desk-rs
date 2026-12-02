@@ -45,9 +45,9 @@ describe('groupImportanceFactors', () => {
     expect(groups.map((group) => group.group)).toEqual(IMPORTANCE_GROUPS);
 
     const howBad = groups[0];
-    expect(howBad).toMatchObject({ label: 'Severity', points: 30, max_points: 40, colorGroup: 'how_bad' });
+    expect(howBad).toMatchObject({ label: 'How bad', points: 30, max_points: 40, colorGroup: 'how_bad' });
     expect(howBad.factors.map((factor) => factor.evidence)).toEqual(['First evidence', 'Second evidence']);
-    expect(groups.find((group) => group.group === 'release')?.label).toBe('release_key');
+    expect(groups.find((group) => group.group === 'release')?.label).toBe('Release');
     expect(groups.find((group) => group.group === 'community')?.label).toBe('Community');
     expect(groups.find((group) => group.group === 'evidence')?.label).toBe('Evidence');
   });
@@ -107,9 +107,9 @@ describe('ImportanceOverview', () => {
     expect(scoreValue).toHaveClass('score-value--medium');
     expect(scoreValue).toHaveTextContent('7.3/10');
     expect(container.querySelector('.score-ring')).not.toBeInTheDocument();
-    expect(screen.getByText('Review importance')).toBeInTheDocument();
+    expect(screen.getByText('Importance')).toBeInTheDocument();
     expect(screen.getByText('2 factors')).toBeInTheDocument();
-    expect(screen.getByText('rules · v2')).toBeInTheDocument();
+    expect(screen.getByText('Rules-based scoring · v2')).toBeInTheDocument();
 
     expect(container.querySelectorAll('.factor')).toHaveLength(1);
     expect(container.querySelector('.factor__top span')).toHaveTextContent('+2.0 / 5.0');
@@ -117,11 +117,11 @@ describe('ImportanceOverview', () => {
     expect(screen.getByText('First group evidence')).toBeInTheDocument();
     expect(screen.getByText('Second group evidence')).toBeInTheDocument();
 
-    const segment = screen.getByRole('img', { name: 'Severity: +2.0' });
+    const segment = screen.getByRole('img', { name: 'How bad: +2.0' });
     expect(segment).toHaveClass('importance-segment', 'importance-segment--how_bad');
-    expect(segment).toHaveAttribute('title', 'Severity: +2.0');
+    expect(segment).toHaveAttribute('title', 'Rule evidence\nSecond group evidence');
     expect(segment).toHaveStyle({ width: '20%' });
-    expect(container.querySelector('.importance-summary__legend')).toHaveTextContent('Severity +2.0');
+    expect(container.querySelector('.importance-summary__legend')).toHaveTextContent('How bad +2.0');
     expect(container.querySelector('.importance-summary__legend')).toHaveTextContent('= 7.3');
   });
 
@@ -174,8 +174,9 @@ describe('ImportanceOverview', () => {
 
     rerender(<ImportanceOverview importance={undefined} />);
     expect(container.querySelector('.score-value')).toHaveTextContent('—/10');
-    expect(container.querySelector('.score-value')).toHaveClass('score-value--poor');
-    expect(screen.getByText('Rules-based scoring · current')).toBeInTheDocument();
+    expect(container.querySelector('.score-value')).toHaveClass('score-value--missing');
+    expect(screen.getByText('Importance scoring is pending')).toBeInTheDocument();
+    expect(screen.getByText('Factors will appear when importance scoring completes.')).toBeInTheDocument();
     expect(container.querySelector('.importance-summary__legend')).toBeEmptyDOMElement();
   });
 });

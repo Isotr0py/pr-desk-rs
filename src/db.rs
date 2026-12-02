@@ -1146,6 +1146,7 @@ impl Db {
                 "additions": r.get::<_, Option<i64>>(7)?,
                 "deletions": r.get::<_, Option<i64>>(8)?,
                 "comments": comments,
+                "comments_raw": r.get::<_, Option<String>>(9)?,
                 "scoring_version": r.get::<_, String>(10)?,
                 "input_hash": r.get::<_, Option<String>>(11)?,
                 "head_sha": r.get::<_, String>(12)?,
@@ -4400,6 +4401,7 @@ mod tests {
         db.upsert_review(&bad).unwrap();
         let r = db.get_review("o/r", 4).unwrap().unwrap();
         assert!(r["comments"].is_null());
+        assert_eq!(r["comments_raw"], "自由文本评论");
 
         // 未评审过的 PR → None
         assert!(db.get_review("o/r", 99).unwrap().is_none());

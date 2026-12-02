@@ -12,7 +12,7 @@ describe('PrTable metrics', () => {
     render(<PrTable groups={[{ key: 'repo', label: 'acme/orbit', rows }]} selected={null} checked={new Set()} loading={false} onSelect={vi.fn()} onCheck={vi.fn()} onCheckGroup={vi.fn()} onPin={vi.fn()} />);
 
     expect(screen.getByRole('columnheader', { name: 'Imp' })).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Rev' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Quality' })).toBeInTheDocument();
 
     const metricsRow = screen.getByRole('row', { name: 'acme/orbit #1: Metrics' });
     expect(within(metricsRow).getByText('Metrics')).toHaveClass('pr-title--two-line');
@@ -21,13 +21,13 @@ describe('PrTable metrics', () => {
     expect(repository).toHaveClass('pr-repo');
     const organizationAvatar = repository.querySelector('.avatar');
     expect(organizationAvatar).toHaveClass('avatar--org', 'avatar--sm');
-    expect(organizationAvatar).toHaveAttribute('src', 'https://github.com/acme.png?size=128');
+    expect(organizationAvatar).toHaveAttribute('src', '/api/v1/avatars/org/acme');
 
     const author = within(metricsRow).getByText('by octocat');
     expect(author).toHaveClass('pr-author');
     const authorAvatar = author.querySelector('.avatar');
     expect(authorAvatar).toHaveClass('avatar--user', 'avatar--sm');
-    expect(authorAvatar).toHaveAttribute('src', 'https://github.com/octocat.png?size=128');
+    expect(authorAvatar).toHaveAttribute('src', '/api/v1/avatars/user/octocat');
 
     expect(within(metricsRow).getByTitle('Importance score')).toHaveTextContent('6.8');
     expect(within(metricsRow).getByTitle('Importance score')).toHaveClass('score--low');

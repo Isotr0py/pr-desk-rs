@@ -13,10 +13,12 @@ mod system_fonts;
 mod theme;
 #[cfg(windows)]
 mod tray;
-mod ui_agent;
+mod ui_components;
 mod ui_detail;
+mod ui_detail_model;
 mod ui_inbox;
 mod ui_list;
+mod ui_list_model;
 mod ui_settings;
 mod web;
 mod worker;
@@ -120,13 +122,26 @@ fn notification_id(n: &serde_json::Value) -> Option<&str> {
     n["id"].as_str().filter(|id| !id.is_empty())
 }
 
-fn page_rows_for(view_mode: usize, viewport_height: f32) -> i64 {
-    let row_height = if view_mode == 0 { 24.0 } else { 30.0 };
+fn page_rows_for_layout(view_mode: usize, viewport_height: f32, viewport_width: f32) -> i64 {
+    let row_height = if view_mode == 0 {
+        ui_list_model::list_layout(viewport_width).row_height
+    } else {
+        30.0
+    };
     ((viewport_height - 140.0) / row_height).floor().max(1.0) as i64
+}
+
+#[cfg(test)]
+fn page_rows_for(view_mode: usize, viewport_height: f32) -> i64 {
+    page_rows_for_layout(view_mode, viewport_height, 1280.0)
 }
 
 fn action_enabled(view_mode: usize, action: Action) -> bool {
     view_mode == 0 || !matches!(action, Action::TogglePinned | Action::SetPriority(_))
+}
+
+fn detail_blocks_list_actions(view_mode: usize, detail_open: bool) -> bool {
+    view_mode == 0 && detail_open
 }
 
 fn poll_interval_for(value: u64) -> Duration {
@@ -172,6 +187,245 @@ fn notification_preview(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PanelRequest {
+    profile: String,
+    generation: u64,
+    repo: String,
+    number: i64,
+}
+
+impl PanelRequest {
+    fn new(app: &Arc<Mutex<App>>, repo: String, number: i64) -> Self {
+        let a = app.lock_recover();
+        Self {
+            profile: a.cfg.active_profile.clone(),
+            generation: a.profile_generation,
+            repo,
+            number,
+        }
+    }
+
+    fn key(&self) -> (String, i64) {
+        (self.repo.clone(), self.number)
+    }
+
+    fn allows(
+        &self,
+        selected: &Option<(String, i64)>,
+        current_profile: &str,
+        current_generation: u64,
+        repo: &str,
+        number: i64,
+    ) -> bool {
+        self.repo == repo
+            && self.number == number
+            && selected.as_ref() == Some(&self.key())
+            && self.profile == current_profile
+            && self.generation == current_generation
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffRequest {
+    profile: String,
+    generation: u64,
+    request_id: u64,
+    repo: String,
+    number: i64,
+    head_sha: String,
+}
+
+impl DiffRequest {
+    fn new(
+        app: &Arc<Mutex<App>>,
+        request_id: u64,
+        repo: String,
+        number: i64,
+        head_sha: String,
+    ) -> Self {
+        let a = app.lock_recover();
+        Self {
+            profile: a.cfg.active_profile.clone(),
+            generation: a.profile_generation,
+            request_id,
+            repo,
+            number,
+            head_sha,
+        }
+    }
+
+    fn accepts(
+        &self,
+        profile: &str,
+        generation: u64,
+        request_id: u64,
+        repo: &str,
+        number: i64,
+        result_head: &str,
+        current_profile: &str,
+        current_generation: u64,
+        current_head: &str,
+        failure: bool,
+    ) -> bool {
+        let head_matches = if failure && result_head.is_empty() {
+            self.head_sha == current_head
+        } else {
+            self.head_sha == result_head && self.head_sha == current_head
+        };
+        self.profile == profile
+            && self.generation == generation
+            && self.request_id == request_id
+            && self.repo == repo
+            && self.number == number
+            && self.profile == current_profile
+            && self.generation == current_generation
+            && head_matches
+    }
+}
+
+#[derive(Default)]
+struct DiffRequestState {
+    active: Option<DiffRequest>,
+    finished: Option<DiffRequest>,
+}
+
+impl DiffRequestState {
+    fn begin(&mut self, request: DiffRequest) {
+        self.active = Some(request);
+    }
+
+    fn should_request(&self, repo: &str, number: i64, head_sha: &str) -> bool {
+        let matches = |request: &DiffRequest| {
+            request.repo == repo && request.number == number && request.head_sha == head_sha
+        };
+        if self.active.as_ref().is_some_and(&matches)
+            || self.finished.as_ref().is_some_and(&matches)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept(
+        &mut self,
+        profile: &str,
+        generation: u64,
+        request_id: u64,
+        repo: &str,
+        number: i64,
+        result_head: &str,
+        current_profile: &str,
+        current_generation: u64,
+        current_head: &str,
+        failure: bool,
+    ) -> Option<DiffRequest> {
+        let accepted = self.active.as_ref().is_some_and(|request| {
+            request.accepts(
+                profile,
+                generation,
+                request_id,
+                repo,
+                number,
+                result_head,
+                current_profile,
+                current_generation,
+                current_head,
+                failure,
+            )
+        });
+        if !accepted {
+            return None;
+        }
+        let request = self.active.take().expect("accepted request is present");
+        self.finished = Some(request.clone());
+        Some(request)
+    }
+}
+
+fn next_diff_request_id(counter: &mut u64) -> u64 {
+    *counter = counter.wrapping_add(1).max(1);
+    *counter
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopedInboxRequest {
+    profile: String,
+    generation: u64,
+    thread_id: String,
+    request_id: u64,
+}
+
+impl ScopedInboxRequest {
+    fn allows(
+        &self,
+        profile: &str,
+        thread_id: &str,
+        request_id: u64,
+        current_profile: &str,
+        current_generation: u64,
+        current_thread: Option<&str>,
+    ) -> bool {
+        self.profile == profile
+            && self.thread_id == thread_id
+            && self.request_id == request_id
+            && self.profile == current_profile
+            && self.generation == current_generation
+            && current_thread == Some(self.thread_id.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeAction {
+    CloseDetail,
+    ClearChecked,
+    ClearSelected,
+    None,
+}
+
+fn escape_action(detail_open: bool, has_checked: bool, has_selected: bool) -> EscapeAction {
+    if detail_open {
+        EscapeAction::CloseDetail
+    } else if has_checked {
+        EscapeAction::ClearChecked
+    } else if has_selected {
+        EscapeAction::ClearSelected
+    } else {
+        EscapeAction::None
+    }
+}
+
+fn apply_review_settlement_to_panel(
+    panel: &mut PanelData,
+    settlement: &ReviewSettlement,
+    current_profile: &str,
+    current_generation: u64,
+) -> bool {
+    if panel.repo != settlement.repo
+        || panel.number != settlement.number
+        || settlement.profile != current_profile
+        || settlement.generation != current_generation
+        || settlement
+            .head_sha
+            .as_deref()
+            .is_some_and(|snapshot| pr_desk_rs::workbench::head_is_stale(&panel.head_sha, snapshot))
+    {
+        return false;
+    }
+    if settlement.success {
+        panel.review_status = "done".into();
+        panel.review_progress.clear();
+    } else {
+        panel.review_status = "failed".into();
+        panel.review_progress = settlement
+            .error
+            .clone()
+            .unwrap_or_else(|| settlement.code.to_string());
+    }
+    true
+}
+
 struct ParkedKimiTerminal {
     terminal: kimi_terminal::KimiTerminal,
     context: kimi_terminal::PrContext,
@@ -191,20 +445,30 @@ pub struct EguiApp {
     // ── 视图 ──
     pub view_mode: usize, // 0 列表 / 1 Inbox
     pub profile_names: Vec<String>,
-    pub filter_buf: String, // 顶栏搜索框文本（编辑即写回 App.filter 并重算视图）
-    /// 列表列宽（表头拖拽调宽；标题列弹性不占位）。不持久化，退出重置默认。
-    pub col_widths: Vec<f32>,
-    /// Files tab 的 FetchDiff 去重标记（打开面板已按需拉过则不再补发）
-    pub diff_requested: Option<(String, i64)>,
-    /// debug：列边界覆盖层开关（colgrid 指令切换；验证列内容钉死在列框内）
-    pub show_col_grid: bool,
-    /// 列宽拖拽发生时刻（拖拽后松开那一下不得触发表头排序点击）
-    pub header_drag_at: Option<std::time::Instant>,
+    pub filter_buf: String, // 列表搜索框文本（编辑即写回 App.filter 并重算视图）
+    pub group_mode: ui_list_model::GroupMode,
+    pub list_loading: bool,
+    pub list_error: String,
+    pub batch_pending: bool,
+    /// 主详情 scoped diff 的当前/已完成请求；旧结果不得覆盖新请求。
+    diff_request: DiffRequestState,
+    diff_request_id: u64,
+    pub diff_loading: bool,
+    pub diff_loaded: bool,
+    pub diff_error: String,
+    pub diff_offset: usize,
+    pub selected_file: Option<usize>,
     // debug：最近一帧的键盘占用/焦点（dumpstate 导出）
     pub last_wants_keyboard: bool,
     pub last_focus_id: String,
     // ── 详情面板 ──
     pub panel: Option<PanelData>,
+    pub panel_loading: bool,
+    pub panel_error: String,
+    // 仅由明确打开详情创建；键盘 selected 不得补建或替代该请求及其 profile/generation。
+    panel_requested: Option<PanelRequest>,
+    pub detail_focused: bool,
+    pub detail_pending: bool,
     pub diff_files: Vec<DiffFileData>,
     pub panel_tab: usize,
     pub panel_width_cur: f32,
@@ -232,9 +496,16 @@ pub struct EguiApp {
     pub nd_kind_label: String,
     pub nd_state: String,
     pub nd_loading: bool,
+    pub nd_error: String,
+    // 在飞预览请求；thread_id + request_id + profile/generation 全部匹配才可落地。
+    nd_request: Option<ScopedInboxRequest>,
+    nd_request_id: u64,
     pub nd_convo: Vec<PlainConvoEntry>,
     pub nd_files: Vec<(String, i64, i64)>,
     pub nd_diff: Vec<DiffFileData>,
+    nd_diff_request: DiffRequestState,
+    pub nd_diff_loading: bool,
+    pub nd_diff_error: String,
     pub mar_confirm: Option<Instant>, // 「全部已读」两步确认（3s 超时还原）
     // ── 设置 ──
     pub settings_open: bool,
@@ -281,6 +552,8 @@ pub struct EguiApp {
     // ── URL 导入 ──
     pub import_url_open: bool,
     pub import_url_buf: String,
+    pub import_pending: bool,
+    pub import_error: String,
     // ── 托盘 ──
     #[cfg(windows)]
     pub tray: Option<tray::Tray>,
@@ -303,6 +576,10 @@ pub struct EguiApp {
 impl EguiApp {
     pub fn lang(&self) -> String {
         self.app.lock_recover().cfg.language.clone()
+    }
+
+    pub fn detail_is_open(&self) -> bool {
+        self.panel_requested.is_some()
     }
 
     /// 首帧几何钳制：记忆的窗口尺寸是在别的（更大）显示器上存的时，窗口下缘会掉出
@@ -413,11 +690,8 @@ impl EguiApp {
         }
     }
 
-    /// 行点击（带修饰键语义）：
-    /// 无修饰 = 清多选 + 单选 + 打开详情；
-    /// Ctrl = toggle 进/出多选（集合为空时以当前选中行为起点扩充；不开详情——多选场景下面板频闪）；
-    /// Shift = 从锚点到本行（view_visible 序）范围入多选（不开详情）。
-    pub fn row_clicked(&self, key: (String, i64), ctrl: bool, shift: bool) {
+    /// 普通点击只选择详情；显式 checkbox、Ctrl 和 Shift 才改变批量 checked 集。
+    pub fn row_clicked(&mut self, key: (String, i64), ctrl: bool, shift: bool) {
         let open = !ctrl && !shift;
         {
             let mut a = self.app.lock_recover();
@@ -425,33 +699,306 @@ impl EguiApp {
                 let anchor = a.anchor.clone().unwrap_or_else(|| key.clone());
                 let view = a.view_visible.clone();
                 pr_desk_rs::selection::extend_range(&mut a.selection, &view, &anchor, &key);
-                if a.anchor.is_none() {
-                    a.anchor = Some(key.clone());
-                }
+                a.anchor = Some(key.clone());
             } else if ctrl {
-                // 标准多选手感（Explorer/Finder）：集合为空时当前选中行是多选起点，
-                // Ctrl 加选在其基础上扩充，而不是从空集合开始丢掉它
-                if a.selection.is_empty()
-                    && let Some(cur) = a.selected.clone()
-                    && cur != key
-                {
-                    a.selection.push(cur);
-                }
                 pr_desk_rs::selection::toggle(&mut a.selection, &key);
                 a.anchor = Some(key.clone());
             } else {
-                a.selection.clear();
                 a.anchor = Some(key.clone());
             }
-            a.selected = Some(key.clone());
+            if open {
+                a.selected = Some(key.clone());
+            }
         }
         if open {
-            let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                repo: key.0,
-                number: key.1,
-                refetch: true,
-            });
+            self.open_pr_panel(key.0, key.1, true);
         }
+    }
+
+    pub fn row_checked(&mut self, key: (String, i64), checked: bool) {
+        let mut a = self.app.lock_recover();
+        ui_list_model::set_checked(&mut a.selection, &key, checked);
+        a.anchor = Some(key);
+    }
+
+    pub fn group_checked(&mut self, keys: Vec<(String, i64)>, checked: bool) {
+        let mut a = self.app.lock_recover();
+        ui_list_model::set_group_checked(&mut a.selection, &keys, checked);
+    }
+
+    pub fn refresh_list_view(&mut self) {
+        let mut a = self.app.lock_recover();
+        ui_list_model::apply_view(&mut a, self.group_mode);
+    }
+
+    pub fn begin_batch_update(&mut self) {
+        self.batch_pending = true;
+    }
+
+    pub fn set_sort_column(&mut self, column: &str) {
+        let Some(spec) = pr_desk_rs::col_sort_spec(column) else {
+            return;
+        };
+        {
+            let mut a = self.app.lock_recover();
+            a.sort_asc = pr_desk_rs::next_sort_direction(&a.sort_col, a.sort_asc, spec);
+            a.sort_col = column.to_string();
+        }
+        self.refresh_list_view();
+    }
+
+    pub fn toggle_sort_direction(&mut self) {
+        {
+            let mut a = self.app.lock_recover();
+            a.sort_asc = !a.sort_asc;
+        }
+        self.refresh_list_view();
+    }
+
+    pub(crate) fn open_pr_panel(&mut self, repo: String, number: i64, refetch: bool) {
+        let request = PanelRequest::new(&self.app, repo, number);
+        let request_changed = self.panel_requested.as_ref() != Some(&request);
+        let changed = request_changed
+            || self
+                .panel
+                .as_ref()
+                .is_none_or(|panel| panel.repo != request.repo || panel.number != request.number);
+        self.panel_loading = true;
+        self.panel_error.clear();
+        self.detail_pending = false;
+        if request_changed {
+            self.detail_focused = false;
+        }
+        self.app.lock_recover().selected = Some(request.key());
+        self.panel_requested = Some(request.clone());
+        if changed {
+            self.panel = None;
+            self.diff_files.clear();
+            self.diff_request = DiffRequestState::default();
+            self.diff_loading = false;
+            self.diff_loaded = false;
+            self.diff_error.clear();
+            self.selected_file = None;
+            self.diff_offset = 0;
+        }
+        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+            repo: request.repo,
+            number: request.number,
+            refetch,
+        });
+    }
+
+    fn panel_message_allowed(&self, repo: &str, number: i64) -> bool {
+        let Some(request) = self.panel_requested.as_ref() else {
+            return false;
+        };
+        let a = self.app.lock_recover();
+        request.allows(
+            &a.selected,
+            &a.cfg.active_profile,
+            a.profile_generation,
+            repo,
+            number,
+        )
+    }
+
+    pub(crate) fn refresh_detail(&mut self) {
+        if let Some(request) = self.panel_requested.clone() {
+            self.open_pr_panel(request.repo, request.number, true);
+        }
+    }
+
+    pub(crate) fn start_standard_review(&mut self) {
+        let Some(request) = self.panel_requested.clone() else {
+            return;
+        };
+        let (repo, number) = (request.repo, request.number);
+        let progress = tr(&self.lang(), "review_queued_progress").to_string();
+        if let Some(panel) = self.panel.as_mut() {
+            panel.review_status = "queued".into();
+            panel.review_progress = progress;
+        }
+        self.review_run_started = Some(Instant::now());
+        let _ = self.cmd_tx.send(Cmd::RunReview { repo, number });
+    }
+
+    fn begin_main_diff(&mut self, repo: String, number: i64, head_sha: String) {
+        let request_id = next_diff_request_id(&mut self.diff_request_id);
+        let request = DiffRequest::new(&self.app, request_id, repo.clone(), number, head_sha);
+        self.diff_request.begin(request.clone());
+        self.diff_loading = true;
+        self.diff_loaded = false;
+        self.diff_error.clear();
+        let _ = self.cmd_tx.send(Cmd::FetchDiffScoped {
+            request_id: request.request_id,
+            repo,
+            number,
+        });
+    }
+
+    fn begin_inbox_diff(&mut self, repo: String, number: i64, head_sha: String) {
+        let request_id = next_diff_request_id(&mut self.diff_request_id);
+        let request = DiffRequest::new(&self.app, request_id, repo.clone(), number, head_sha);
+        self.nd_diff_request.begin(request.clone());
+        self.nd_diff_loading = true;
+        self.nd_diff_error.clear();
+        let _ = self.cmd_tx.send(Cmd::FetchDiffScoped {
+            request_id: request.request_id,
+            repo,
+            number,
+        });
+    }
+
+    pub(crate) fn retry_inbox_diff(&mut self) {
+        let Some(notification) = self.current_notification() else {
+            return;
+        };
+        let head_sha = self
+            .app
+            .lock_recover()
+            .db
+            .pr_head_sha(&notification.repo, notification.number)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.begin_inbox_diff(notification.repo, notification.number, head_sha);
+    }
+
+    pub(crate) fn retry_diff(&mut self) {
+        let Some(request) = self.panel_requested.clone() else {
+            return;
+        };
+        let head_sha = self
+            .panel
+            .as_ref()
+            .map(|panel| panel.head_sha.clone())
+            .unwrap_or_default();
+        self.begin_main_diff(request.repo, request.number, head_sha);
+    }
+
+    fn retry_scoped_diff_after_meta(&mut self, repo: &str, number: i64) {
+        let (head_sha, main_needed, inbox_needed) = {
+            let a = self.app.lock_recover();
+            let head_sha =
+                a.db.pr_head_sha(repo, number)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+            let current = |request: &DiffRequest| {
+                request.repo == repo
+                    && request.number == number
+                    && request.head_sha.is_empty()
+                    && request.profile == a.cfg.active_profile
+                    && request.generation == a.profile_generation
+            };
+            let main_needed = self.diff_request.active.as_ref().is_some_and(&current);
+            let inbox_needed = self.nd_diff_request.active.as_ref().is_some_and(&current);
+            (head_sha, main_needed, inbox_needed)
+        };
+        if head_sha.is_empty() {
+            return;
+        }
+        if main_needed {
+            self.begin_main_diff(repo.to_string(), number, head_sha.clone());
+        }
+        if inbox_needed {
+            self.begin_inbox_diff(repo.to_string(), number, head_sha);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_main_scoped_diff(
+        &mut self,
+        profile: &str,
+        generation: u64,
+        request_id: u64,
+        repo: &str,
+        number: i64,
+        result_head: &str,
+        failure: bool,
+    ) -> bool {
+        if !self.panel_message_allowed(repo, number) {
+            return false;
+        }
+        let (current_profile, current_generation, current_head) = {
+            let a = self.app.lock_recover();
+            let current_head = self
+                .panel
+                .as_ref()
+                .map(|panel| panel.head_sha.clone())
+                .unwrap_or_else(|| {
+                    a.db.pr_head_sha(repo, number)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                });
+            (
+                a.cfg.active_profile.clone(),
+                a.profile_generation,
+                current_head,
+            )
+        };
+        self.diff_request
+            .accept(
+                profile,
+                generation,
+                request_id,
+                repo,
+                number,
+                result_head,
+                &current_profile,
+                current_generation,
+                &current_head,
+                failure,
+            )
+            .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_inbox_scoped_diff(
+        &mut self,
+        profile: &str,
+        generation: u64,
+        request_id: u64,
+        repo: &str,
+        number: i64,
+        result_head: &str,
+        failure: bool,
+    ) -> bool {
+        if !self.nd_open {
+            return false;
+        }
+        let Some(notification) = self.current_notification() else {
+            return false;
+        };
+        if notification.repo != repo || notification.number != number {
+            return false;
+        }
+        let (current_profile, current_generation, current_head) = {
+            let a = self.app.lock_recover();
+            (
+                a.cfg.active_profile.clone(),
+                a.profile_generation,
+                a.db.pr_head_sha(repo, number)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            )
+        };
+        self.nd_diff_request
+            .accept(
+                profile,
+                generation,
+                request_id,
+                repo,
+                number,
+                result_head,
+                &current_profile,
+                current_generation,
+                &current_head,
+                failure,
+            )
+            .is_some()
     }
 
     /// 行右键：该行不在多选内则先单选它（多选内含它则不动多选），菜单由 UI 侧打开。
@@ -472,34 +1019,23 @@ impl EguiApp {
     }
 
     /// 组头折叠/展开：状态存 App.collapsed（跨刷新保留）。
-    pub fn group_toggled(&self, key: &str) {
-        let mut a = self.app.lock_recover();
-        if !a.collapsed.remove(key) {
-            a.collapsed.insert(key.to_string());
+    pub fn group_toggled(&mut self, key: &str) {
+        {
+            let mut a = self.app.lock_recover();
+            if !a.collapsed.remove(key) {
+                a.collapsed.insert(key.to_string());
+            }
         }
-        recompute_flat(&mut a);
+        self.refresh_list_view();
     }
 
-    /// 列表头点击排序（Excel 式）：同列再点反向；新列按该列的默认方向
-    ///（数值/时间列先降序——最新/最大在前；文本列先升序）。
+    /// 测试指令沿用旧入口；同列再次调用反向，新列使用该列默认方向。
     pub fn header_clicked(&mut self, col: &str) {
-        if self
-            .header_drag_at
-            .is_some_and(|t| t.elapsed().as_millis() < 300)
-        {
-            return; // 拖拽调宽刚松开：吞掉这次点击（不当成排序）
-        }
-        let Some(spec) = pr_desk_rs::col_sort_spec(col) else {
-            return;
-        };
-        let mut a = self.app.lock_recover();
-        a.sort_asc = pr_desk_rs::next_sort_direction(&a.sort_col, a.sort_asc, spec);
-        a.sort_col = col.to_string();
-        recompute_flat(&mut a);
+        self.set_sort_column(col);
     }
 
     /// 详情面板 tab 切换 → 惰性拉取对应数据（会话/Checks/Files；各自 120s 节流）。
-    /// Files（合并 diff 视图）tab：diff 缓存缺失时补发 FetchDiff（每 PR 一次去重）。
+    /// Files（合并 diff 视图）tab：diff 缓存缺失时按 PR/head 发起 scoped 请求并去重。
     pub fn panel_tab_changed(&mut self, t: usize, ctx: &egui::Context) {
         if t == 5 {
             self.ensure_kimi_terminal(ctx);
@@ -521,12 +1057,15 @@ impl EguiApp {
                 number,
                 parts,
             });
-            if t == 4
-                && self.diff_files.is_empty()
-                && self.diff_requested != Some((repo.clone(), number))
-            {
-                self.diff_requested = Some((repo.clone(), number));
-                let _ = self.cmd_tx.send(Cmd::FetchDiff { repo, number });
+            if t == 4 && self.diff_files.is_empty() {
+                let head_sha = self
+                    .panel
+                    .as_ref()
+                    .map(|panel| panel.head_sha.clone())
+                    .unwrap_or_default();
+                if self.diff_request.should_request(&repo, number, &head_sha) {
+                    self.begin_main_diff(repo.clone(), number, head_sha);
+                }
             }
         }
     }
@@ -670,11 +1209,19 @@ impl EguiApp {
         self.nd_convo.clear();
         self.nd_files.clear();
         self.nd_diff.clear();
+        self.nd_diff_request = DiffRequestState::default();
+        self.nd_diff_loading = false;
+        self.nd_diff_error.clear();
     }
 
-    fn close_inbox_preview(&mut self) {
+    pub(crate) fn close_inbox_preview(&mut self) {
         self.nd_open = false;
         self.nd_loading = false;
+        self.nd_error.clear();
+        self.nd_request = None;
+        self.nd_diff_request = DiffRequestState::default();
+        self.nd_diff_loading = false;
+        self.nd_diff_error.clear();
         self.app.lock_recover().inbox_detail = None;
     }
 
@@ -682,6 +1229,30 @@ impl EguiApp {
         let lang = self.lang();
         let a = self.app.lock_recover();
         notification_preview(&a.inbox_view, self.inbox_sel_id.as_deref(), &lang)
+    }
+
+    fn scoped_inbox_message_allowed(
+        &self,
+        profile: &str,
+        thread_id: &str,
+        request_id: u64,
+    ) -> bool {
+        let Some(request) = self.nd_request.as_ref() else {
+            return false;
+        };
+        if !self.nd_open {
+            return false;
+        }
+        let current_thread = self.current_notification().map(|preview| preview.id);
+        let a = self.app.lock_recover();
+        request.allows(
+            profile,
+            thread_id,
+            request_id,
+            &a.cfg.active_profile,
+            a.profile_generation,
+            current_thread.as_deref(),
+        )
     }
 
     /// 通知 id 是唯一持久身份；下标、详情地址和本地化标题全部从当前模型重派生。
@@ -743,11 +1314,39 @@ impl EguiApp {
         self.nd_tab = 0;
         self.nd_epoch += 1;
         self.nd_loading = true;
+        self.nd_error.clear();
         self.nd_open = true;
         self.sync_inbox_selection();
-        let _ = self
-            .cmd_tx
-            .send(Cmd::FetchNotifDetail { repo, number, kind });
+        let (profile, generation) = {
+            let a = self.app.lock_recover();
+            (a.cfg.active_profile.clone(), a.profile_generation)
+        };
+        self.nd_request_id = self.nd_request_id.wrapping_add(1).max(1);
+        let request_id = self.nd_request_id;
+        self.nd_request = Some(ScopedInboxRequest {
+            profile,
+            generation,
+            thread_id: id.clone(),
+            request_id,
+        });
+        let _ = self.cmd_tx.send(Cmd::FetchNotifDetailScoped {
+            thread_id: id.clone(),
+            request_id,
+            repo: repo.clone(),
+            number,
+            kind: kind.clone(),
+        });
+        if kind == "PullRequest" {
+            let head_sha = self
+                .app
+                .lock_recover()
+                .db
+                .pr_head_sha(&repo, number)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.begin_inbox_diff(repo, number, head_sha);
+        }
         let _ = self.cmd_tx.send(Cmd::MarkNotifRead(id));
     }
 
@@ -800,25 +1399,31 @@ impl EguiApp {
 
     pub fn open_import_url(&mut self) {
         self.import_url_buf.clear();
+        self.import_error.clear();
+        self.import_pending = false;
         self.import_url_open = true;
     }
 
-    /// URL 弹窗与剪贴板快捷键共用的导入入口。
+    /// URL 弹窗与剪贴板快捷键共用的导入入口；worker 回送结果后再关闭或显示错误。
     pub fn import_pr_url(&mut self, input: &str) -> bool {
         let lang = self.lang();
-        let Some((repo, number)) = pr_desk_rs::github::parse_pr_url(input) else {
-            self.set_transient_status(tr(&lang, "import_invalid_url").into());
+        let Some((repo, number)) = pr_desk_rs::github::parse_pr_url(input.trim()) else {
+            self.import_error = tr(&lang, "import_invalid_url").into();
+            self.set_transient_status(self.import_error.clone());
             return false;
         };
+        if self.import_pending {
+            return false;
+        }
         let url = format!("https://github.com/{repo}/pull/{number}");
+        self.import_pending = true;
+        self.import_error.clear();
         let _ = self.cmd_tx.send(Cmd::AddNotifReview {
             repo,
             number,
             title: String::new(),
             url,
         });
-        self.import_url_buf.clear();
-        self.import_url_open = false;
         self.view_mode = 0;
         true
     }
@@ -889,10 +1494,11 @@ impl EguiApp {
             return;
         };
         let keys: Vec<(String, i64)> = items.iter().map(|(r, n, _)| (r.clone(), *n)).collect();
-        if let Some(pd) = &self.panel {
-            if keys.iter().any(|(r, n)| *r == pd.repo && *n == pd.number) {
-                self.panel = None;
-            }
+        if self.panel.as_ref().is_some_and(|panel| {
+            keys.iter()
+                .any(|(repo, number)| *repo == panel.repo && *number == panel.number)
+        }) {
+            self.close_pr_panel();
         }
         let (r, lang) = {
             let a = self.app.lock_recover();
@@ -968,7 +1574,6 @@ impl EguiApp {
             }
             a.status_msg.clear();
             a.status_msg_at = None;
-            recompute_flat(&mut a);
             let review = panel_key
                 .as_ref()
                 .and_then(|(repo, number)| a.db.get_review(repo, *number).ok().flatten());
@@ -977,6 +1582,7 @@ impl EguiApp {
                 .and_then(|(repo, number)| find_row(&a, repo, *number).map(|i| a.rows[i].clone()));
             (review, row)
         };
+        self.refresh_list_view();
         self.dialog_error.clear();
         if let Some(panel) = self.panel.as_mut() {
             panel.review = review_props(review.as_ref(), &lang);
@@ -1083,9 +1689,50 @@ impl EguiApp {
         }
     }
 
+    fn status_prefix(lang: &str, key: &str) -> String {
+        const MARKER: &str = "__PR_DESK_STATUS_ARG__";
+        trf(lang, key, &[MARKER, MARKER, MARKER])
+            .split(MARKER)
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn status_is(lang: &str, key: &str, message: &str) -> bool {
+        let prefix = Self::status_prefix(lang, key);
+        !prefix.is_empty() && message.starts_with(&prefix)
+    }
+
+    fn handle_status_message(&mut self, message: String) {
+        let lang = self.lang();
+        let list_failed = Self::status_is(&lang, "list_load_failed", &message);
+        let import_succeeded = Self::status_is(&lang, "added_review", &message)
+            || Self::status_is(&lang, "already_in_list", &message);
+        let import_failed = Self::status_is(&lang, "add_review_failed", &message)
+            || Self::status_is(&lang, "add_blocked_tombstone", &message);
+
+        if list_failed {
+            self.list_loading = false;
+            self.list_error = message.clone();
+        }
+        if self.import_pending && (import_succeeded || import_failed) {
+            self.import_pending = false;
+            if import_succeeded {
+                self.import_url_buf.clear();
+                self.import_url_open = false;
+                self.import_error.clear();
+            } else {
+                self.import_error = message.clone();
+            }
+        }
+        self.detail_pending = false;
+        self.batch_pending = false;
+        self.set_transient_status(message);
+    }
+
     fn apply_msg(&mut self, ctx: &egui::Context, msg: Msg) {
         match msg {
-            Msg::Status(s) => self.set_transient_status(s),
+            Msg::Status(s) => self.handle_status_message(s),
             Msg::RefreshDone(open_count) => {
                 // 刷新完成：停顶栏转圈（去重标志已在 worker 复位）+ 状态栏结果（走 6s 自动清）
                 let lang = self.lang();
@@ -1144,7 +1791,11 @@ impl EguiApp {
             Msg::Profiles { names, active: _ } => {
                 self.profile_names = names;
                 self.agent_confirm = None;
-                // active 已在 worker 写进 app.cfg.active_profile（顶栏现读）
+                // active 已在 worker 写进 app.cfg.active_profile；旧代际详情与请求立即失效。
+                self.close_pr_panel();
+                self.close_inbox_preview();
+                self.clear_multi_selection();
+                self.list_loading = true;
             }
             Msg::SettingsProfile(name) => {
                 // 档案名校正：新增档案非法时写回之前的有效值并回填三字段
@@ -1158,50 +1809,92 @@ impl EguiApp {
                 self.s_ak = ak;
             }
             Msg::ReopenPanel => {
-                // 元数据补齐后重开面板（内容已变，身份不变）；
-                // refetch=false：这是刷新重载，不许再派发拉取命令（防 FetchPrMeta 死循环）
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
+                // 元数据补齐后，空 head 的 scoped diff 请求以新 request_id 重新发起。
+                let inbox_key = self
+                    .current_notification()
+                    .map(|preview| (preview.repo, preview.number));
+                if let Some(request) = self.panel_requested.clone() {
+                    self.retry_scoped_diff_after_meta(&request.repo, request.number);
+                }
+                if let Some((repo, number)) = inbox_key {
+                    self.retry_scoped_diff_after_meta(&repo, number);
+                }
+                // 只允许当前显式详情请求在原地重载；键盘选中或旧代际消息不得重开 overlay。
+                let Some(request) = self.panel_requested.clone() else {
+                    return;
+                };
+                if !self.panel_message_allowed(&request.repo, request.number)
+                    || self.panel.as_ref().is_none_or(|panel| {
+                        panel.repo != request.repo || panel.number != request.number
+                    })
+                {
+                    return;
+                }
+                self.panel_loading = true;
+                let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                    repo: request.repo,
+                    number: request.number,
+                    refetch: false,
+                });
+            }
+            Msg::FilterChanged(q) => {
+                self.app.lock_recover().filter = q;
+                self.refresh_list_view();
+            }
+            Msg::ViewPrefsChanged => {
+                self.refresh_list_view();
+            }
+            Msg::Rows(_) => {
+                self.list_loading = false;
+                self.list_error.clear();
+                self.detail_pending = false;
+                self.batch_pending = false;
+                self.refresh_list_view();
+                // 仅当前显式详情请求需要重建；选择、checked 和键盘导航不触发面板打开。
+                if let Some(request) = self.panel_requested.clone()
+                    && self.panel.is_some()
+                    && self.panel_message_allowed(&request.repo, request.number)
+                {
+                    self.panel_loading = true;
                     let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                        repo,
-                        number,
+                        repo: request.repo,
+                        number: request.number,
                         refetch: false,
                     });
                 }
             }
-            Msg::FilterChanged(q) => {
-                let mut a = self.app.lock_recover();
-                a.filter = q;
-                recompute_flat(&mut a);
-            }
-            Msg::ViewPrefsChanged => {
-                let mut a = self.app.lock_recover();
-                recompute_flat(&mut a);
-            }
-            Msg::Rows(_) => {
-                // worker 已把行写进 App 并 recompute_flat；仅已打开的详情需要重建，
-                // 选中/多选/右键/键盘导航本身不应触发面板打开。
-                if self.panel.is_some() {
-                    let sel = self.app.lock_recover().selected.clone();
-                    if let Some((repo, number)) = sel {
-                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                            repo,
-                            number,
-                            refetch: false,
-                        });
-                    }
-                }
-            }
             Msg::Panel(pd) => {
-                self.diff_requested = None;
-                let reset = self
+                if !self.panel_message_allowed(&pd.repo, pd.number) {
+                    return;
+                }
+                self.panel_loading = false;
+                self.panel_error.clear();
+                self.detail_pending = false;
+                let reset = self.panel.as_ref().is_none_or(|old| {
+                    old.repo != pd.repo || old.number != pd.number || old.head_sha != pd.head_sha
+                });
+                if reset {
+                    self.diff_files.clear();
+                    if self.diff_request.active.as_ref().is_some_and(|request| {
+                        request.repo != pd.repo
+                            || request.number != pd.number
+                            || request.head_sha != pd.head_sha
+                    }) {
+                        self.diff_request = DiffRequestState::default();
+                    }
+                    self.diff_loading = self.diff_request.active.is_some();
+                    self.diff_loaded = false;
+                    self.diff_error.clear();
+                    self.selected_file = None;
+                    self.diff_offset = 0;
+                    self.review_run_started = None;
+                }
+                let identity_changed = self
                     .panel
                     .as_ref()
                     .is_none_or(|old| old.repo != pd.repo || old.number != pd.number);
-                if reset {
-                    self.diff_files.clear();
+                if identity_changed {
                     self.park_kimi_terminal();
-                    self.review_run_started = None;
                     self.kimi_terminal_error.clear();
                     self.kimi_terminal_preparing = false;
                     self.kimi_terminal_fresh = false;
@@ -1209,9 +1902,39 @@ impl EguiApp {
                     self.kimi_key = None;
                 }
                 self.panel = Some(*pd);
+                let (repo, number) = self
+                    .panel
+                    .as_ref()
+                    .map(|panel| (panel.repo.clone(), panel.number))
+                    .unwrap();
+                self.retry_scoped_diff_after_meta(&repo, number);
+                self.diff_loading = self.diff_request.active.is_some();
+            }
+            Msg::PanelFailed {
+                profile,
+                generation,
+                repo,
+                number,
+                code: _,
+                error,
+            } => {
+                if !self.panel_message_allowed(&repo, number) {
+                    return;
+                }
+                let current = {
+                    let a = self.app.lock_recover();
+                    (a.cfg.active_profile.clone(), a.profile_generation)
+                };
+                if current != (profile, generation) {
+                    return;
+                }
+                self.panel_loading = false;
+                self.panel_error = error;
+                self.detail_pending = false;
             }
             Msg::ClosePanel => self.close_pr_panel(),
             Msg::ReviewProgress { repo, number, text } => {
+                self.detail_pending = false;
                 {
                     // 直写 status_msg 也要推序号，否则在途的 6s 自动清除会误清这条
                     let mut a = self.app.lock_recover();
@@ -1219,7 +1942,7 @@ impl EguiApp {
                     a.status_gen = a.status_gen.wrapping_add(1);
                     a.status_msg_at = Some(Instant::now());
                 }
-                if panel_matches(&self.app, &repo, number) {
+                if self.panel_message_allowed(&repo, number) {
                     if self.review_run_started.is_none() {
                         self.review_run_started = Some(Instant::now());
                     }
@@ -1236,7 +1959,7 @@ impl EguiApp {
                 if self.web_server.is_none() {
                     worker::reload_rows_global(&self.app);
                 }
-                if panel_matches(&self.app, &repo, number) {
+                if self.panel_message_allowed(&repo, number) {
                     self.review_run_started = None;
                     let rv = {
                         self.app
@@ -1260,28 +1983,34 @@ impl EguiApp {
                     "review_failed",
                     &[&repo, &number.to_string(), &err],
                 ));
-                if panel_matches(&self.app, &repo, number) {
+                if self.panel_message_allowed(&repo, number) {
                     self.review_run_started = None;
                     if let Some(p) = self.panel.as_mut() {
                         p.review_status = "failed".into();
+                        p.review_progress = err.clone();
                     }
+                }
+            }
+            Msg::ReviewSettled(settlement) => {
+                let (profile, generation) = {
+                    let a = self.app.lock_recover();
+                    (a.cfg.active_profile.clone(), a.profile_generation)
+                };
+                let applied = self.panel.as_mut().is_some_and(|panel| {
+                    apply_review_settlement_to_panel(panel, &settlement, &profile, generation)
+                });
+                if applied {
+                    self.review_run_started = None;
+                    self.detail_pending = false;
+                    self.batch_pending = false;
                 }
             }
             Msg::AgentReviewUpdated {
                 profile,
-                repo,
-                number,
+                repo: _,
+                number: _,
             } => {
-                if self.app.lock_recover().cfg.active_profile == profile {
-                    if panel_matches(&self.app, &repo, number) {
-                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                            repo,
-                            number,
-                            refetch: false,
-                        });
-                    }
-                    let _ = self.cmd_tx.send(Cmd::LoadNeedsYou);
-                }
+                let _ = profile;
             }
             Msg::NeedsYouLoaded(rows) => {
                 let mut a = self.app.lock_recover();
@@ -1317,39 +2046,58 @@ impl EguiApp {
                 // 重排只更新同一 id 的派生下标；消失则关预览，绝不落到相邻行。
                 self.sync_inbox_selection();
             }
-            Msg::NotifDetail {
-                repo,
-                number,
-                convo,
-                files_json,
-                diff_files,
-            } => {
-                // 身份守卫从当前通知 id 的模型行派生，快速连点时旧结果不得上屏。
-                let current = self
-                    .nd_open
-                    .then(|| self.current_notification())
-                    .flatten()
-                    .map(|preview| (preview.repo, preview.number));
-                if current.as_ref() != Some(&(repo, number)) {
-                    return;
-                }
-                self.nd_convo = convo;
-                self.nd_files = ui_detail::parse_files_json(&files_json);
-                self.nd_diff = diff_files;
-                self.nd_loading = false;
+            Msg::NotifDetail { .. } | Msg::NotifDetailFailed { .. } => {
+                // 新预览只走 scoped 请求；无 thread/request 身份的旧结果不能覆盖当前线程。
             }
-            Msg::NotifDetailFailed { repo, number, err } => {
-                // 拉取失败：身份匹配时关加载态并给状态栏错误（面板不再永远停在「加载中」）
-                let current = self
-                    .nd_open
-                    .then(|| self.current_notification())
-                    .flatten()
-                    .map(|preview| (preview.repo, preview.number));
-                if current.as_ref() != Some(&(repo, number)) {
+            Msg::NotifDetailScoped {
+                profile,
+                thread_id,
+                request_id,
+                data,
+            } => {
+                if !self.scoped_inbox_message_allowed(&profile, &thread_id, request_id) {
                     return;
                 }
-                self.nd_loading = false;
-                self.set_transient_status(err);
+                match data {
+                    pr_desk_rs::workbench::NotificationPreviewData::Loading => {
+                        self.nd_loading = true;
+                        self.nd_error.clear();
+                        return;
+                    }
+                    pr_desk_rs::workbench::NotificationPreviewData::Failed { error } => {
+                        self.clear_notification_content();
+                        self.nd_loading = false;
+                        self.nd_error = error.message.clone();
+                        self.set_transient_status(error.message);
+                    }
+                    pr_desk_rs::workbench::NotificationPreviewData::Ready {
+                        convo,
+                        files_json,
+                        diff: _,
+                    } => {
+                        let mut errors = Vec::new();
+                        match convo {
+                            Ok(entries) => self.nd_convo = entries,
+                            Err(error) => {
+                                self.nd_convo.clear();
+                                errors.push(error.message);
+                            }
+                        }
+                        match files_json {
+                            Ok(json) => self.nd_files = ui_detail::parse_files_json(&json),
+                            Err(error) => {
+                                self.nd_files.clear();
+                                errors.push(error.message);
+                            }
+                        }
+                        self.nd_loading = false;
+                        self.nd_error = errors.join("\n");
+                        if !self.nd_error.is_empty() {
+                            self.set_transient_status(self.nd_error.clone());
+                        }
+                    }
+                }
+                self.nd_request = None;
             }
             Msg::ReviewPromptLoaded(text) => {
                 // 回填完成：解除编辑锁定（打开设置页时置的 loading 到此结束）
@@ -1369,7 +2117,8 @@ impl EguiApp {
             } => {
                 // 实时数据只刷当前打开的面板；None 的区块本次未拉取，保持不动。
                 // 面板已切走/关闭则丢弃（列表行已随落库 reload 更新）
-                if panel_matches(&self.app, &repo, number) {
+                if self.panel_message_allowed(&repo, number) {
+                    let mut diff_to_fetch = None;
                     if let Some(p) = self.panel.as_mut() {
                         if let Some(ci) = ci {
                             p.ci = ci;
@@ -1382,15 +2131,10 @@ impl EguiApp {
                         }
                         if let Some(head_sha) = head_sha {
                             if !head_sha.is_empty() && p.head_sha != head_sha {
-                                p.head_sha = head_sha;
+                                p.head_sha = head_sha.clone();
                                 p.agent_review.stale = !p.agent_review.reviewed_head_sha.is_empty()
                                     && p.agent_review.reviewed_head_sha != p.head_sha;
-                                self.diff_files.clear();
-                                self.diff_requested = None;
-                                let _ = self.cmd_tx.send(Cmd::FetchDiff {
-                                    repo: repo.clone(),
-                                    number,
-                                });
+                                diff_to_fetch = Some((repo.clone(), number, head_sha.clone()));
                             }
                         }
                         if let Some(convo) = convo {
@@ -1403,31 +2147,71 @@ impl EguiApp {
                             p.files_json = fj;
                         }
                     }
+                    if let Some((repo, number, head_sha)) = diff_to_fetch {
+                        self.diff_files.clear();
+                        self.diff_loaded = false;
+                        self.diff_offset = 0;
+                        self.selected_file = None;
+                        self.begin_main_diff(repo, number, head_sha);
+                    }
                 }
             }
-            Msg::DiffParsed {
+            Msg::DiffParsed { .. } | Msg::DiffFailed { .. } => {
+                // 兼容旧后台路径，但新 Desktop 只接受 scoped diff 结果。
+            }
+            Msg::DiffParsedScoped {
+                profile,
+                generation,
+                request_id,
                 repo,
                 number,
                 head_sha,
                 files,
             } => {
-                let current_head_matches = {
-                    let a = self.app.lock_recover();
-                    a.selected
-                        .as_ref()
-                        .is_some_and(|(r, n)| r == &repo && *n == number)
-                        && head_matches(
-                            a.db.pr_head_sha(&repo, number).ok().flatten().as_deref(),
-                            &head_sha,
-                        )
-                };
-                if current_head_matches
-                    && self
-                        .panel
-                        .as_ref()
-                        .is_some_and(|panel| head_matches(Some(&panel.head_sha), &head_sha))
-                {
+                if self.accept_main_scoped_diff(
+                    &profile, generation, request_id, &repo, number, &head_sha, false,
+                ) {
                     self.diff_files = files;
+                    self.diff_loading = false;
+                    self.diff_loaded = true;
+                    self.diff_error.clear();
+                    self.diff_offset = 0;
+                    if self
+                        .selected_file
+                        .is_some_and(|index| index >= self.diff_files.len())
+                    {
+                        self.selected_file = None;
+                    }
+                } else if self.accept_inbox_scoped_diff(
+                    &profile, generation, request_id, &repo, number, &head_sha, false,
+                ) {
+                    self.nd_diff = files;
+                    self.nd_diff_loading = false;
+                    self.nd_diff_error.clear();
+                }
+            }
+            Msg::DiffFailedScoped {
+                profile,
+                generation,
+                request_id,
+                repo,
+                number,
+                head_sha,
+                code: _,
+                error,
+            } => {
+                if self.accept_main_scoped_diff(
+                    &profile, generation, request_id, &repo, number, &head_sha, true,
+                ) {
+                    self.diff_loading = false;
+                    self.diff_loaded = true;
+                    self.diff_error = error;
+                } else if self.accept_inbox_scoped_diff(
+                    &profile, generation, request_id, &repo, number, &head_sha, true,
+                ) {
+                    self.nd_diff_loading = false;
+                    self.nd_diff_error = error.clone();
+                    self.set_transient_status(error);
                 }
             }
             Msg::ConvoAvatars { .. } => {
@@ -1470,7 +2254,8 @@ impl EguiApp {
         if esc {
             match modal {
                 Modal::Settings => self.settings_open = false,
-                Modal::ImportUrl => self.import_url_open = false,
+                Modal::ImportUrl if !self.import_pending => self.import_url_open = false,
+                Modal::ImportUrl => {}
                 Modal::CopyPicker => self.copy_picker_open = false,
                 Modal::DeleteConfirm => self.delete_confirm = None,
                 Modal::Onboarding => {}
@@ -1479,14 +2264,24 @@ impl EguiApp {
         true
     }
 
-    fn close_pr_panel(&mut self) {
+    pub(crate) fn close_pr_panel(&mut self) {
         if let Some(terminal) = self.kimi_terminal.as_ref() {
             terminal.surrender_focus();
         }
         self.app.lock_recover().selected = None;
         self.panel = None;
+        self.panel_loading = false;
+        self.panel_error.clear();
+        self.panel_requested = None;
+        self.detail_focused = false;
+        self.detail_pending = false;
         self.diff_files.clear();
-        self.diff_requested = None;
+        self.diff_request = DiffRequestState::default();
+        self.diff_loading = false;
+        self.diff_loaded = false;
+        self.diff_error.clear();
+        self.diff_offset = 0;
+        self.selected_file = None;
         self.review_run_started = None;
     }
 
@@ -1506,23 +2301,34 @@ impl EguiApp {
         {
             return;
         }
-        if !self.app.lock_recover().selection.is_empty() {
-            self.clear_multi_selection();
-        } else if self.panel.is_some() {
-            self.close_pr_panel();
-        } else {
-            self.app.lock_recover().selected = None;
+        let (has_checked, has_selected) = {
+            let a = self.app.lock_recover();
+            (!a.selection.is_empty(), a.selected.is_some())
+        };
+        match escape_action(self.detail_is_open(), has_checked, has_selected) {
+            EscapeAction::CloseDetail => self.close_pr_panel(),
+            EscapeAction::ClearChecked => self.clear_multi_selection(),
+            EscapeAction::ClearSelected => self.app.lock_recover().selected = None,
+            EscapeAction::None => {}
         }
     }
 
     fn page_rows(&self, ctx: &egui::Context) -> i64 {
-        let height = ctx.input(|i| i.viewport().inner_rect.map(|r| r.height()).unwrap_or(600.0));
-        page_rows_for(self.view_mode, height)
+        let (height, width) = ctx.input(|i| {
+            i.viewport()
+                .inner_rect
+                .map(|rect| (rect.height(), rect.width()))
+                .unwrap_or((600.0, 1280.0))
+        });
+        page_rows_for_layout(self.view_mode, height, width)
     }
 
     /// 真实热键与自动化共用的动作语义；模态守卫也在这里，防止自动化绕过热键层。
     fn perform_action(&mut self, ctx: &egui::Context, action: Action) {
-        if self.handle_modal_key(false) || !action_enabled(self.view_mode, action) {
+        if self.handle_modal_key(false)
+            || !action_enabled(self.view_mode, action)
+            || detail_blocks_list_actions(self.view_mode, self.detail_is_open())
+        {
             return;
         }
         if self.view_mode == 1 {
@@ -1543,11 +2349,7 @@ impl EguiApp {
                 if self.view_mode == 0 {
                     let sel = self.app.lock_recover().selected.clone();
                     if let Some((repo, number)) = sel {
-                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                            repo,
-                            number,
-                            refetch: true,
-                        });
+                        self.open_pr_panel(repo, number, true);
                     }
                 } else if self.nd_open {
                     self.inbox_open_browser();
@@ -1568,6 +2370,7 @@ impl EguiApp {
                     (a.selection.is_empty(), a.selected.clone())
                 };
                 if !multi_empty {
+                    self.begin_batch_update();
                     worker::batch_toggle(&self.app, "pinned");
                 } else if let Some((repo, number)) = single {
                     worker::toggle_field(&self.app, &repo, number, "pinned");
@@ -1579,6 +2382,7 @@ impl EguiApp {
                     effective_targets(&a)
                 };
                 if keys.len() > 1 {
+                    self.begin_batch_update();
                     worker::batch_local_update(&self.app, &keys, "priority", priority);
                 } else if let Some((repo, number)) = keys.first().cloned() {
                     worker::local_update(&self.app, &repo, number, "priority", priority);
@@ -1635,14 +2439,7 @@ impl EguiApp {
             // 按身份直接打开详情（测试指令；等价于点行 + Enter）
             "openpr" => {
                 let number: i64 = it.next().unwrap_or("0").parse().unwrap_or(0);
-                {
-                    self.app.lock_recover().selected = Some((arg.to_string(), number));
-                }
-                let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                    repo: arg.to_string(),
-                    number,
-                    refetch: true,
-                });
+                self.open_pr_panel(arg.to_string(), number, true);
             }
             "row" | "rowctrl" | "rowshift" => {
                 let n: usize = arg.parse().unwrap_or(0);
@@ -1676,49 +2473,8 @@ impl EguiApp {
                 self.panel_tab_changed(t, ctx);
             }
             "panelclose" => self.close_pr_panel(),
-            "review" => {
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
-                    let _ = self.cmd_tx.send(Cmd::RunReview { repo, number });
-                }
-            }
-            "agentreview" | "rereview" => {
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
-                    if cmd == "agentreview" {
-                        let _ = self.cmd_tx.send(Cmd::StartAgentReview { repo, number });
-                    } else {
-                        let _ = self.cmd_tx.send(Cmd::RereviewAgent { repo, number });
-                    }
-                }
-            }
-            "needsyou" => {
-                self.view_mode = 2;
-                self.app.lock_recover().needs_you_loading = true;
-                let _ = self.cmd_tx.send(Cmd::LoadNeedsYou);
-            }
-            "ackagent" => {
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
-                    let _ = self
-                        .cmd_tx
-                        .send(Cmd::AcknowledgeAgentReview { repo, number });
-                }
-            }
-            "answeragent" => {
-                let decision_id = arg.parse().unwrap_or(0);
-                let answer = it.collect::<Vec<_>>().join(" ");
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
-                    let _ = self.cmd_tx.send(Cmd::AnswerAgentDecision {
-                        repo,
-                        number,
-                        decision_id,
-                        execute: true,
-                        answer,
-                    });
-                }
-            }
+            "review" => self.start_standard_review(),
+
             "copyreview" => {
                 let _ = self.cmd_tx.send(Cmd::CopyReview);
             }
@@ -1875,53 +2631,55 @@ impl EguiApp {
             "delpr" => self.delete_selected(),
             "confirmdel" => self.confirm_delete(),
             "cleartomb" => self.clear_tombstones(),
-            // 排序 / 快筛 / 组折叠
+            // Group / 全字段排序 / 显式 checked / 快筛 / 组折叠
             "sort" => self.header_clicked(arg),
-            "highscore" => {
-                let mut a = self.app.lock_recover();
-                a.min_score = if a.min_score > 0.0 {
-                    0.0
-                } else {
-                    pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD as f32
+            "sortdir" => self.toggle_sort_direction(),
+            "group" => {
+                self.group_mode = match arg {
+                    "repo" | "repository" => ui_list_model::GroupMode::Repository,
+                    "priority" => ui_list_model::GroupMode::Priority,
+                    _ => ui_list_model::GroupMode::Status,
                 };
-                recompute_flat(&mut a);
+                self.refresh_list_view();
+            }
+            "check" => {
+                let index: usize = arg.parse().unwrap_or(0);
+                let key = self.app.lock_recover().view_visible.get(index).cloned();
+                if let Some(key) = key {
+                    let checked = self.app.lock_recover().selection.contains(&key);
+                    self.row_checked(key, !checked);
+                }
+            }
+            "focusdetail" => self.detail_focused = !self.detail_focused,
+            "file" => {
+                let index: usize = arg.parse().unwrap_or(0);
+                self.selected_file = (index < self.diff_files.len()).then_some(index);
+                self.diff_offset = 0;
+            }
+            "diffnext" => {
+                if let Some(index) = self.selected_file {
+                    let total = self
+                        .diff_files
+                        .get(index)
+                        .map_or(0, |file| file.lines.len());
+                    let page = ui_detail_model::diff_page(total, self.diff_offset);
+                    if let Some(next) = page.next {
+                        self.diff_offset = next;
+                    }
+                }
+            }
+            "highscore" => {
+                {
+                    let mut a = self.app.lock_recover();
+                    a.min_score = if a.min_score > 0.0 {
+                        0.0
+                    } else {
+                        pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD as f32
+                    };
+                }
+                self.refresh_list_view();
             }
             "collapse" => self.group_toggled(arg),
-            // 列宽调整（与表头拖拽同一赋值路径）：colwidth <列idx> <宽>
-            "colgrid" => self.show_col_grid = !self.show_col_grid,
-            // 拖拽调宽（与把手 Sense::drag 同语义：三分支调宽 + 记拖拽时刻抑制点击排序）
-            "coldrag" => {
-                let i: usize = arg.parse().unwrap_or(0);
-                let dx: f32 = it.next().unwrap_or("0").parse().unwrap_or(0.0);
-                let n = ui_list::COL_SPECS.len();
-                if let Some(spec) = ui_list::COL_SPECS.get(i) {
-                    let dragged = if spec.flex {
-                        self.col_widths[i + 1] =
-                            (self.col_widths[i + 1] - dx).max(ui_list::COL_SPECS[i + 1].min_w);
-                        true
-                    } else if ui_list::COL_SPECS.get(i + 1).is_some_and(|s| s.flex) {
-                        self.col_widths[i] = (self.col_widths[i] + dx).max(spec.min_w);
-                        true
-                    } else if i + 1 < n {
-                        ui_list::apply_pair_drag(&mut self.col_widths, i, dx);
-                        true
-                    } else {
-                        false
-                    };
-                    if dragged {
-                        self.header_drag_at = Some(std::time::Instant::now());
-                    }
-                }
-            }
-            "colwidth" => {
-                let i: usize = arg.parse().unwrap_or(0);
-                let w: f32 = it.next().unwrap_or("0").parse().unwrap_or(0.0);
-                if let Some(spec) = ui_list::COL_SPECS.get(i) {
-                    if !spec.flex && w > 0.0 {
-                        self.col_widths[i] = w.max(spec.min_w);
-                    }
-                }
-            }
             // 托盘
             "hide" => {
                 #[cfg(windows)]
@@ -1996,25 +2754,40 @@ impl EguiApp {
             "filter": a.filter,
             "sort_col": a.sort_col,
             "sort_asc": a.sort_asc,
-            "col_widths": self.col_widths,
-            "header_drag_age_ms": self.header_drag_at.map(|t| t.elapsed().as_millis() as u64),
+            "group_mode": format!("{:?}", self.group_mode),
+            "list_loading": self.list_loading,
+            "list_error": self.list_error,
+            "batch_pending": self.batch_pending,
             "wants_keyboard": self.last_wants_keyboard,
             "focus_id": self.last_focus_id.clone(),
             "min_score": a.min_score,
+            "detail_open": self.detail_is_open(),
+            "panel_requested_repo": self.panel_requested.as_ref().map(|request| request.repo.clone()),
+            "panel_requested_number": self.panel_requested.as_ref().map(|request| request.number),
+            "panel_requested_profile": self.panel_requested.as_ref().map(|request| request.profile.clone()),
+            "panel_requested_generation": self.panel_requested.as_ref().map(|request| request.generation),
+            "detail_focused": self.detail_focused,
+            "detail_pending": self.detail_pending,
             "panel_open": self.panel.is_some(),
+            "panel_loading": self.panel_loading,
+            "panel_error": self.panel_error,
             "panel_tab": self.panel_tab,
             "panel_repo": self.panel.as_ref().map(|p| p.repo.clone()),
             "panel_number": self.panel.as_ref().map(|p| p.number),
             "panel_review_has": self.panel.as_ref().map(|p| p.review.has),
             "panel_review_status": self.panel.as_ref().map(|p| p.review_status.clone()),
             "panel_review_progress": self.panel.as_ref().map(|p| p.review_progress.clone()),
-            "agent_review_status": self.panel.as_ref().map(|p| p.agent_review.status.clone()),
-            "agent_reviewed_head": self.panel.as_ref().map(|p| p.agent_review.reviewed_head_sha.clone()),
-            "agent_requested_head": self.panel.as_ref().map(|p| p.agent_review.requested_head_sha.clone()),
-            "agent_session_id": self.panel.as_ref().map(|p| p.agent_review.session_id.clone()),
-            "agent_findings": self.panel.as_ref().map(|p| p.agent_review.findings.len()),
-            "agent_decisions": self.panel.as_ref().map(|p| p.agent_review.decisions.len()),
-            "needs_you_count": a.needs_you.len(),
+            "selected_file": self.selected_file,
+            "diff_offset": self.diff_offset,
+            "diff_loading": self.diff_loading,
+            "diff_loaded": self.diff_loaded,
+            "diff_error": self.diff_error,
+            "diff_last_request_id": self.diff_request_id,
+            "diff_active_request_id": self.diff_request.active.as_ref().map(|request| request.request_id),
+            "diff_finished_request_id": self.diff_request.finished.as_ref().map(|request| request.request_id),
+            "diff_request_profile": self.diff_request.active.as_ref().map(|request| request.profile.clone()),
+            "diff_request_generation": self.diff_request.active.as_ref().map(|request| request.generation),
+            "diff_request_head": self.diff_request.active.as_ref().map(|request| request.head_sha.clone()),
             "review_elapsed_secs": self.review_run_started.map(|started| started.elapsed().as_secs()),
             "kimi_terminal_active": self.kimi_terminal.is_some(),
             "kimi_terminal_preparing": self.kimi_terminal_preparing,
@@ -2048,12 +2821,21 @@ impl EguiApp {
             "nd_open": self.nd_open,
             "nd_tab": self.nd_tab,
             "nd_loading": self.nd_loading,
+            "nd_error": self.nd_error,
+            "nd_thread_id": self.nd_request.as_ref().map(|request| request.thread_id.clone()),
+            "nd_request_id": self.nd_request.as_ref().map(|request| request.request_id),
             "nd_convo": self.nd_convo.len(),
             "nd_files": self.nd_files.len(),
             "nd_diff": self.nd_diff.len(),
+            "nd_diff_active_request_id": self.nd_diff_request.active.as_ref().map(|request| request.request_id),
+            "nd_diff_finished_request_id": self.nd_diff_request.finished.as_ref().map(|request| request.request_id),
+            "nd_diff_loading": self.nd_diff_loading,
+            "nd_diff_error": self.nd_diff_error,
             "settings_open": self.settings_open,
             "import_url_open": self.import_url_open,
             "import_url_buf": self.import_url_buf,
+            "import_pending": self.import_pending,
+            "import_error": self.import_error,
             "dialog_error": self.dialog_error,
             "settings_tab": self.settings_tab,
             "web_bind": self.s_web_bind,
@@ -2210,8 +2992,12 @@ impl EguiApp {
             self.perform_action(&ctx, action);
             return;
         }
-        // "/" 聚焦搜索框
+        // "/" 回到 PR 列表并聚焦搜索；不让焦点落到覆盖层后的隐藏输入框。
         if ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
+            if self.detail_is_open() {
+                self.close_pr_panel();
+            }
+            self.view_mode = 0;
             ctx.memory_mut(|m| m.request_focus(ui_list::search_id()));
         }
     }
@@ -2316,21 +3102,28 @@ impl eframe::App for EguiApp {
             theme::paint_background(&ctx, &current_theme);
         }
 
-        // ── 布局：顶栏 / 状态栏 /（选中条）/ 中央视图 ──
+        // ── 布局：顶栏 / 状态栏 / 中央视图；详情最后覆盖，模态仍在其上 ──
         ui_list::top_bar(self, ui);
         ui_list::status_bar(self, ui);
-        ui_list::selection_bar(self, ui);
         match self.view_mode {
             0 => {
+                let replace_list = self.detail_is_open()
+                    && (self.detail_focused || ui.available_width() <= 1080.0);
+                if !replace_list {
+                    ui_list::pr_list_view(self, ui);
+                }
                 ui_detail::detail_panel(self, ui);
-                ui_list::pr_list_view(self, ui);
             }
             1 => {
+                let replace_inbox = self.nd_open && ui.available_width() <= 1080.0;
                 ui_inbox::notif_preview(self, ui);
-                ui_inbox::inbox_view(self, ui);
+                if !replace_inbox {
+                    ui_inbox::inbox_view(self, ui);
+                }
             }
             _ => {
-                ui_agent::needs_you_view(self, ui);
+                self.view_mode = 0;
+                ui_list::pr_list_view(self, ui);
             }
         }
 
@@ -2603,13 +3396,25 @@ fn main() -> anyhow::Result<()> {
                 view_mode: 0,
                 profile_names,
                 filter_buf: String::new(),
-                col_widths: ui_list::default_col_widths(),
-                diff_requested: None,
-                show_col_grid: false,
-                header_drag_at: None,
+                group_mode: Default::default(),
+                list_loading: true,
+                list_error: String::new(),
+                batch_pending: false,
+                diff_request: DiffRequestState::default(),
+                diff_request_id: 0,
+                diff_loading: false,
+                diff_loaded: false,
+                diff_error: String::new(),
+                diff_offset: 0,
+                selected_file: None,
                 last_wants_keyboard: false,
                 last_focus_id: String::new(),
                 panel: None,
+                panel_loading: false,
+                panel_error: String::new(),
+                panel_requested: None,
+                detail_focused: false,
+                detail_pending: false,
                 diff_files: Vec::new(),
                 panel_tab: 0,
                 panel_width_cur: cfg.panel_width.unwrap_or(420.0).max(320.0) as f32,
@@ -2637,9 +3442,15 @@ fn main() -> anyhow::Result<()> {
                 nd_kind_label: String::new(),
                 nd_state: String::new(),
                 nd_loading: false,
+                nd_error: String::new(),
+                nd_request: None,
+                nd_request_id: 0,
                 nd_convo: Vec::new(),
                 nd_files: Vec::new(),
                 nd_diff: Vec::new(),
+                nd_diff_request: DiffRequestState::default(),
+                nd_diff_loading: false,
+                nd_diff_error: String::new(),
                 mar_confirm: None,
                 copy_picker_open: false,
                 delete_confirm: None,
@@ -2686,6 +3497,8 @@ fn main() -> anyhow::Result<()> {
                 onboarding_dismissed: false,
                 import_url_open: false,
                 import_url_buf: String::new(),
+                import_pending: false,
+                import_error: String::new(),
                 allow_close: false,
                 #[cfg(windows)]
                 tray: Some(tray),
@@ -2806,12 +3619,234 @@ mod tests {
     }
 
     #[test]
-    fn page_size_uses_view_row_height_and_current_viewport() {
-        assert_eq!(page_rows_for(0, 600.0), 19);
+    fn page_size_uses_readable_row_height_and_current_viewport() {
+        assert_eq!(page_rows_for(0, 600.0), 5);
         assert_eq!(page_rows_for(1, 600.0), 15);
-        assert_eq!(page_rows_for(0, 760.0), 25);
+        assert_eq!(page_rows_for(0, 760.0), 7);
         assert_eq!(page_rows_for(1, 760.0), 20);
         assert_eq!(page_rows_for(0, 100.0), 1);
+        assert_eq!(page_rows_for_layout(0, 600.0, 900.0), 4);
+        assert_eq!(page_rows_for_layout(0, 600.0, 500.0), 3);
+    }
+
+    #[test]
+    fn detail_overlay_blocks_background_list_actions() {
+        assert!(detail_blocks_list_actions(0, true));
+        assert!(!detail_blocks_list_actions(0, false));
+        assert!(!detail_blocks_list_actions(1, true));
+    }
+
+    #[test]
+    fn localized_status_prefixes_cover_list_and_import_only() {
+        for lang in ["zh", "en"] {
+            let message = trf(lang, "list_load_failed", &["offline"]);
+            assert!(EguiApp::status_is(lang, "list_load_failed", &message));
+            assert!(!EguiApp::status_is(lang, "added_review", &message));
+        }
+    }
+
+    fn settlement(code: &'static str) -> ReviewSettlement {
+        ReviewSettlement {
+            profile: "local".into(),
+            generation: 7,
+            repo: "o/r".into(),
+            number: 42,
+            head_sha: Some("head-1".into()),
+            success: false,
+            code,
+            error: Some(format!("error:{code}")),
+        }
+    }
+
+    #[test]
+    fn immediate_review_rejections_leave_queued_as_failed() {
+        for code in [
+            "llm_not_configured",
+            "review_already_running",
+            "review_slots_full",
+        ] {
+            let mut panel = PanelData {
+                repo: "o/r".into(),
+                number: 42,
+                head_sha: "head-1".into(),
+                review_status: "queued".into(),
+                review_progress: "queued by server".into(),
+                ..Default::default()
+            };
+            assert!(apply_review_settlement_to_panel(
+                &mut panel,
+                &settlement(code),
+                "local",
+                7,
+            ));
+            assert_eq!(panel.review_status, "failed");
+            assert_eq!(panel.review_progress, format!("error:{code}"));
+        }
+    }
+
+    #[test]
+    fn review_settlement_rejects_old_generation_and_old_head() {
+        let mut panel = PanelData {
+            repo: "o/r".into(),
+            number: 42,
+            head_sha: "head-1".into(),
+            review_status: "queued".into(),
+            ..Default::default()
+        };
+        assert!(!apply_review_settlement_to_panel(
+            &mut panel,
+            &settlement("review_failed"),
+            "local",
+            6,
+        ));
+        let mut old_head = settlement("review_failed");
+        old_head.head_sha = Some("head-0".into());
+        assert!(!apply_review_settlement_to_panel(
+            &mut panel, &old_head, "local", 7,
+        ));
+        assert_eq!(panel.review_status, "queued");
+        let mut done = settlement("done");
+        done.success = true;
+        done.error = None;
+        assert!(apply_review_settlement_to_panel(
+            &mut panel, &done, "local", 7,
+        ));
+        assert_eq!(panel.review_status, "done");
+        assert!(panel.review_progress.is_empty());
+    }
+
+    #[test]
+    fn panel_request_requires_explicit_selection_and_current_generation() {
+        let request = PanelRequest {
+            profile: "local".into(),
+            generation: 7,
+            repo: "o/r".into(),
+            number: 42,
+        };
+        let selected = Some(("o/r".into(), 42));
+        assert!(request.allows(&selected, "local", 7, "o/r", 42));
+        assert!(!request.allows(&None, "local", 7, "o/r", 42));
+        assert!(!request.allows(&selected, "local", 7, "o/r", 43));
+        assert!(!request.allows(&selected, "local", 6, "o/r", 42));
+        assert!(!request.allows(&selected, "other", 7, "o/r", 42));
+    }
+
+    #[test]
+    fn scoped_inbox_requests_isolate_threads_and_late_requests() {
+        let request = ScopedInboxRequest {
+            profile: "local".into(),
+            generation: 7,
+            thread_id: "thread-a".into(),
+            request_id: 11,
+        };
+        assert!(request.allows("local", "thread-a", 11, "local", 7, Some("thread-a"),));
+        assert!(!request.allows("local", "thread-b", 11, "local", 7, Some("thread-b"),));
+        assert!(!request.allows("local", "thread-a", 10, "local", 7, Some("thread-a"),));
+        assert!(!request.allows("local", "thread-a", 11, "local", 6, Some("thread-a"),));
+    }
+
+    fn diff_request(request_id: u64) -> DiffRequest {
+        DiffRequest {
+            profile: "local".into(),
+            generation: 7,
+            request_id,
+            repo: "o/r".into(),
+            number: 42,
+            head_sha: "head-1".into(),
+        }
+    }
+
+    #[test]
+    fn scoped_diff_ids_increase_and_results_require_full_identity() {
+        let mut counter = 0;
+        assert_eq!(next_diff_request_id(&mut counter), 1);
+        assert_eq!(next_diff_request_id(&mut counter), 2);
+        assert_eq!(next_diff_request_id(&mut counter), 3);
+        for (profile, generation, request_id, repo, number, head, current_head) in [
+            ("other", 7, 2, "o/r", 42, "head-1", "head-1"),
+            ("local", 6, 2, "o/r", 42, "head-1", "head-1"),
+            ("local", 7, 1, "o/r", 42, "head-1", "head-1"),
+            ("local", 7, 2, "o/other", 42, "head-1", "head-1"),
+            ("local", 7, 2, "o/r", 43, "head-1", "head-1"),
+            ("local", 7, 2, "o/r", 42, "head-0", "head-1"),
+            ("local", 7, 2, "o/r", 42, "head-1", "head-0"),
+        ] {
+            let mut state = DiffRequestState::default();
+            state.begin(diff_request(2));
+            assert!(
+                state
+                    .accept(
+                        profile,
+                        generation,
+                        request_id,
+                        repo,
+                        number,
+                        head,
+                        "local",
+                        7,
+                        current_head,
+                        false,
+                    )
+                    .is_none(),
+                "mismatch must not consume request: {profile} {generation} {request_id} {repo} {number} {head} {current_head}"
+            );
+            assert_eq!(state.active, Some(diff_request(2)));
+        }
+    }
+
+    #[test]
+    fn newer_diff_success_blocks_older_failure_and_consumes_request() {
+        let mut state = DiffRequestState::default();
+        state.begin(diff_request(1));
+        state.begin(diff_request(2));
+        assert!(
+            state
+                .accept(
+                    "local", 7, 1, "o/r", 42, "head-1", "local", 7, "head-1", true
+                )
+                .is_none()
+        );
+        assert_eq!(state.active, Some(diff_request(2)));
+        assert_eq!(
+            state.accept(
+                "local", 7, 2, "o/r", 42, "head-1", "local", 7, "head-1", false,
+            ),
+            Some(diff_request(2))
+        );
+        assert!(state.active.is_none());
+        assert_eq!(state.finished, Some(diff_request(2)));
+        assert!(
+            state
+                .accept(
+                    "local", 7, 1, "o/r", 42, "head-1", "local", 7, "head-1", true
+                )
+                .is_none()
+        );
+        assert!(!state.should_request("o/r", 42, "head-1"));
+        assert!(state.should_request("o/r", 42, "head-2"));
+    }
+
+    #[test]
+    fn scoped_diff_failure_also_consumes_only_matching_request() {
+        let mut state = DiffRequestState::default();
+        state.begin(diff_request(3));
+        assert_eq!(
+            state.accept("local", 7, 3, "o/r", 42, "", "local", 7, "head-1", true,),
+            Some(diff_request(3))
+        );
+        assert!(state.active.is_none());
+        assert_eq!(state.finished, Some(diff_request(3)));
+    }
+
+    #[test]
+    fn escape_closes_detail_then_checked_then_primary_selection() {
+        assert_eq!(escape_action(true, true, true), EscapeAction::CloseDetail);
+        assert_eq!(escape_action(false, true, true), EscapeAction::ClearChecked);
+        assert_eq!(
+            escape_action(false, false, true),
+            EscapeAction::ClearSelected
+        );
+        assert_eq!(escape_action(false, false, false), EscapeAction::None);
     }
 
     #[test]

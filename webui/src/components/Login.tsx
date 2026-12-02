@@ -6,7 +6,7 @@ import { Brand } from './Brand';
 interface LoginProps {
   busy: boolean;
   error: string | null;
-  onLogin: (token: string) => Promise<void>;
+  onLogin: (token: string) => Promise<boolean>;
 }
 
 export function Login({ busy, error, onLogin }: LoginProps) {
@@ -15,8 +15,7 @@ export function Login({ busy, error, onLogin }: LoginProps) {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!token.trim() || busy) return;
-    await onLogin(token.trim());
-    setToken('');
+    if (await onLogin(token.trim())) setToken('');
   }
 
   return (

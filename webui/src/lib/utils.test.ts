@@ -1,13 +1,19 @@
-import { makeRow } from '../test/fixtures';
+import { makeDetail, makeRow } from '../test/fixtures';
 import {
+  conversationTime,
+  CURRENT_QUALITY_SCORING_VERSION,
   filterPrs,
   formatMetric,
   groupPrs,
+  normalizeCheckState,
   importanceScore,
   isFlagSet,
+  isLegacyReview,
   parseFlexibleList,
   PRIORITIES,
   prId,
+  priorityLabel,
+  priorityDescription,
   qualityScore,
   safeExternalUrl,
   scorePercent,
@@ -126,11 +132,54 @@ describe('PR selectors', () => {
     expect(parseFlexibleList(['acme'])).toEqual(['acme']);
   });
 
-  it('limits priorities to P0-P3 and rejects unsafe external links', () => {
+  it('maps stored priorities to display labels and rejects unsafe external links', () => {
     expect([...PRIORITIES]).toEqual([0, 1, 2, 3]);
+    expect([0, 1, 2, 3].map(priorityLabel)).toEqual(['—', 'P0', 'P1', 'P2']);
+    expect(priorityDescription(0)).toBe('Priority: Clear');
     expect(prId(makeRow())).toBe('acme/orbit#42');
-    expect(sortPrs([makeRow({ number: 1 }), makeRow({ number: 2 })], 'number')[0]?.number).toBe(2);
+    expect(sortPrs([makeRow({ number: 1 }), makeRow({ number: 2 })], 'number').map((row) => row.number)).toEqual([1, 2]);
+    expect(sortPrs([makeRow({ number: 1 }), makeRow({ number: 2 })], 'number', 'desc').map((row) => row.number)).toEqual([2, 1]);
     expect(safeExternalUrl('javascript:alert(1)')).toBeUndefined();
     expect(safeExternalUrl('https://github.com/acme/orbit/pull/42')).toContain('github.com');
+  });
+
+  it('uses repo and number rather than pinned as the tie-break', () => {
+    const rows = [
+      makeRow({ number: 2, pinned: true, score: 8 }),
+      makeRow({ number: 1, pinned: false, score: 8 }),
+    ];
+    expect(sortPrs(rows, 'score').map((row) => row.number)).toEqual([1, 2]);
+  });
+
+  it('treats legacy_score as a boolean and never coerces false to zero', () => {
+    const review = { ...makeDetail().review, has: true, scoring_version: CURRENT_QUALITY_SCORING_VERSION };
+    expect(isLegacyReview({ ...review, legacy_score: false })).toBe(false);
+    expect(isLegacyReview({ ...review, legacy_score: true })).toBe(true);
+    expect(isLegacyReview({ ...review, scoring_version: 'v1', legacy_score: false })).toBe(false);
+    expect(isLegacyReview({ ...review, scoring_version: 'v1', legacy_score: null })).toBe(true);
+  });
+
+  it('uses raw conversation timestamps when available and preserves preformatted time otherwise', () => {
+    const raw_time = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    expect(conversationTime({ time: '1h', raw_time })).toBe('2h');
+    expect(conversationTime({ time: '3d' })).toBe('3d');
+  });
+
+  it('normalizes current and legacy check states consistently', () => {
+    expect(normalizeCheckState({ conclusion: 'neutral' })).toBe('success');
+    expect(normalizeCheckState({ conclusion: 'skipped' })).toBe('success');
+    expect(normalizeCheckState({ status: 'completed', conclusion: 'timed_out' })).toBe('failure');
+    expect(normalizeCheckState({ status: 'in_progress', conclusion: null })).toBe('pending');
+    expect(normalizeCheckState({ status: 'completed', conclusion: 'failure', normalized: 'pending' })).toBe('pending');
+  });
+
+  it('uses display priority labels for priority groups', () => {
+    const groups = groupPrs([
+      makeRow({ number: 1, priority: 0 }),
+      makeRow({ number: 2, priority: 1 }),
+      makeRow({ number: 3, priority: 2 }),
+      makeRow({ number: 4, priority: 3 }),
+    ], 'priority');
+    expect(groups.map((group) => group.label)).toEqual(['—', 'P0', 'P1', 'P2']);
   });
 });
