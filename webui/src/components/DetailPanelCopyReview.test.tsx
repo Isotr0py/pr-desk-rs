@@ -27,8 +27,6 @@ function panel(detail: PrDetail) {
     language="en"
     theme="dark"
     pending={new Set()}
-    reviewDraft={{ text: '', anchor: {} }}
-    reviewError={null}
     status="pending"
     focused={false}
     onToggleFocus={vi.fn()}
@@ -37,9 +35,6 @@ function panel(detail: PrDetail) {
     onPatch={vi.fn()}
     onRefresh={vi.fn()}
     onReview={vi.fn()}
-    onReviewDraftChange={vi.fn()}
-    onReviewInteraction={vi.fn().mockResolvedValue(true)}
-    onRetryReviewInteraction={vi.fn().mockResolvedValue(true)}
   />;
 }
 

@@ -9,10 +9,11 @@ mod state;
 
 pub use crate::review_view::{
     IMPORTANCE_GROUP_ORDER, ImportanceFactorProps, ImportanceGroupProps, ImportanceProps,
-    OcrCommentRow, ReviewMarkdown, ReviewProps, importance_groups, review_props_from_bundle,
+    OcrCommentRow, ReviewMarkdown, ReviewProps, importance_groups,
 };
 pub use detail::{
-    PlainConvoEntry, PrDetail, PrDetailData, PrDetailErrors, PrDetailResponse, PrDetailSections,
+    AgentDecisionRow, AgentFindingRow, AgentReviewProps, PlainConvoEntry, PrDetail, PrDetailData,
+    PrDetailErrors, PrDetailResponse, PrDetailSections,
 };
 pub use list::{PrList, PrListResponse, PrListRow};
 pub use notification::{

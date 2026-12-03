@@ -1,6 +1,7 @@
 //! pr-desk-rs 库：本地 SQLite、GitHub 拉取、同步引擎、diff 解析、行分组。
 //! UI 无关的纯逻辑都在库里（可用 `cargo test --lib` 单独测试，不编译 egui UI）。
 
+pub mod agent_review;
 pub mod circle_crop;
 pub mod config;
 pub mod db;
@@ -10,7 +11,6 @@ pub mod i18n;
 pub mod importance;
 pub mod importance_llm;
 pub mod ocr;
-pub mod review;
 pub mod review_view;
 pub mod reviewer;
 pub mod selection;

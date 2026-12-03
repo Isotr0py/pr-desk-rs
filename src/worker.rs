@@ -45,17 +45,6 @@ struct TaskIdentity {
     number: i64,
 }
 
-#[derive(Debug)]
-pub(crate) struct ReviewPrNotFound;
-
-impl std::fmt::Display for ReviewPrNotFound {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("pull request not found")
-    }
-}
-
-impl std::error::Error for ReviewPrNotFound {}
-
 const SYNC_GENERATION: i64 = 0;
 
 fn endpoint_of(cfg: &Config) -> String {
@@ -99,8 +88,6 @@ fn bump_generation(a: &mut App) {
     a.gh_refreshing = false;
     a.sync_inflight = false;
     a.assigned_sync_inflight = false;
-    let _ =
-        pr_desk_rs::review::store::interrupt_active_runs(&a.db, "profile or generation changed");
     for (_, flags) in a.background_cancels.drain() {
         for flag in flags {
             flag.store(true, Ordering::Relaxed);
@@ -136,10 +123,6 @@ fn mutation_scope(a: &App) -> MutationScope {
 fn mutation_command_identity(command: &Cmd) -> (String, i64) {
     match command {
         Cmd::RunReview { repo, number }
-        | Cmd::RunReviewInteraction {
-            request: pr_desk_rs::review::store::ReviewInteraction { repo, number, .. },
-            ..
-        }
         | Cmd::AddNotifReview { repo, number, .. }
         | Cmd::FetchPrMeta { repo, number }
         | Cmd::FetchPrLive { repo, number, .. }
@@ -159,26 +142,7 @@ fn reject_scoped_mutation(
 ) {
     let (repo, number) = mutation_command_identity(command);
     let error = mismatch.to_string();
-    if let Cmd::RunReviewInteraction {
-        request,
-        preparation,
-    } = command
-    {
-        send(
-            msg_tx,
-            Msg::ReviewInteractionSettled(ReviewInteractionSettlement {
-                profile: scope.profile.clone(),
-                generation: scope.generation,
-                run_id: preparation.run.as_ref().map(|run| run.id.clone()),
-                client_id: request.client_id.clone(),
-                repo,
-                number,
-                head_sha: preparation.run.as_ref().map(|run| run.head_sha.clone()),
-                status: "failed".into(),
-                error: Some(error),
-            }),
-        );
-    } else if matches!(command, Cmd::RunReview { .. }) {
+    if matches!(command, Cmd::RunReview { .. }) {
         send(
             msg_tx,
             Msg::ReviewSettled(ReviewSettlement {
@@ -889,21 +853,6 @@ where
     }
 }
 
-pub(crate) fn prepare_review_interaction(
-    app: &Arc<Mutex<App>>,
-    request: &pr_desk_rs::review::store::ReviewInteraction,
-) -> anyhow::Result<pr_desk_rs::review::store::InteractionPreparation> {
-    review::prepare_interaction(app, request)
-}
-
-pub(crate) fn prepare_review_interaction_scoped(
-    app: &Arc<Mutex<App>>,
-    request: &pr_desk_rs::review::store::ReviewInteraction,
-    expected: &MutationScope,
-) -> anyhow::Result<pr_desk_rs::review::store::InteractionPreparation> {
-    review::prepare_interaction_scoped(app, request, expected)
-}
-
 pub(in crate::worker) async fn run_review_task(
     cfg: &Config,
     llm: &LlmSettings,
@@ -913,93 +862,6 @@ pub(in crate::worker) async fn run_review_task(
     identity: &TaskIdentity,
 ) -> bool {
     review::run_review_task(cfg, llm, g, app, msg_tx, identity).await
-}
-
-struct PendingInteraction {
-    identity: TaskIdentity,
-    request: pr_desk_rs::review::store::ReviewInteraction,
-    preparation: pr_desk_rs::review::store::InteractionPreparation,
-}
-
-fn pump_pending_interactions(
-    app: &Arc<Mutex<App>>,
-    msg_tx: &mpsc::Sender<Msg>,
-    cmd_tx: &UnboundedSender<Cmd>,
-    queue: &mut VecDeque<PendingInteraction>,
-) {
-    loop {
-        let Some(pending) = queue.front() else {
-            return;
-        };
-        if !scope_matches(&app.lock_recover(), &pending.identity.scope) {
-            queue.pop_front();
-            continue;
-        }
-        let cfg = app.lock_recover().cfg.clone();
-        let Some(llm) = LlmSettings::from_config(&cfg) else {
-            let pending = queue.pop_front().expect("front checked");
-            review::fail_interaction(
-                app,
-                msg_tx,
-                &pending.identity,
-                &pending.preparation,
-                "llm_not_configured",
-                tr(&cfg.language, "llm_not_configured").into(),
-            );
-            continue;
-        };
-        let slots = app.lock_recover().review_slots.clone();
-        if slots
-            .lock_recover()
-            .try_acquire(
-                &pending.identity.scope.profile,
-                &pending.identity.repo,
-                pending.identity.number,
-            )
-            .is_err()
-        {
-            return;
-        }
-        let pending = queue.pop_front().expect("front checked");
-        let app2 = app.clone();
-        let tx = msg_tx.clone();
-        let cmd2 = cmd_tx.clone();
-        tokio::spawn(async move {
-            let guard = SlotGuard {
-                slots,
-                profile: pending.identity.scope.profile.clone(),
-                repo: pending.identity.repo.clone(),
-                number: pending.identity.number,
-            };
-            match github::GitHub::new(cfg.token(), &cfg.proxy) {
-                Ok(g) => {
-                    review::run_interaction_task(
-                        &cfg,
-                        &llm,
-                        &g,
-                        &app2,
-                        &tx,
-                        &pending.identity,
-                        pending.request,
-                        pending.preparation,
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    review::fail_interaction(
-                        &app2,
-                        &tx,
-                        &pending.identity,
-                        &pending.preparation,
-                        "github_client_init_failed",
-                        error.to_string(),
-                    );
-                }
-            }
-            drop(guard);
-            let _ = cmd2.send(Cmd::ReviewSlotReleased);
-        });
-    }
 }
 
 type AutoReviewKey = (String, String, i64);
@@ -1165,6 +1027,578 @@ fn pump_auto_reviews(
             Err(SlotError::AlreadyRunning) => index += 1,
             Err(SlotError::AtCapacity) => break,
         }
+    }
+}
+
+// ── Kimi agent 深审 ──
+
+type AgentRunning = std::collections::HashMap<
+    String,
+    std::collections::HashMap<i64, (String, i64, Arc<std::sync::atomic::AtomicBool>)>,
+>;
+
+fn notify_agent_review(msg_tx: &mpsc::Sender<Msg>, profile: &str, repo: &str, number: i64) {
+    send(
+        msg_tx,
+        Msg::AgentReviewUpdated {
+            profile: profile.to_string(),
+            repo: repo.to_string(),
+            number,
+        },
+    );
+}
+
+async fn agent_git_output(
+    worktree: &std::path::Path,
+    args: &[&str],
+) -> anyhow::Result<std::process::Output> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .output(),
+    )
+    .await??;
+    if !output.status.success() {
+        anyhow::bail!(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(output)
+}
+
+async fn incremental_agent_diff(
+    worktree: &std::path::Path,
+    parent: &str,
+    head: &str,
+) -> Option<String> {
+    agent_git_output(worktree, &["merge-base", "--is-ancestor", parent, head])
+        .await
+        .ok()?;
+    let output = agent_git_output(worktree, &["diff", "--unified=20", parent, head])
+        .await
+        .ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn edit_snapshot_is_approved(run: &Value, snapshot: &github::PrSnapshot) -> bool {
+    run["kind"].as_str() != Some("edit")
+        || (run["base_sha"].as_str() == Some(snapshot.base_sha.as_str())
+            && run["head_sha"].as_str() == Some(snapshot.head_sha.as_str()))
+}
+
+async fn execute_agent_run(
+    cfg: Config,
+    gh: github::GitHub,
+    profile: String,
+    run: Value,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    msg_tx: mpsc::Sender<Msg>,
+) -> anyhow::Result<()> {
+    let run_id = run["id"].as_i64().unwrap_or(0);
+    let repo = run["repo"].as_str().unwrap_or("").to_string();
+    let number = run["number"].as_i64().unwrap_or(0);
+    let db_path = profile_db_path(&pr_desk_rs::data_dir(), &profile);
+    let db = Db::open(&db_path)?;
+    let snapshot = gh.fetch_pr_snapshot(&repo, number).await?;
+    if !edit_snapshot_is_approved(&run, &snapshot) {
+        db.supersede_agent_run(run_id, "approved head changed before edit")?;
+        anyhow::bail!("批准的 head 已变化，edit_code 未启动");
+    }
+    db.put_diff_for_head(&repo, number, &snapshot.head_sha, &snapshot.diff)?;
+    db.conn.execute(
+        "UPDATE prs SET head_sha=?1 WHERE repo=?2 AND number=?3",
+        rusqlite::params![snapshot.head_sha, repo, number],
+    )?;
+    let git_snapshot = ocr::build_ocr_git_snapshot(
+        &cfg,
+        &repo,
+        &snapshot.meta,
+        &snapshot.diff,
+        &cfg.kimi_workspace_root_path(),
+        &mut |_| {},
+        &cfg.language,
+        Some(cancel.clone()),
+    )
+    .await?;
+    let workspace_path =
+        ocr::create_agent_worktree(&git_snapshot, Some(&cancel), &cfg.language).await?;
+    let workspace = workspace_path.to_string_lossy().into_owned();
+    if !db.prepare_agent_run_snapshot(run_id, &snapshot.base_sha, &snapshot.head_sha, &workspace)? {
+        anyhow::bail!("agent run 已被其他任务取代");
+    }
+    if !db.mark_agent_run_running(run_id)? {
+        anyhow::bail!("agent run 无法启动");
+    }
+    notify_agent_review(&msg_tx, &profile, &repo, number);
+    let run = db
+        .get_agent_run(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("agent run 在启动后消失"))?;
+    let current = db.load_agent_review(&repo, number)?.unwrap_or(run.clone());
+    let kind = run["kind"].as_str().unwrap_or("initial").to_string();
+    let parent = run["parent_head_sha"].as_str().map(str::to_string);
+    let incremental = if let Some(parent_sha) = parent.as_deref() {
+        let diff =
+            incremental_agent_diff(git_snapshot.path(), parent_sha, &snapshot.head_sha).await;
+        if diff.is_none() && !db.set_agent_run_parent(run_id, None)? {
+            anyhow::bail!("增量 parent 不可用且无法回退为完整评审");
+        }
+        diff
+    } else {
+        None
+    };
+    let effective_parent = if parent.is_some() && incremental.is_some() {
+        parent.as_deref()
+    } else {
+        None
+    };
+    let previous = db
+        .list_agent_findings(&repo, number)?
+        .into_iter()
+        .filter(|finding| matches!(finding["status"].as_str(), Some("open") | Some("stale")))
+        .collect::<Vec<_>>();
+    let previous_json = (!previous.is_empty())
+        .then(|| serde_json::to_string_pretty(&previous))
+        .transpose()?;
+    let mut prompt = pr_desk_rs::agent_review::build_review_prompt(
+        &snapshot,
+        effective_parent,
+        incremental.as_deref(),
+        previous_json.as_deref(),
+    );
+    let decisions = db.list_agent_decisions(&repo, number)?;
+    let answered = decisions
+        .iter()
+        .filter(|decision| decision["status"].as_str() == Some("answered"))
+        .map(|decision| {
+            serde_json::json!({
+                "kind": decision["kind"],
+                "title": decision["title"],
+                "answer": decision["answer"],
+            })
+        })
+        .collect::<Vec<_>>();
+    if !answered.is_empty() {
+        prompt.push_str("\n用户已经回答此前的决策，请在原任务上继续：\n");
+        prompt.push_str(&serde_json::to_string_pretty(&answered)?);
+    }
+    let allow_edit = kind == "edit";
+    if allow_edit {
+        prompt.push_str(
+            "\n用户已明确批准这一次 edit_code。只能修改当前 PR worktree，完成后如实验证并输出报告；不得 push、merge 或发布评论。",
+        );
+    }
+    let session_id = current["session_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| run["session_id"].as_str().map(str::to_string));
+    let request = pr_desk_rs::agent_review::AgentRunRequest {
+        cli_path: std::path::PathBuf::from(&cfg.kimi_cli_path),
+        cwd: workspace_path,
+        prompt,
+        session_id,
+        allow_edit,
+        timeout: std::time::Duration::from_secs(30 * 60),
+    };
+    let mut progress = |_text: String| {};
+    let outcome = pr_desk_rs::agent_review::run_kimi(
+        request,
+        &snapshot,
+        effective_parent,
+        &mut progress,
+        cancel,
+    )
+    .await?;
+    if let Some(session_id) = outcome.session_id {
+        db.set_agent_run_session(run_id, &session_id)?;
+    }
+    if !db.apply_agent_report(run_id, &outcome.report)? {
+        anyhow::bail!("agent 报告到达时基线已变化，已仅保留历史记录");
+    }
+    if kind != "edit" {
+        db.mark_local_review_success(&repo, number)?;
+    }
+    Ok(())
+}
+
+fn spawn_agent_run(
+    cfg: Config,
+    gh: github::GitHub,
+    msg_tx: mpsc::Sender<Msg>,
+    cmd_tx: UnboundedSender<Cmd>,
+    profile: String,
+    run: Value,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let run_id = run["id"].as_i64().unwrap_or(0);
+        let repo = run["repo"].as_str().unwrap_or("").to_string();
+        let number = run["number"].as_i64().unwrap_or(0);
+        let cancelled = cancel.clone();
+        let result = execute_agent_run(cfg, gh, profile.clone(), run, cancel, msg_tx.clone()).await;
+        if let Ok(db) = Db::open(&profile_db_path(&pr_desk_rs::data_dir(), &profile)) {
+            match result {
+                Ok(()) => {}
+                Err(_error) if cancelled.load(std::sync::atomic::Ordering::Relaxed) => {
+                    let _ = db.cancel_agent_run(run_id);
+                }
+                Err(error) => {
+                    let _ = db.fail_agent_run(run_id, &error.to_string());
+                }
+            }
+        }
+        notify_agent_review(&msg_tx, &profile, &repo, number);
+        let _ = cmd_tx.send(Cmd::AgentRunSettled { profile, run_id });
+    });
+}
+
+fn pump_agent_reviews(
+    app: &Arc<Mutex<App>>,
+    msg_tx: &mpsc::Sender<Msg>,
+    cmd_tx: &UnboundedSender<Cmd>,
+    running: &mut AgentRunning,
+) {
+    loop {
+        let (cfg, profile, run) = {
+            let a = app.lock_recover();
+            let profile = a.cfg.active_profile.clone();
+            let capacity = a.cfg.agent_review_concurrency as usize;
+            if running
+                .get(&profile)
+                .is_some_and(|tasks| tasks.len() >= capacity)
+            {
+                break;
+            }
+            let run = a.db.next_agent_run().ok().flatten();
+            (a.cfg.clone(), profile, run)
+        };
+        let Some(run) = run else {
+            break;
+        };
+        let run_id = run["id"].as_i64().unwrap_or(0);
+        let repo = run["repo"].as_str().unwrap_or("").to_string();
+        let number = run["number"].as_i64().unwrap_or(0);
+        let profile_tasks = running.entry(profile.clone()).or_default();
+        if profile_tasks.contains_key(&run_id)
+            || profile_tasks
+                .values()
+                .any(|(active_repo, active_number, _)| {
+                    active_repo == &repo && *active_number == number
+                })
+        {
+            break;
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        profile_tasks.insert(run_id, (repo, number, cancel.clone()));
+        let Some(gh) = github::GitHub::new(cfg.token(), &cfg.proxy).ok() else {
+            if let Ok(db) = Db::open(&profile_db_path(&pr_desk_rs::data_dir(), &profile)) {
+                let _ = db.fail_agent_run(run_id, "GitHub 客户端初始化失败");
+            }
+            profile_tasks.remove(&run_id);
+            continue;
+        };
+        spawn_agent_run(
+            cfg,
+            gh,
+            msg_tx.clone(),
+            cmd_tx.clone(),
+            profile,
+            run,
+            cancel,
+        );
+    }
+}
+
+fn load_needs_you_rows(app: &Arc<Mutex<App>>) -> Vec<NeedsYouRow> {
+    let a = app.lock_recover();
+    let reviews = a.db.list_needs_you().unwrap_or_default();
+    let mut rows = Vec::new();
+    for review in reviews {
+        let repo = review["repo"].as_str().unwrap_or("").to_string();
+        let number = review["number"].as_i64().unwrap_or(0);
+        let reasons = review["reasons"].as_array().cloned().unwrap_or_default();
+        if reasons.iter().any(|reason| reason == "open_decision") {
+            for decision in
+                a.db.list_agent_decisions(&repo, number)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|decision| decision["status"].as_str() == Some("open"))
+            {
+                let decision = agent_decision_row(&decision);
+                rows.push(NeedsYouRow {
+                    kind: "decision".into(),
+                    repo: repo.clone(),
+                    number,
+                    title: decision.title.clone(),
+                    detail: decision.context.clone(),
+                    run_id: decision.run_id,
+                    decision_id: decision.id,
+                    decision_kind: decision.kind.clone(),
+                    options: decision.options,
+                });
+            }
+        }
+        for (reason, kind) in [
+            ("unacknowledged", "completed"),
+            ("failed", "failed"),
+            ("stale", "stale"),
+            ("ci_failure", "ci_failure"),
+        ] {
+            if !reasons.iter().any(|value| value == reason) {
+                continue;
+            }
+            let title = match kind {
+                "failed" => review["error"].as_str().unwrap_or("agent review failed"),
+                "stale" => "PR has new commits",
+                "ci_failure" => "CI failed on the reviewed head",
+                _ => review["summary"]
+                    .as_str()
+                    .unwrap_or("agent review completed"),
+            };
+            rows.push(NeedsYouRow {
+                kind: kind.into(),
+                repo: repo.clone(),
+                number,
+                title: title.chars().take(240).collect(),
+                detail: review["validation"].as_str().unwrap_or("").into(),
+                run_id: review["active_run_id"].as_i64().unwrap_or(0),
+                ..Default::default()
+            });
+        }
+    }
+    rows
+}
+
+fn agent_decision_markdown(db: &Db, repo: &str, number: i64) -> String {
+    let review = db.load_agent_review(repo, number).ok().flatten();
+    let mut markdown = review
+        .as_ref()
+        .and_then(|review| review["summary"].as_str())
+        .unwrap_or("## Kimi deep review")
+        .to_string();
+    if let Some(validation) = review
+        .as_ref()
+        .and_then(|review| review["validation"].as_str())
+        .filter(|validation| !validation.trim().is_empty())
+    {
+        markdown.push_str("\n\n### Validation\n\n");
+        markdown.push_str(validation);
+    }
+    let findings = db.list_agent_findings(repo, number).unwrap_or_default();
+    if !findings.is_empty() {
+        markdown.push_str("\n\n### Findings\n");
+        for finding in findings
+            .into_iter()
+            .filter(|finding| finding["status"].as_str() == Some("open"))
+        {
+            markdown.push_str(&format!(
+                "\n- **[{}]** `{}`: {} — {}",
+                finding["severity"].as_str().unwrap_or("other"),
+                finding["path"].as_str().unwrap_or(""),
+                finding["title"].as_str().unwrap_or(""),
+                finding["suggestion"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    markdown
+}
+
+async fn execute_external_decision(
+    gh: github::GitHub,
+    profile: String,
+    decision: Value,
+    execute: bool,
+) -> String {
+    let decision_id = decision["id"].as_i64().unwrap_or(0);
+    let result = async {
+        if !execute {
+            return Ok::<_, anyhow::Error>("用户选择暂不执行".to_string());
+        }
+        let repo = decision["repo"].as_str().unwrap_or("").to_string();
+        let number = decision["number"].as_i64().unwrap_or(0);
+        let db = Db::open(&profile_db_path(&pr_desk_rs::data_dir(), &profile))?;
+        let kind = decision["kind"].as_str().unwrap_or("");
+        let review = db
+            .load_agent_review(&repo, number)?
+            .ok_or_else(|| anyhow::anyhow!("找不到 agent review"))?;
+        let run_id = decision["run_id"]
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("决策缺少 run，拒绝执行外部动作"))?;
+        let run = db
+            .get_agent_run(run_id)?
+            .ok_or_else(|| anyhow::anyhow!("决策对应的 run 不存在"))?;
+        let decision_head = run["head_sha"]
+            .as_str()
+            .filter(|head| !head.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("决策缺少 head，拒绝执行"))?;
+        anyhow::ensure!(
+            review["reviewed_head_sha"].as_str() == Some(decision_head),
+            "审查基线已变化，拒绝执行旧决策"
+        );
+        let remote = gh.fetch_pr_meta(&repo, number).await?;
+        anyhow::ensure!(
+            remote["head"]["sha"].as_str() == Some(decision_head),
+            "远端 head 已变化，拒绝执行旧决策"
+        );
+        match kind {
+            "post_comment" => {
+                let body = agent_decision_markdown(&db, &repo, number);
+                gh.post_issue_comment(&repo, number, &body).await?;
+                Ok("GitHub 评论已发布".to_string())
+            }
+            "submit_review" => {
+                let body = agent_decision_markdown(&db, &repo, number);
+                let event = decision["review_event"].as_str().unwrap_or("COMMENT");
+                gh.submit_pr_review(&repo, number, &body, event, decision_head)
+                    .await?;
+                Ok(format!("GitHub review 已提交：{event}"))
+            }
+            "merge" => {
+                let head = review["reviewed_head_sha"]
+                    .as_str()
+                    .filter(|head| !head.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("没有已成功审查的 head，拒绝 merge"))?;
+                let method = decision["merge_method"].as_str().unwrap_or("merge");
+                gh.merge_pr(&repo, number, head, method).await?;
+                Ok(format!("PR 已按 {method} 合并"))
+            }
+            "push" => {
+                let expected = review["reviewed_head_sha"]
+                    .as_str()
+                    .filter(|head| !head.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("没有审查基线，拒绝 push"))?;
+                let meta = gh.fetch_pr_meta(&repo, number).await?;
+                if meta["head"]["sha"].as_str() != Some(expected) {
+                    anyhow::bail!("PR head 已变化，拒绝 push");
+                }
+                let branch = meta["head"]["ref"]
+                    .as_str()
+                    .filter(|branch| !branch.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("PR 缺少 head branch"))?;
+                let head_repo = meta["head"]["repo"]["full_name"].as_str().unwrap_or(&repo);
+                let workspace = review["workspace"].as_str().unwrap_or("");
+                if workspace.is_empty() {
+                    anyhow::bail!("agent workspace 不可用");
+                }
+                let remote = format!("https://github.com/{head_repo}.git");
+                let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+                let refspec = format!("HEAD:refs/heads/{branch}");
+                let output = agent_git_output(
+                    std::path::Path::new(workspace),
+                    &["push", &lease, &remote, &refspec],
+                )
+                .await?;
+                Ok(format!(
+                    "已 push：{}",
+                    String::from_utf8_lossy(&output.stdout)
+                ))
+            }
+            "edit_code" => {
+                let base = review["reviewed_base_sha"].as_str().unwrap_or("");
+                let head = review["reviewed_head_sha"]
+                    .as_str()
+                    .filter(|head| !head.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("没有审查基线，拒绝 edit_code"))?;
+                let run_id = db.enqueue_agent_review(
+                    &repo,
+                    number,
+                    "edit",
+                    base,
+                    head,
+                    Some(head),
+                    review["workspace"].as_str().unwrap_or(""),
+                )?;
+                Ok(format!("修改任务已排队：run #{run_id}"))
+            }
+            other => anyhow::bail!("不支持的外部动作：{other}"),
+        }
+    }
+    .await;
+    let (text, success) = match result {
+        Ok(text) => (text, true),
+        Err(error) => (error.to_string(), false),
+    };
+    if let Ok(db) = Db::open(&profile_db_path(&pr_desk_rs::data_dir(), &profile)) {
+        let _ = db.record_agent_decision_result(decision_id, &text, success);
+    }
+    text
+}
+
+async fn poll_agent_watchers(
+    app: &Arc<Mutex<App>>,
+    gh: &github::GitHub,
+    msg_tx: &mpsc::Sender<Msg>,
+    scope: &WorkScope,
+) {
+    let (auto_rereview, reviews) = {
+        let Some(a) = lock_for_scope(app, scope) else {
+            return;
+        };
+        (
+            a.cfg.auto_agent_rereview,
+            a.db.list_agent_reviews().unwrap_or_default(),
+        )
+    };
+    for review in reviews {
+        let repo = review["repo"].as_str().unwrap_or("").to_string();
+        let number = review["number"].as_i64().unwrap_or(0);
+        let Ok(meta) = gh.fetch_pr_meta(&repo, number).await else {
+            continue;
+        };
+        let head = meta["head"]["sha"].as_str().unwrap_or("").to_string();
+        if head.is_empty() {
+            continue;
+        }
+        let state = if meta["merged_at"].is_null() {
+            meta["state"].as_str().unwrap_or("open")
+        } else {
+            "merged"
+        };
+        let closed = matches!(state, "closed" | "merged");
+        let checks = if review["reviewed_head_sha"]
+            .as_str()
+            .is_some_and(|reviewed| !reviewed.is_empty())
+        {
+            gh.fetch_pr_checks(&repo, &head)
+                .await
+                .ok()
+                .map(|(ci, _)| ci)
+        } else {
+            None
+        };
+        {
+            let Some(a) = lock_for_scope(app, scope) else {
+                return;
+            };
+            let _ = a.db.conn.execute(
+                "UPDATE prs SET head_sha=?1, ci_status=COALESCE(?2, ci_status), updated_at=?3
+                 WHERE repo=?4 AND number=?5",
+                rusqlite::params![
+                    &head,
+                    &checks,
+                    meta["updated_at"].as_str().unwrap_or(""),
+                    repo,
+                    number
+                ],
+            );
+            if closed {
+                let _ = a.db.conn.execute(
+                    "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3",
+                    rusqlite::params![state, repo, number],
+                );
+            }
+            if let Err(error) = a.db.observe_agent_pr(
+                &repo,
+                number,
+                &head,
+                checks.as_deref(),
+                closed,
+                auto_rereview,
+            ) {
+                tracing::warn!("agent watch 更新失败 {repo} #{number}: {error}");
+            }
+        }
+        notify_agent_review(msg_tx, &scope.profile, &repo, number);
     }
 }
 
@@ -1939,28 +2373,34 @@ pub(crate) fn assemble_detail(
     repo: &str,
     number: i64,
 ) -> anyhow::Result<Option<DetailSnapshot>> {
-    let (row, review, projection, diff, running, lang) = {
+    let (row, review, diff, running, lang, agent_review) = {
         let a = app.lock_recover();
         let row =
             a.db.get_pr_full(repo, number)?
                 .or_else(|| find_row(&a, repo, number).map(|index| a.rows[index].clone()))
                 .unwrap_or(Value::Null);
         let review = a.db.get_review(repo, number)?;
-        let head_sha = row["head_sha"].as_str().unwrap_or("");
-        let projection =
-            pr_desk_rs::review::store::load_review_projection(&a.db, repo, number, head_sha)?;
         let diff = a.db.get_diff(repo, number)?;
         let running = a
             .review_slots
             .lock_recover()
             .is_running(&a.cfg.active_profile, repo, number);
+        let agent = a.db.load_agent_review(repo, number)?;
+        let findings = a.db.list_agent_findings(repo, number)?;
+        let decisions = a.db.list_agent_decisions(repo, number)?;
+        let agent_review = agent_review_props(
+            agent.as_ref(),
+            &findings,
+            &decisions,
+            row["head_sha"].as_str().unwrap_or(""),
+        );
         (
             row,
             review,
-            projection,
             diff,
             running,
             a.cfg.language.clone(),
+            agent_review,
         )
     };
     let head_sha = row["head_sha"].as_str().unwrap_or("").to_string();
@@ -1999,40 +2439,10 @@ pub(crate) fn assemble_detail(
     let review_progress = if running {
         tr(&lang, "review_running").into()
     } else {
-        projection
-            .bundle
-            .run
-            .as_ref()
-            .and_then(|run| run.error.clone())
-            .unwrap_or_default()
-    };
-    let persisted_review_status = if running {
-        "running".to_string()
-    } else {
-        match projection
-            .bundle
-            .run
-            .as_ref()
-            .map(|run| run.status.as_str())
-        {
-            Some("failed") => "failed".into(),
-            Some("partial") => "partial".into(),
-            Some("complete") => "done".into(),
-            Some("running" | "queued") => "queued".into(),
-            _ => match review.as_ref().and_then(|review| review["status"].as_str()) {
-                Some("partial") => "partial".into(),
-                Some("complete") => "done".into(),
-                _ => String::new(),
-            },
-        }
+        String::new()
     };
     let (importance, importance_error) = importance_props_with_error(Some(&row), &lang);
-    let review_started_at = projection
-        .bundle
-        .run
-        .as_ref()
-        .and_then(|run| run.started_at.clone());
-    let (review, review_error) = review_props_from_projection(review.as_ref(), projection, &lang);
+    let (review, review_error) = review_props_with_error(review.as_ref(), &lang);
     Ok(Some(DetailSnapshot {
         panel: PanelData {
             repo: repo.to_string(),
@@ -2057,9 +2467,13 @@ pub(crate) fn assemble_detail(
             files_json,
             importance,
             review,
-            review_status: persisted_review_status,
+            agent_review,
+            review_status: if running {
+                "running".into()
+            } else {
+                String::new()
+            },
             review_progress,
-            review_started_at,
             head_sha,
             errors: PrDetailErrors {
                 conversation: conversation_error,
@@ -2251,6 +2665,9 @@ pub(crate) async fn prepare_kimi_context(
         key.workspace_root == expected_root,
         "Kimi workspace is no longer active"
     );
+    let agent_session_id = lock_for_task(app, &identity)
+        .and_then(|a| a.db.load_agent_review(&key.repo, key.number).ok().flatten())
+        .and_then(|review| review["session_id"].as_str().map(str::to_string));
     let gh = github::GitHub::new(cfg.token(), &cfg.proxy)?;
     let cancel = register_cancel(app, &identity.scope);
     let stable =
@@ -2271,11 +2688,10 @@ pub(crate) async fn prepare_kimi_context(
         lock_for_task(app, &identity).is_some(),
         "Kimi context became stale"
     );
-    Ok(crate::kimi_terminal::PrContext::from_snapshot(
-        &snapshot,
-        &stable.meta,
-        stable.diff,
-    ))
+    let mut context =
+        crate::kimi_terminal::PrContext::from_snapshot(&snapshot, &stable.meta, stable.diff);
+    context.agent_session_id = agent_session_id;
+    Ok(context)
 }
 
 // ── worker 命令循环 ──
@@ -2289,13 +2705,6 @@ async fn worker(
 ) {
     let _ = MSG_TX.set(msg_tx.clone());
     let mut active_cfg = app.lock_recover().cfg.clone();
-    {
-        let app = app.lock_recover();
-        let _ = pr_desk_rs::review::store::interrupt_active_runs(
-            &app.db,
-            "worker restarted; draft is recoverable",
-        );
-    }
 
     let (token, proxy) = {
         let cfg = app.lock_recover().cfg.clone();
@@ -2329,7 +2738,13 @@ async fn worker(
     let meta_healed: Arc<Mutex<HashMap<(String, u64, String, i64), std::time::Instant>>> =
         Default::default();
     let mut auto_reviews = AutoReviewQueue::default();
-    let mut pending_interactions = VecDeque::new();
+    let mut agent_running = AgentRunning::new();
+    if let Err(error) = app.lock_recover().db.recover_agent_runs(&[]) {
+        tracing::warn!("恢复 agent 队列失败: {error}");
+    }
+    let needs_you = load_needs_you_rows(&app);
+    send(&msg_tx, Msg::NeedsYouLoaded(needs_you));
+    pump_agent_reviews(&app, &msg_tx, &cmd_tx, &mut agent_running);
 
     // unbounded channel + recv().await：不在 tokio 工作线程上做 std 阻塞 recv；
     // 所有发送端 drop（UI 退出）或收到 Shutdown 时循环退出——进程不再做僵尸
@@ -2391,6 +2806,7 @@ async fn worker(
                             refresh_from_github(&g, &app2, &tx, &scope).await;
                             fetch_inbox_scoped(&g, &app2, &tx, &scope).await;
                         }
+                        poll_agent_watchers(&app2, &g, &tx, &scope).await;
                         // 收尾：复位连点去重标志 + 停顶栏转圈 + 状态栏报结果（open PR 数）
                         finish(&app2, &tx);
                     });
@@ -2414,6 +2830,7 @@ async fn worker(
                     do_sync(&app2, &sc, &tx, &cmd2, &scope.profile).await;
                     if let Some(g) = &g {
                         refresh_importance(g, &app2, &tx, &scope).await;
+                        poll_agent_watchers(&app2, g, &tx, &scope).await;
                     }
                     if let Some(mut a) = lock_for_scope(&app2, &scope) {
                         a.sync_inflight = false;
@@ -2640,7 +3057,7 @@ async fn worker(
             Cmd::CopyReview => {
                 // 「复制评审」：get_review SQL + arboard 剪贴板写入都在 worker
                 //（Windows 剪贴板打开可能重试阻塞，不占 UI 线程）
-                let (sel, review, rich) = {
+                let (sel, review) = {
                     let a = app.lock_recover();
                     let sel = a.selected.clone();
                     let rv = sel.as_ref().and_then(|(repo, number)| {
@@ -2652,25 +3069,10 @@ async fn worker(
                             }
                         }
                     });
-                    let rich = match (&sel, &rv) {
-                        (Some((repo, number)), Some(review)) => {
-                            pr_desk_rs::review::store::latest_report_run(&a.db, repo, *number)
-                                .ok()
-                                .flatten()
-                                .and_then(|run| run.report)
-                                .filter(|report| {
-                                    report.head_sha == review["head_sha"].as_str().unwrap_or("")
-                                })
-                        }
-                        _ => None,
-                    };
-                    (sel, rv, rich)
+                    (sel, rv)
                 };
-                if let (Some((repo, number)), Some(rv), rich) = (sel, review, rich) {
-                    let md = rich.map_or_else(
-                        || build_review_markdown(&repo, number, &rv, &lang),
-                        |report| report.to_markdown(),
-                    );
+                if let (Some((repo, number)), Some(rv)) = (sel, review) {
+                    let md = build_review_markdown(&repo, number, &rv, &lang);
                     match arboard::Clipboard::new().and_then(|mut c| c.set_text(&md)) {
                         Ok(()) => {
                             send(&msg_tx, Msg::Status(tr(&lang, "review_copied").into()));
@@ -2866,6 +3268,167 @@ async fn worker(
                 let rows = app.lock_recover().inbox.clone();
                 send(&msg_tx, Msg::InboxRows(rows));
             }
+            cmd @ (Cmd::StartAgentReview { .. } | Cmd::RereviewAgent { .. }) => {
+                let (repo, number, is_rereview) = match &cmd {
+                    Cmd::StartAgentReview { repo, number } => (repo.clone(), *number, false),
+                    Cmd::RereviewAgent { repo, number } => (repo.clone(), *number, true),
+                    _ => unreachable!(),
+                };
+                let (profile, result) = {
+                    let a = app.lock_recover();
+                    let profile = a.cfg.active_profile.clone();
+                    let review = a.db.load_agent_review(&repo, number).ok().flatten();
+                    let head =
+                        a.db.pr_head_sha(&repo, number)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                    let base = review
+                        .as_ref()
+                        .and_then(|review| {
+                            review["reviewed_base_sha"]
+                                .as_str()
+                                .or_else(|| review["requested_base_sha"].as_str())
+                        })
+                        .unwrap_or("");
+                    let parent = if is_rereview {
+                        review
+                            .as_ref()
+                            .and_then(|review| review["reviewed_head_sha"].as_str())
+                    } else {
+                        None
+                    };
+                    let workspace = review
+                        .as_ref()
+                        .and_then(|review| review["workspace"].as_str())
+                        .unwrap_or("");
+                    let result = a.db.enqueue_agent_review(
+                        &repo,
+                        number,
+                        if is_rereview { "rereview" } else { "initial" },
+                        base,
+                        &head,
+                        parent,
+                        workspace,
+                    );
+                    (profile, result)
+                };
+                match result {
+                    Ok(run_id) => {
+                        send(
+                            &msg_tx,
+                            Msg::Status(format!("Kimi 深审已排队：run #{run_id}")),
+                        );
+                    }
+                    Err(error) => {
+                        send(&msg_tx, Msg::Status(format!("Kimi 深审排队失败：{error}")));
+                    }
+                }
+                notify_agent_review(&msg_tx, &profile, &repo, number);
+            }
+            Cmd::CancelAgentRun { repo, number } => {
+                let (profile, run_id) = {
+                    let a = app.lock_recover();
+                    (
+                        a.cfg.active_profile.clone(),
+                        a.db.load_agent_review(&repo, number)
+                            .ok()
+                            .flatten()
+                            .and_then(|review| review["active_run_id"].as_i64()),
+                    )
+                };
+                if let Some(run_id) = run_id {
+                    if let Some(cancel) = agent_running
+                        .get(&profile)
+                        .and_then(|tasks| tasks.get(&run_id).map(|(_, _, cancel)| cancel))
+                    {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let _ = app.lock_recover().db.cancel_agent_run(run_id);
+                }
+                notify_agent_review(&msg_tx, &profile, &repo, number);
+            }
+            Cmd::AnswerAgentDecision {
+                repo,
+                number,
+                decision_id,
+                answer,
+                execute,
+            } => {
+                let (profile, decision) = {
+                    let a = app.lock_recover();
+                    let decision =
+                        a.db.answer_agent_decision(decision_id, &answer)
+                            .ok()
+                            .flatten();
+                    (a.cfg.active_profile.clone(), decision)
+                };
+                if let Some(decision) = decision {
+                    let kind = decision["kind"].as_str().unwrap_or("").to_string();
+                    if kind != "clarification" {
+                        let decision_id = decision["id"].as_i64().unwrap_or(0);
+                        if let Some(gh) = gh.clone() {
+                            let tx = msg_tx.clone();
+                            let profile2 = profile.clone();
+                            let repo2 = repo.clone();
+                            tokio::spawn(async move {
+                                let text = execute_external_decision(
+                                    gh,
+                                    profile2.clone(),
+                                    decision,
+                                    execute,
+                                )
+                                .await;
+                                send(&tx, Msg::Status(text));
+                                notify_agent_review(&tx, &profile2, &repo2, number);
+                            });
+                        } else {
+                            let text = if execute {
+                                "GitHub 客户端不可用，动作未执行"
+                            } else {
+                                "用户选择暂不执行"
+                            };
+                            let _ = app.lock_recover().db.record_agent_decision_result(
+                                decision_id,
+                                text,
+                                !execute,
+                            );
+                            send(&msg_tx, Msg::Status(text.into()));
+                        }
+                    }
+                }
+                notify_agent_review(&msg_tx, &profile, &repo, number);
+            }
+            Cmd::AcknowledgeAgentReview { repo, number } => {
+                let profile = {
+                    let a = app.lock_recover();
+                    let _ = a.db.acknowledge_agent_review(&repo, number);
+                    a.cfg.active_profile.clone()
+                };
+                notify_agent_review(&msg_tx, &profile, &repo, number);
+            }
+            Cmd::SetFindingHumanStatus {
+                repo,
+                number,
+                finding_id,
+                status,
+            } => {
+                let profile = {
+                    let a = app.lock_recover();
+                    let _ = a.db.set_finding_human_status(finding_id, &status);
+                    a.cfg.active_profile.clone()
+                };
+                notify_agent_review(&msg_tx, &profile, &repo, number);
+            }
+            Cmd::LoadNeedsYou => {
+                let rows = load_needs_you_rows(&app);
+                send(&msg_tx, Msg::NeedsYouLoaded(rows));
+            }
+            Cmd::AgentRunSettled { profile, run_id } => {
+                if let Some(tasks) = agent_running.get_mut(&profile) {
+                    tasks.remove(&run_id);
+                }
+            }
             Cmd::QueueAutoReviews {
                 profile,
                 generation,
@@ -2980,20 +3543,6 @@ async fn worker(
                     }
                     drop(guard);
                     let _ = cmd2.send(Cmd::ReviewSlotReleased);
-                });
-            }
-            Cmd::RunReviewInteraction {
-                request,
-                preparation,
-            } => {
-                if preparation.action == pr_desk_rs::review::store::InteractionAction::None {
-                    continue;
-                }
-                let identity = task_identity(&app, &request.repo, request.number);
-                pending_interactions.push_back(PendingInteraction {
-                    identity,
-                    request,
-                    preparation,
                 });
             }
             Cmd::PrepareKimiContext { key } => {
@@ -3456,7 +4005,20 @@ async fn worker(
                                         }
                                     }
                                 }
+                                if let Err(error) = a.db.observe_agent_pr(
+                                    &repo,
+                                    number,
+                                    &sha,
+                                    ci_out.as_deref(),
+                                    matches!(gh_state.as_str(), "merged" | "closed"),
+                                    a.cfg.auto_agent_rereview,
+                                ) {
+                                    tracing::warn!(
+                                        "更新 agent 观察状态失败 {repo} #{number}: {error}"
+                                    );
+                                }
                             }
+                            notify_agent_review(&msg_tx, &identity.scope.profile, &repo, number);
                             state_out = Some(gh_state.clone());
                             updated_out = Some(crate::state::rel_time(&meta_updated));
                             checks_json_out = checks.map(|(_, items)| {
@@ -3684,6 +4246,10 @@ async fn worker(
                         continue;
                     }
                 };
+                let active_run_ids = agent_running
+                    .get(&name)
+                    .map(|tasks| tasks.keys().copied().collect::<Vec<_>>())
+                    .unwrap_or_default();
                 {
                     let mut a = app.lock_recover();
                     a.cfg.active_profile = name.clone();
@@ -3695,6 +4261,11 @@ async fn worker(
                         );
                     }
                     a.db = new_db; // 旧 Db 随 drop 关闭连接
+                    if let Err(error) = a.db.recover_agent_runs(&active_run_ids) {
+                        tracing::warn!("恢复 agent 队列失败: {error}");
+                    }
+                    a.needs_you.clear();
+                    a.needs_you_loading = false;
                     a.selected = None;
                     a.selection.clear();
                     a.anchor = None;
@@ -3725,6 +4296,8 @@ async fn worker(
                     },
                 );
                 send(&msg_tx, Msg::ClosePanel);
+                let needs_you = load_needs_you_rows(&app);
+                send(&msg_tx, Msg::NeedsYouLoaded(needs_you));
                 send(
                     &msg_tx,
                     Msg::Status(trf(&lang, "profile_switched", &[&name])),
@@ -3753,6 +4326,7 @@ async fn worker(
                             refresh_from_github(&g, &app2, &msg_tx2, &scope).await;
                             fetch_inbox_scoped(&g, &app2, &msg_tx2, &scope).await;
                         }
+                        poll_agent_watchers(&app2, &g, &msg_tx2, &scope).await;
                     });
                 }
             }
@@ -3814,12 +4388,13 @@ async fn worker(
                             refresh_from_github(&g, &app2, &msg_tx2, &scope).await;
                             fetch_inbox_scoped(&g, &app2, &msg_tx2, &scope).await;
                         }
+                        poll_agent_watchers(&app2, &g, &msg_tx2, &scope).await;
                     });
                 }
             }
         }
-        pump_pending_interactions(&app, &msg_tx, &cmd_tx, &mut pending_interactions);
         pump_auto_reviews(&app, &msg_tx, &cmd_tx, &mut auto_reviews);
+        pump_agent_reviews(&app, &msg_tx, &cmd_tx, &mut agent_running);
     }
     tracing::info!("worker 退出（Shutdown / 命令通道断开）");
 }
@@ -4250,6 +4825,23 @@ mod tests {
     }
 
     #[test]
+    fn ocr_snapshot_must_have_the_scored_head() {
+        let snapshot = review::StablePrSnapshot {
+            meta: Value::Null,
+            diff: String::new(),
+            head_sha: "h2".into(),
+        };
+        assert!(review::snapshot_matches_review(
+            &snapshot,
+            &serde_json::json!({"head_sha": "h2"})
+        ));
+        assert!(!review::snapshot_matches_review(
+            &snapshot,
+            &serde_json::json!({"head_sha": "h1"})
+        ));
+    }
+
+    #[test]
     fn wait_cancellable_drops_pending_network_future() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
@@ -4620,16 +5212,43 @@ mod tests {
     }
 
     #[test]
-    fn detail_snapshot_survives_row_removal() {
+    fn needs_you_preserves_clarification_kind() {
         let app = Arc::new(Mutex::new(App::new(
             Config::default(),
             Db::open_memory().unwrap(),
         )));
-        let snapshot = assemble_detail(&app, "o/r", 7).unwrap().unwrap();
-        assert_eq!(snapshot.panel.repo, "o/r");
-        assert_eq!(snapshot.panel.number, 7);
-        assert_eq!(snapshot.panel.title, "o/r #7");
-        assert_eq!(snapshot.panel.state, "open");
+        let guard = app.lock_recover();
+        let db = &guard.db;
+        db.upsert_pr(&serde_json::json!({
+            "repo": "o/r", "number": 1, "title": "t", "head_sha": "h1"
+        }))
+        .unwrap();
+        let run_id = db
+            .enqueue_agent_review("o/r", 1, "initial", "b", "h1", None, "w")
+            .unwrap();
+        assert!(db.mark_agent_run_running(run_id).unwrap());
+        let report: pr_desk_rs::agent_review::AgentReport =
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "repo": "o/r", "number": 1, "base_sha": "b", "head_sha": "h1",
+                "parent_head_sha": null, "scope_complete": true, "verdict": "needs_discussion",
+                "summary": "s", "validation": "v", "findings": [], "resolved_findings": [],
+                "decision": {
+                    "kind": "clarification", "title": "Choose", "context": "Why",
+                    "options": [
+                        {"id": "a", "label": "A", "detail": "", "recommended": true},
+                        {"id": "b", "label": "B", "detail": "", "recommended": false}
+                    ],
+                    "review_event": null, "merge_method": null
+                }
+            }))
+            .unwrap();
+        assert!(db.apply_agent_report(run_id, &report).unwrap());
+        drop(guard);
+        let rows = load_needs_you_rows(&app);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "decision");
+        assert_eq!(rows[0].decision_kind, "clarification");
     }
 
     #[test]
@@ -4969,202 +5588,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    struct FrozenReviewSource {
-        snapshot: pr_desk_rs::review::snapshot::ReviewSnapshot,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl review::ReviewSnapshotSource for FrozenReviewSource {
-        fn snapshot<'a>(
-            &'a self,
-            _repo: &'a str,
-            _number: i64,
-            instructions: &'a str,
-            _lang: &'a str,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = anyhow::Result<pr_desk_rs::review::snapshot::ReviewSnapshot>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let mut snapshot = self.snapshot.clone();
-            snapshot.user_requirements = instructions.to_string();
-            Box::pin(async move { Ok(snapshot) })
-        }
-    }
-
-    #[derive(Default)]
-    struct DynamicReviewLlm {
-        requests: Mutex<Vec<pr_desk_rs::review::llm::LlmRequest>>,
-        replies: Mutex<VecDeque<serde_json::Value>>,
-    }
-
-    impl pr_desk_rs::review::llm::LlmClient for DynamicReviewLlm {
-        fn complete<'a>(
-            &'a self,
-            request: pr_desk_rs::review::llm::LlmRequest,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
-        {
-            self.requests.lock_recover().push(request);
-            let reply = self
-                .replies
-                .lock_recover()
-                .pop_front()
-                .expect("dynamic mock reply")
-                .to_string();
-            Box::pin(async move { Ok(reply) })
-        }
-    }
-
-    #[tokio::test]
-    async fn review_worker_uses_one_frozen_snapshot_and_persists_dynamic_report() {
-        let snapshot = pr_desk_rs::review::snapshot::ReviewSnapshot::freeze(
-            pr_desk_rs::github::PrSnapshot {
-                repo: "o/r".into(),
-                number: 7,
-                meta: serde_json::json!({"title": "dynamic"}),
-                base_sha: "base".into(),
-                head_sha: "head".into(),
-                diff: "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+value\n"
-                    .into(),
-                captured_at: "2026-01-01T00:00:00Z".into(),
-            },
-            None,
-            "zh",
-        )
-        .unwrap();
-        let source = FrozenReviewSource {
-            snapshot,
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let llm = Arc::new(DynamicReviewLlm::default());
-        llm.replies.lock_recover().extend([
-            serde_json::json!({
-                "summary": "small", "assignments": [{"role": "generalist", "hunk_ids": ["h0001"]}],
-            }),
-            serde_json::json!({
-                "summary": "done", "findings": [], "verdict": "ready",
-                "change_guide": [{"title": "change", "detail": "adds value", "citations": []}],
-                "dimensions": {"readability": 8, "correctness_risk": 8, "test_coverage": 8, "security": 8},
-            }),
-        ]);
-        let app = Arc::new(Mutex::new(App::new(
-            Config::default(),
-            Db::open_memory().unwrap(),
-        )));
-        app.lock_recover()
-            .db
-            .upsert_pr(&serde_json::json!({"repo": "o/r", "number": 7, "head_sha": "head"}))
-            .unwrap();
-        let identity = task_identity(&app, "o/r", 7);
-        let (msg_tx, msg_rx) = mpsc::channel();
-        let cfg = app.lock_recover().cfg.clone();
-        let success = review::start_review(
-            &cfg,
-            llm.clone(),
-            &source,
-            &app,
-            &msg_tx,
-            &identity,
-            "user specific instructions".into(),
-            None,
-        )
-        .await;
-        assert!(success);
-        assert_eq!(source.calls.load(Ordering::Relaxed), 1);
-        let requests = llm.requests.lock_recover();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].user.contains("user specific instructions"));
-        drop(requests);
-        let run = pr_desk_rs::review::store::latest_run(&app.lock_recover().db, "o/r", 7)
-            .unwrap()
-            .unwrap();
-        assert!(run.report.is_some());
-        assert_eq!(run.instructions, "user specific instructions");
-        assert_eq!(
-            pr_desk_rs::review::store::load_activity(&app.lock_recover().db, &run.id)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            app.lock_recover()
-                .db
-                .get_review("o/r", 7)
-                .unwrap()
-                .is_some()
-        );
-        let finished = msg_rx.try_iter().any(|msg| {
-            matches!(
-                msg,
-                Msg::ReviewRunFinished(event)
-                    if event.run_id == run.id && event.head_sha == "head" && event.status == "complete"
-            )
-        });
-        assert!(finished);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_interaction_waits_for_same_pr_slot_and_recovers_draft() {
-        let mut cfg = Config::default();
-        cfg.llm_api_key = Some("test".into());
-        cfg.llm_model = "test".into();
-        cfg.proxy = "not-a-proxy".into();
-        let app = Arc::new(Mutex::new(App::new(cfg, Db::open_memory().unwrap())));
-        app.lock_recover()
-            .db
-            .upsert_pr(&serde_json::json!({"repo": "o/r", "number": 7, "head_sha": "head"}))
-            .unwrap();
-        let request = pr_desk_rs::review::store::ReviewInteraction {
+    #[test]
+    fn edit_snapshot_must_match_the_approved_head() {
+        let snapshot = github::PrSnapshot {
             repo: "o/r".into(),
-            number: 7,
-            client_id: "serial-client".into(),
-            text: "start review".into(),
-            anchor: pr_desk_rs::review::store::ReviewAnchor::default(),
-            retry: false,
+            number: 1,
+            meta: serde_json::json!({}),
+            base_sha: "b1".into(),
+            head_sha: "h1".into(),
+            diff: String::new(),
+            captured_at: String::new(),
         };
-        let preparation = review::prepare_interaction(&app, &request).unwrap();
-        let identity = task_identity(&app, "o/r", 7);
-        app.lock_recover()
-            .review_slots
-            .lock_recover()
-            .try_acquire("local", "o/r", 7)
-            .unwrap();
-        let (msg_tx, msg_rx) = mpsc::channel();
-        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut queue = VecDeque::from([PendingInteraction {
-            identity,
-            request,
-            preparation,
-        }]);
-        pump_pending_interactions(&app, &msg_tx, &cmd_tx, &mut queue);
-        assert_eq!(queue.len(), 1);
-        assert!(msg_rx.try_recv().is_err());
-
-        app.lock_recover()
-            .review_slots
-            .lock_recover()
-            .release("local", "o/r", 7);
-        pump_pending_interactions(&app, &msg_tx, &cmd_tx, &mut queue);
-        assert!(queue.is_empty());
-        loop {
-            match msg_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                Ok(Msg::ReviewInteractionSettled(settlement)) => {
-                    assert_eq!(settlement.status, "failed");
-                    assert_eq!(settlement.client_id, "serial-client");
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) => panic!("missing interaction settlement: {error}"),
-            }
-        }
-        let message = pr_desk_rs::review::store::load_messages(&app.lock_recover().db, "o/r", 7)
-            .unwrap()
-            .remove(0);
-        assert_eq!(message.status, "failed");
-        assert_eq!(message.interaction().unwrap().client_id, "serial-client");
+        let approved = serde_json::json!({
+            "kind": "edit", "base_sha": "b1", "head_sha": "h1"
+        });
+        assert!(edit_snapshot_is_approved(&approved, &snapshot));
+        let stale = serde_json::json!({
+            "kind": "edit", "base_sha": "b1", "head_sha": "h0"
+        });
+        assert!(!edit_snapshot_is_approved(&stale, &snapshot));
     }
 }

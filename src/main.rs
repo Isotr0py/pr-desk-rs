@@ -16,7 +16,6 @@ mod ui_detail_model;
 mod ui_inbox;
 mod ui_list;
 mod ui_list_model;
-mod ui_review;
 mod ui_settings;
 mod web;
 mod worker;
@@ -387,18 +386,6 @@ fn escape_action(detail_open: bool, has_checked: bool, has_selected: bool) -> Es
     }
 }
 
-fn review_run_event_identity_matches(
-    event: &ReviewRunEvent,
-    current_profile: &str,
-    current_generation: u64,
-    latest_run: Option<(&str, &str)>,
-) -> bool {
-    event.profile == current_profile
-        && event.generation == current_generation
-        && latest_run
-            .is_some_and(|(run_id, head_sha)| run_id == event.run_id && head_sha == event.head_sha)
-}
-
 fn apply_review_settlement_to_panel(
     panel: &mut PanelData,
     settlement: &ReviewSettlement,
@@ -417,11 +404,7 @@ fn apply_review_settlement_to_panel(
         return false;
     }
     if settlement.success {
-        panel.review_status = if settlement.code == "partial" {
-            "partial".into()
-        } else {
-            "done".into()
-        };
+        panel.review_status = "done".into();
         panel.review_progress.clear();
     } else {
         panel.review_status = "failed".into();
@@ -477,7 +460,7 @@ pub struct EguiApp {
     pub panel_tab: usize,
     pub panel_width_cur: f32,
     pub review_run_started: Option<Instant>,
-    pub(crate) review_ui: ui_review::ReviewUiState,
+    pub agent_confirm: Option<(i64, String)>,
     pub next_kimi_request_id: u64,
     pub kimi_terminal: Option<kimi_terminal::KimiTerminal>,
     pub kimi_terminal_error: String,
@@ -528,6 +511,8 @@ pub struct EguiApp {
     pub s_ocr_path: String,
     pub s_review_conc: i64,
     pub s_auto_review_on_insert: bool,
+    pub s_auto_agent_rereview: bool,
+    pub s_agent_review_conc: i64,
     pub s_kimi_cli_path: String,
     pub s_kimi_workspace_root: String,
     pub s_web_bind: String,
@@ -1547,7 +1532,7 @@ impl EguiApp {
     pub fn language_changed(&mut self, lang: &str) {
         let lang = if lang == "en" { "en" } else { "zh" }.to_string();
         let panel_key = self.panel.as_ref().map(|p| (p.repo.clone(), p.number));
-        let row = {
+        let (review, row) = {
             let mut a = self.app.lock_recover();
             if a.cfg.language == lang {
                 return; // 同值：不落盘不重算
@@ -1558,24 +1543,20 @@ impl EguiApp {
             }
             a.status_msg.clear();
             a.status_msg_at = None;
-            panel_key
+            let review = panel_key
                 .as_ref()
-                .and_then(|(repo, number)| find_row(&a, repo, *number).map(|i| a.rows[i].clone()))
+                .and_then(|(repo, number)| a.db.get_review(repo, *number).ok().flatten());
+            let row = panel_key
+                .as_ref()
+                .and_then(|(repo, number)| find_row(&a, repo, *number).map(|i| a.rows[i].clone()));
+            (review, row)
         };
         self.refresh_list_view();
         self.dialog_error.clear();
         if let Some(panel) = self.panel.as_mut() {
-            let previous = panel.review.clone();
-            let (repo, number, head) = (panel.repo.clone(), panel.number, panel.head_sha.clone());
-            panel.review = ui_review::review_props_from_store(
-                &self.app,
-                &repo,
-                number,
-                &head,
-                &lang,
-                Some(&previous),
-            );
+            panel.review = review_props(review.as_ref(), &lang);
             panel.importance = importance_props(row.as_ref(), &lang);
+            panel.review_progress.clear();
         }
         #[cfg(windows)]
         {
@@ -1719,7 +1700,6 @@ impl EguiApp {
     }
 
     fn apply_msg(&mut self, ctx: &egui::Context, msg: Msg) {
-        let review_run_finished = matches!(&msg, Msg::ReviewRunFinished(_));
         match msg {
             Msg::Status(s) => self.handle_status_message(s),
             Msg::RefreshDone(open_count) => {
@@ -1779,6 +1759,7 @@ impl EguiApp {
             }
             Msg::Profiles { names, active: _ } => {
                 self.profile_names = names;
+                self.agent_confirm = None;
                 // active 已在 worker 写进 app.cfg.active_profile；旧代际详情与请求立即失效。
                 self.close_pr_panel();
                 self.close_inbox_preview();
@@ -1851,7 +1832,7 @@ impl EguiApp {
                     });
                 }
             }
-            Msg::Panel(mut pd) => {
+            Msg::Panel(pd) => {
                 if !self.panel_message_allowed(&pd.repo, pd.number) {
                     return;
                 }
@@ -1887,13 +1868,6 @@ impl EguiApp {
                     self.kimi_terminal_preparing = false;
                     self.kimi_context = None;
                     self.kimi_key = None;
-                }
-                if let Some(previous) = self
-                    .panel
-                    .as_ref()
-                    .filter(|previous| previous.repo == pd.repo && previous.number == pd.number)
-                {
-                    ui_review::retain_previous_report(&mut pd.review, &previous.review);
                 }
                 self.panel = Some(*pd);
                 let (repo, number) = self
@@ -1946,112 +1920,6 @@ impl EguiApp {
                     }
                 }
             }
-            Msg::ReviewRunProgress(event) | Msg::ReviewRunFinished(event) => {
-                let finished = review_run_finished;
-                let (profile, generation, latest_run) = {
-                    let a = self.app.lock_recover();
-                    (
-                        a.cfg.active_profile.clone(),
-                        a.profile_generation,
-                        pr_desk_rs::review::store::latest_run(&a.db, &event.repo, event.number)
-                            .ok()
-                            .flatten()
-                            .map(|run| (run.id, run.head_sha)),
-                    )
-                };
-                let allowed = review_run_event_identity_matches(
-                    &event,
-                    &profile,
-                    generation,
-                    latest_run
-                        .as_ref()
-                        .map(|(id, head)| (id.as_str(), head.as_str())),
-                );
-                if !allowed {
-                    return;
-                }
-                self.detail_pending = false;
-                self.set_transient_status(event.text.clone());
-                if self.panel_message_allowed(&event.repo, event.number) {
-                    let lang = self.lang();
-                    if let Some(panel) = self.panel.as_mut() {
-                        if panel.head_sha != event.head_sha {
-                            return;
-                        }
-                        let previous = panel.review.clone();
-                        panel.review = ui_review::review_props_from_store(
-                            &self.app,
-                            &event.repo,
-                            event.number,
-                            &event.head_sha,
-                            &lang,
-                            Some(&previous),
-                        );
-                        panel.review_status = if finished {
-                            if event.status == "partial" {
-                                "partial".into()
-                            } else if event.status == "failed" {
-                                "failed".into()
-                            } else {
-                                "done".into()
-                            }
-                        } else {
-                            "running".into()
-                        };
-                        panel.review_progress = event.text.clone();
-                    }
-                }
-                if finished {
-                    self.review_run_started = None;
-                    if self.web_server.is_none() {
-                        worker::reload_rows_global(&self.app);
-                    }
-                } else if self.review_run_started.is_none() {
-                    self.review_run_started = Some(Instant::now());
-                }
-            }
-            Msg::ReviewInteractionSettled(settlement) => {
-                let (profile, generation) = {
-                    let a = self.app.lock_recover();
-                    (a.cfg.active_profile.clone(), a.profile_generation)
-                };
-                if settlement.profile != profile || settlement.generation != generation {
-                    return;
-                }
-                if let Some(head) = &settlement.head_sha {
-                    let current = self
-                        .app
-                        .lock_recover()
-                        .db
-                        .pr_head_sha(&settlement.repo, settlement.number)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    if head != &current {
-                        return;
-                    }
-                }
-                if self.panel_message_allowed(&settlement.repo, settlement.number) {
-                    let lang = self.lang();
-                    if let Some(panel) = self.panel.as_mut() {
-                        let previous = panel.review.clone();
-                        let head = panel.head_sha.clone();
-                        panel.review = ui_review::review_props_from_store(
-                            &self.app,
-                            &settlement.repo,
-                            settlement.number,
-                            settlement.head_sha.as_deref().unwrap_or(&head),
-                            &lang,
-                            Some(&previous),
-                        );
-                        panel.review_status = match settlement.status.as_str() {
-                            "complete" => "done".into(),
-                            other => other.into(),
-                        };
-                        panel.review_progress = settlement.error.clone().unwrap_or_default();
-                    }
-                }
-            }
             Msg::ReviewDone { repo, number } => {
                 let lang = self.lang();
                 self.set_transient_status(trf(&lang, "review_done", &[&repo, &number.to_string()]));
@@ -2061,17 +1929,16 @@ impl EguiApp {
                 }
                 if self.panel_message_allowed(&repo, number) {
                     self.review_run_started = None;
+                    let rv = {
+                        self.app
+                            .lock_recover()
+                            .db
+                            .get_review(&repo, number)
+                            .ok()
+                            .flatten()
+                    };
                     if let Some(p) = self.panel.as_mut() {
-                        let previous = p.review.clone();
-                        let head = p.head_sha.clone();
-                        p.review = ui_review::review_props_from_store(
-                            &self.app,
-                            &repo,
-                            number,
-                            &head,
-                            &lang,
-                            Some(&previous),
-                        );
+                        p.review = review_props(rv.as_ref(), &lang);
                         p.review_status = "done".into();
                         p.review_progress.clear();
                     }
@@ -2105,6 +1972,18 @@ impl EguiApp {
                     self.detail_pending = false;
                     self.batch_pending = false;
                 }
+            }
+            Msg::AgentReviewUpdated {
+                profile,
+                repo: _,
+                number: _,
+            } => {
+                let _ = profile;
+            }
+            Msg::NeedsYouLoaded(rows) => {
+                let mut a = self.app.lock_recover();
+                a.needs_you = rows;
+                a.needs_you_loading = false;
             }
             Msg::KimiContextReady { key, context } => {
                 if self.kimi_key == Some(key.clone()) && self.kimi_terminal_preparing {
@@ -2220,6 +2099,8 @@ impl EguiApp {
                         if let Some(head_sha) = head_sha {
                             if !head_sha.is_empty() && p.head_sha != head_sha {
                                 p.head_sha = head_sha.clone();
+                                p.agent_review.stale = !p.agent_review.reviewed_head_sha.is_empty()
+                                    && p.agent_review.reviewed_head_sha != p.head_sha;
                                 diff_to_fetch = Some((repo.clone(), number, head_sha.clone()));
                             }
                         }
@@ -2999,7 +2880,7 @@ fn main() -> anyhow::Result<()> {
                 panel_tab: 0,
                 panel_width_cur: cfg.panel_width.unwrap_or(420.0).max(320.0) as f32,
                 review_run_started: None,
-                review_ui: ui_review::ReviewUiState::default(),
+                agent_confirm: None,
                 next_kimi_request_id: 0,
                 kimi_terminal: None,
                 kimi_terminal_error: String::new(),
@@ -3051,6 +2932,8 @@ fn main() -> anyhow::Result<()> {
                 s_ocr_path: String::new(),
                 s_review_conc: Default::default(),
                 s_auto_review_on_insert: Default::default(),
+                s_auto_agent_rereview: false,
+                s_agent_review_conc: 2,
                 s_kimi_cli_path: String::new(),
                 s_kimi_workspace_root: String::new(),
                 s_web_bind: cfg.web_bind.clone(),
@@ -3281,52 +3164,6 @@ mod tests {
         ));
         assert_eq!(panel.review_status, "done");
         assert!(panel.review_progress.is_empty());
-    }
-
-    #[test]
-    fn structured_run_event_rejects_stale_scope_head_and_run() {
-        let event = ReviewRunEvent {
-            profile: "local".into(),
-            generation: 7,
-            run_id: "run-current".into(),
-            repo: "o/r".into(),
-            number: 42,
-            head_sha: "head-current".into(),
-            status: "running".into(),
-            phase: "wave_1".into(),
-            agent_id: Some("agent-1".into()),
-            text: "running".into(),
-        };
-        assert!(review_run_event_identity_matches(
-            &event,
-            "local",
-            7,
-            Some(("run-current", "head-current")),
-        ));
-        assert!(!review_run_event_identity_matches(
-            &event,
-            "other",
-            7,
-            Some(("run-current", "head-current")),
-        ));
-        assert!(!review_run_event_identity_matches(
-            &event,
-            "local",
-            6,
-            Some(("run-current", "head-current")),
-        ));
-        assert!(!review_run_event_identity_matches(
-            &event,
-            "local",
-            7,
-            Some(("run-old", "head-current")),
-        ));
-        assert!(!review_run_event_identity_matches(
-            &event,
-            "local",
-            7,
-            Some(("run-current", "head-old")),
-        ));
     }
 
     #[test]

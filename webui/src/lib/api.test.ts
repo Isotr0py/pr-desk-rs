@@ -131,34 +131,6 @@ describe('ApiClient', () => {
     expect(avatarResourcePath('user', 'octocat')).toBe('/api/v1/avatars/user/octocat');
   });
 
-  it('uses the scoped review run, messages, and idempotent interaction contract', async () => {
-    const bundle = { run: null, report: null, activity: [], messages: [], stale: false, read_only: false };
-    const message = { id: 9, client_id: 'web-1', content: 'Focus auth' };
-    const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(bundle))
-      .mockResolvedValueOnce(jsonResponse([message]))
-      .mockResolvedValueOnce(jsonResponse({ accepted: true, idempotent: false, run_id: null, message_id: 9, status: 'queued' }));
-    vi.stubGlobal('fetch', fetchMock);
-    const client = new ApiClient();
-    const key = { repo: 'acme/orbit', number: 42 };
-    const interaction = { client_id: 'web-1', text: 'Focus auth', anchor: { hunk_id: 'h0001' }, retry: false };
-
-    await expect(client.reviewRun(key, 'profile-a', 7)).resolves.toEqual(bundle);
-    await expect(client.reviewMessages(key, 'profile-a', 7)).resolves.toEqual([message]);
-    await expect(client.reviewInteraction(key, interaction, 'profile-a', 7)).resolves.toMatchObject({ accepted: true, message_id: 9 });
-
-    expect(fetchMock.mock.calls.map((call) => [call[0], call[1]?.method ?? 'GET'])).toEqual([
-      ['/api/v1/prs/acme/orbit/42/review/run', 'GET'],
-      ['/api/v1/prs/acme/orbit/42/review/messages', 'GET'],
-      ['/api/v1/prs/acme/orbit/42/review/interactions', 'POST'],
-    ]);
-    expect(fetchMock.mock.calls[2]?.[1]?.body).toBe(JSON.stringify(interaction));
-    for (const call of fetchMock.mock.calls) {
-      expect((call[1]?.headers as Headers).get('x-pr-desk-profile')).toBe('profile-a');
-      expect((call[1]?.headers as Headers).get('x-pr-desk-generation')).toBe('7');
-    }
-  });
-
   it('attaches the initiating profile and generation to every profile-scoped mutation', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);

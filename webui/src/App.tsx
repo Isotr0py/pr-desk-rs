@@ -398,8 +398,6 @@ export default function App() {
             language={workbench.bootstrap.language}
             theme={theme}
             pending={workbench.pending}
-            reviewDraft={workbench.reviewDraft(selected, workbench.detail?.review.run?.id, workbench.detail?.head_sha)}
-            reviewError={workbench.reviewError}
             stale={detailStale}
             status={workbench.detail?.status ?? selectedRow?.status ?? 'pending'}
             focused={detailFocused}
@@ -415,9 +413,6 @@ export default function App() {
               else void workbench.refreshPr(selected);
             }}
             onReview={() => void workbench.reviewPr(selected)}
-            onReviewDraftChange={(draft) => workbench.updateReviewDraft(selected, workbench.detail?.review.run?.id, draft, workbench.detail?.head_sha)}
-            onReviewInteraction={(draft) => workbench.sendReviewInteraction(selected, workbench.detail?.review.run?.id, draft, false, workbench.detail?.head_sha)}
-            onRetryReviewInteraction={(message) => workbench.retryReviewInteraction(selected, message, workbench.detail?.head_sha)}
           />}
         </main>
       )}

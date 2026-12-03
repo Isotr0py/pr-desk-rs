@@ -1,6 +1,8 @@
 import {
+  AlertTriangle,
   ArrowUpRight,
   Check,
+  CheckCircle2,
   ChevronDown,
   Clipboard,
   Clock3,
@@ -10,24 +12,24 @@ import {
   Pin,
   Play,
   RefreshCw,
+  ShieldCheck,
   X,
+  XCircle,
 } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import type { DetailTab, PrChanges, PrDetail, ReviewAnchor, ReviewComposerDraft, ReviewMessage, WorkbenchViewState } from '../types';
-import { formatDateTime, formatRelativeTime, PRIORITIES, prId, priorityDescription, safeExternalUrl } from '../lib/utils';
+import type { DetailTab, PrChanges, PrDetail, ReviewComment, WorkbenchViewState } from '../types';
+import { formatDateTime, formatMetric, formatRelativeTime, isLegacyReview, PRIORITIES, prId, priorityDescription, safeExternalUrl, scoreTone } from '../lib/utils';
 import { api } from '../lib/api';
 import { failedView, loadingView, readyView } from '../state/viewState';
-import { reviewIsPending } from '../state/review';
 import { AsyncSection, StateNotices } from './AsyncSection';
 import { Avatar } from './Avatar';
 import { ChecksPanel } from './ChecksPanel';
 import { ConversationList } from './ConversationList';
 import { FilesPanel } from './FilesPanel';
 import { ImportanceOverview } from './ImportanceOverview';
-import { ReviewActivity } from './ReviewActivity';
-import { ReviewDiscussion } from './ReviewDiscussion';
-import { ReviewReport } from './ReviewReport';
+import { MarkdownContent } from './MarkdownContent';
+import { QualityDimensions } from './QualityDimensions';
 import { statusClass } from './PrTable';
 
 const KimiTerminal = lazy(() => import('./KimiTerminal').then((module) => ({ default: module.KimiTerminal })));
@@ -41,8 +43,6 @@ interface DetailPanelProps {
   language: string;
   theme: 'dark' | 'light';
   pending: Set<string>;
-  reviewDraft: ReviewComposerDraft;
-  reviewError: string | null;
   stale?: boolean;
   status: string;
   focused: boolean;
@@ -52,9 +52,6 @@ interface DetailPanelProps {
   onPatch: (changes: PrChanges) => void;
   onRefresh: () => void;
   onReview: () => void;
-  onReviewDraftChange: (draft: ReviewComposerDraft) => void;
-  onReviewInteraction: (draft: ReviewComposerDraft) => Promise<boolean>;
-  onRetryReviewInteraction: (message: ReviewMessage) => Promise<boolean>;
 }
 
 const tabs: Array<{ id: DetailTab; label: string }> = [
@@ -65,6 +62,23 @@ const tabs: Array<{ id: DetailTab; label: string }> = [
   { id: 'files', label: 'Files' },
   { id: 'kimi', label: 'Kimi session' },
 ];
+
+function SeverityIcon({ severity }: { severity: string }) {
+  const normalized = severity.toLowerCase();
+  if (['high', 'critical', 'error'].includes(normalized)) return <XCircle size={16} />;
+  if (['medium', 'warning', 'warn'].includes(normalized)) return <AlertTriangle size={16} />;
+  return <CheckCircle2 size={16} />;
+}
+
+function ReviewCommentCard({ comment }: { comment: ReviewComment }) {
+  return (
+    <article className={`review-comment review-comment--${comment.severity.toLowerCase()}`}>
+      <div className="review-comment__header"><SeverityIcon severity={comment.severity} /><strong>{comment.severity}</strong><span>{comment.category}</span></div>
+      {comment.location && <code className="review-comment__location">{comment.location}</code>}
+      <MarkdownContent>{comment.content}</MarkdownContent>
+    </article>
+  );
+}
 
 export function DetailPanel(props: DetailPanelProps) {
   const { detail, loading, error, activeTab, pending } = props;
@@ -100,8 +114,7 @@ export function DetailPanel(props: DetailPanelProps) {
   detailIdentity.current = `${id}:${detail.head_sha}:${reviewHead}:${detail.review.reviewed_at}`;
   const reviewPending = pending.has(`review-${id}`);
   const refreshPending = pending.has(`refresh-${id}`);
-  const reviewRunning = reviewPending || pending.has(`review-interaction-${id}`) || reviewIsPending(detail.review, detail.review_status);
-  const reviewFailed = (detail.review.run?.status ?? detail.review_status) === 'failed';
+  const reviewRunning = reviewPending || ['queued', 'running'].includes(detail.review_status);
   const url = safeExternalUrl(detail.url);
   const owner = detail.repo.split('/')[0] || detail.repo;
   const state = error
@@ -161,11 +174,6 @@ export function DetailPanel(props: DetailPanelProps) {
     event.currentTarget.querySelector<HTMLButtonElement>(`[data-tab="${next.id}"]`)?.focus();
   }
 
-  function anchorDiscussion(anchor: ReviewAnchor) {
-    props.onReviewDraftChange({ ...props.reviewDraft, anchor, clientId: undefined });
-    requestAnimationFrame(() => document.getElementById('review-discussion-input')?.focus());
-  }
-
   return (
     <aside className="detail-panel" aria-label={`Details for ${detail.repo} #${detail.number}`} tabIndex={-1}>
       <div className="detail-header">
@@ -173,7 +181,7 @@ export function DetailPanel(props: DetailPanelProps) {
         <h2>{detail.title}</h2>
         <div className="detail-byline"><span className="detail-author"><Avatar name={detail.author} size="sm" />{detail.author || 'Unknown author'}</span><span><Clock3 size={13} />Updated {formatRelativeTime(detail.updated_at || detail.updated)}</span><span className="head-sha" title={detail.head_sha}>@{detail.head_sha.slice(0, 8) || 'unknown'}</span></div>
         <div className="detail-actions">
-          <div className="detail-actions__primary"><button className="button button--primary" onClick={props.onReview} disabled={reviewRunning}><Play size={15} />{reviewRunning ? 'Review running…' : reviewFailed ? 'Retry review' : detail.review.has ? 'Review again' : 'Run review'}</button>{url && <a className="button" href={url} target="_blank" rel="noreferrer">Open on GitHub <ArrowUpRight size={15} /></a>}{url && <button className="icon-button bordered" title="Copy GitHub URL" aria-label="Copy GitHub URL" onClick={() => void copyText(url, 'link')}>{copied === 'link' ? <Check size={16} /> : <Clipboard size={16} />}</button>}<button className="icon-button bordered" title="Copy review as Markdown" aria-label="Copy review as Markdown" disabled={!detail.review.has} onClick={() => void copyReview()}>{copied === 'review' ? <Check size={16} /> : <Clipboard size={16} />}</button></div>
+          <div className="detail-actions__primary"><button className="button button--primary" onClick={props.onReview} disabled={reviewRunning}><Play size={15} />{reviewRunning ? 'Review running…' : detail.review_status === 'failed' ? 'Retry review' : detail.review.has ? 'Review again' : 'Run review'}</button>{url && <a className="button" href={url} target="_blank" rel="noreferrer">Open on GitHub <ArrowUpRight size={15} /></a>}{url && <button className="icon-button bordered" title="Copy GitHub URL" aria-label="Copy GitHub URL" onClick={() => void copyText(url, 'link')}>{copied === 'link' ? <Check size={16} /> : <Clipboard size={16} />}</button>}<button className="icon-button bordered" title="Copy review as Markdown" aria-label="Copy review as Markdown" disabled={!detail.review.has} onClick={() => void copyReview()}>{copied === 'review' ? <Check size={16} /> : <Clipboard size={16} />}</button></div>
           <div className="detail-actions__flags"><button className={`button button--small ${detail.pinned ? 'is-active' : ''}`} onClick={() => props.onPatch({ pinned: !detail.pinned })}><Pin size={14} />{detail.pinned ? 'Pinned' : 'Pin'}</button><label className={`board-toggle ${detail.on_board ? 'is-active' : ''}`}><input type="checkbox" checked={detail.on_board} onChange={(event) => props.onPatch({ on_board: event.target.checked })} /><span>{detail.on_board ? 'Remove from board' : 'Add to board'}</span></label></div>
         </div>
         {copyError && <p className="inline-error" role="alert">{copyError}</p>}
@@ -194,20 +202,15 @@ export function DetailPanel(props: DetailPanelProps) {
         {sectionState && sectionState.content !== 'empty' && <StateNotices state={sectionState} onRetry={props.onRefresh} />}
         {activeTab === 'overview' && <div className="tab-stack"><ImportanceOverview importance={detail.sections?.importance.data ?? detail.importance} language={props.language} /></div>}
         {activeTab === 'review' && (
-          <div className="tab-stack review-workspace">
-            <ReviewActivity run={detail.review.run} activity={detail.review.activity} status={detail.review_status} progress={detail.review_progress} startedAt={detail.review_started_at} pending={pending.has(`review-interaction-${id}`) || detail.review.discussion?.some((message) => message.status === 'queued' || message.status === 'running')} />
-            {(!sectionState || sectionState.load !== 'error' || detail.review.has) && <ReviewReport review={detail.review} currentHead={detail.head_sha} language={props.language} running={reviewRunning} onAnchor={anchorDiscussion} />}
-            <ReviewDiscussion
-              review={detail.review}
-              draft={props.reviewDraft}
-              pending={pending.has(`review-interaction-${id}`)}
-              running={reviewRunning}
-              error={props.reviewError}
-              onDraftChange={props.onReviewDraftChange}
-              onSubmit={props.onReviewInteraction}
-              onRetry={props.onRetryReviewInteraction}
-              onRun={props.onReview}
-            />
+          <div className="tab-stack">
+            {(detail.review_status || detail.review_progress) && <div className={`review-progress ${detail.review_status === 'failed' ? 'review-progress--error' : ''}`}><RefreshCw size={16} className={reviewRunning ? 'spin' : ''} /><div><strong>{detail.review_status === 'failed' ? 'Review failed' : reviewRunning ? 'Review in progress' : detail.review_status}</strong><p>{detail.review_progress}</p>{detail.review_started_at && <span className="review-elapsed">Started {formatDateTime(detail.review_started_at)}</span>}</div></div>}
+            {!detail.review.has ? sectionState?.load === 'error' ? <AsyncSection state={sectionState} emptyTitle="No review yet" emptyHint="Run a review to get a structured assessment." onRetry={props.onRefresh} /> : <div className="empty-state empty-state--tab"><span className="empty-state__icon"><ShieldCheck size={28} /></span><h3>{reviewRunning ? 'Review is running' : 'No review yet'}</h3><p>{reviewRunning ? 'The structured assessment will replace this state when it completes.' : 'Run a review to get a structured assessment, risk flags, and actionable comments for this head commit.'}</p>{!reviewRunning && <button className="button button--primary" onClick={props.onReview}><Play size={15} /> Start review</button>}</div> : <>
+              <section className="review-overview"><div className={`review-score ${detail.review.score === null ? 'review-score--missing' : `review-score--${scoreTone(detail.review.score)}`}`}><strong>{formatMetric(detail.review.score)}</strong><span>Quality score</span></div><div><span className="eyebrow">Head {detail.review.head_sha.slice(0, 8) || 'unknown'}</span><h3>{detail.review.size_line || 'Structured code review'}</h3><p>Reviewed {formatDateTime(detail.review.reviewed_at)} · {detail.review.scoring_version || 'standard scoring'}</p>{(detail.review.stale_head || (detail.review.head_sha && detail.head_sha && detail.review.head_sha !== detail.head_sha)) && <span className="provenance-badge">Review of an older head</span>}{isLegacyReview(detail.review) && <span className="provenance-badge">Legacy score</span>}</div></section>
+              {detail.review.flagged.length > 0 && <section className="flagged"><AlertTriangle size={17} /><div><strong>Review flags</strong><ul>{detail.review.flagged.map((flag, index) => <li key={`${flag}-${index}`}>{flag}</li>)}</ul></div></section>}
+              <section className="detail-section"><div className="section-heading"><h3>Summary</h3></div>{detail.review.summary ? <MarkdownContent>{detail.review.summary}</MarkdownContent> : <p className="muted">No summary was provided.</p>}</section>
+              {detail.review.dimensions.length > 0 && <QualityDimensions dimensions={detail.review.dimensions} language={props.language} />}
+              <section className="detail-section"><div className="section-heading"><h3>Review comments</h3><span>{detail.review.comments.length}</span></div>{detail.review.comments.length ? <div className="review-comments">{detail.review.comments.map((comment, index) => <ReviewCommentCard comment={comment} key={`${comment.location}-${index}`} />)}</div> : <div className="quiet-success"><CheckCircle2 size={18} />No actionable comments were generated.</div>}</section>
+            </>}
           </div>
         )}
         {activeTab === 'conversation' && <ConversationList items={detail.sections?.conversation.data ?? detail.convo} state={detail.sections?.conversation.state} onRetry={props.onRefresh} />}

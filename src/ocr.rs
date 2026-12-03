@@ -365,7 +365,6 @@ async fn check_context(
         git_path(&mirror_path),
         git_path(&expected_mirror.path)
     );
-    let _guard = lock_git_mirror(&expected_mirror, cancel, lang).await?;
     for sha in [&identity.base_sha, &identity.head_sha] {
         let object = format!("{sha}^{{commit}}");
         git_output(
@@ -931,9 +930,6 @@ async fn mirror_has_merge_base(
     lang: &str,
     network: &GitNetwork,
 ) -> bool {
-    let Ok(_guard) = lock_git_mirror(mirror, cancel, lang).await else {
-        return false;
-    };
     git_output(
         &mirror.path,
         &["merge-base", base_sha, head_sha],
@@ -1156,17 +1152,14 @@ pub async fn build_ocr_git_snapshot(
             }
         }
     }
-    {
-        let _guard = lock_git_mirror(&base_mirror, cancel.as_ref(), lang).await?;
-        git_output(
-            &base_mirror.path,
-            &["merge-base", &identity.base_sha, &identity.head_sha],
-            cancel.as_ref(),
-            lang,
-            &network,
-        )
-        .await?;
-    }
+    git_output(
+        &base_mirror.path,
+        &["merge-base", &identity.base_sha, &identity.head_sha],
+        cancel.as_ref(),
+        lang,
+        &network,
+    )
+    .await?;
     configure_git_mirror(
         &base_mirror,
         repo,
@@ -1564,44 +1557,6 @@ mod tests {
             "head"
         );
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn mirror_merge_base_read_waits_for_mirror_writer() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "pr-desk-mirror-read-lock-test-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        test_git(&root, &["init", "--quiet", "--bare"]);
-        let mirror = GitMirror {
-            path: root.clone(),
-            url: String::new(),
-        };
-        let guard = lock_git_mirror(&mirror, None, "zh").await.unwrap();
-        let read_mirror = mirror.clone();
-        let read = tokio::spawn(async move {
-            mirror_has_merge_base(
-                &read_mirror,
-                "0000000000000000000000000000000000000000",
-                "0000000000000000000000000000000000000000",
-                None,
-                "zh",
-                &GitNetwork::default(),
-            )
-            .await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let finished_while_locked = read.is_finished();
-        drop(guard);
-        let has_merge_base = read.await.unwrap();
-        let _ = std::fs::remove_dir_all(root);
-        assert!(!finished_while_locked, "merge-base 读取绕过了 mirror 写锁");
-        assert!(!has_merge_base);
     }
 
     #[tokio::test]

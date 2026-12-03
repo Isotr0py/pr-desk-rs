@@ -6,7 +6,6 @@ import { EventsClient } from '../lib/events';
 import type { ConnectionStatus } from '../lib/events';
 import { failedView, loadingView, readyView } from './viewState';
 import { notificationPreviewKey, prId, samePr } from '../lib/utils';
-import { applyReviewBundle, emptyReviewDraft, optimisticReviewMessage, reviewDraftKey, reviewErrorKey, reviewIsPending, upsertReviewMessage } from './review';
 import type {
   Bootstrap,
   InboxPage,
@@ -17,9 +16,6 @@ import type {
   PrDetail,
   PrKey,
   PrRow,
-  ReviewComposerDraft,
-  ReviewInteractionRequest,
-  ReviewMessage,
   ServerEvent,
   ToastMessage,
 } from '../types';
@@ -55,8 +51,6 @@ export function useWorkbench(client: ApiClient = api) {
   const [detail, setDetail] = useState<DetailState | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [reviewErrors, setReviewErrors] = useState<Record<string, string>>({});
-  const [reviewDrafts, setReviewDrafts] = useState<Record<string, ReviewComposerDraft>>({});
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [previewDetail, setPreviewDetail] = useState<NotificationPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -69,10 +63,6 @@ export function useWorkbench(client: ApiClient = api) {
   const selectedRef = useRef<PrKey | null>(null);
   const previewRef = useRef<PreviewState | null>(null);
   const detailRequest = useRef(0);
-  const detailRef = useRef<DetailState | null>(null);
-  detailRef.current = detail;
-  const reviewRequest = useRef(0);
-  const reviewMessageSequence = useRef(0);
   const previewRequest = useRef(0);
   const bootstrapRequest = useRef(0);
   const rowsRequest = useRef(0);
@@ -93,19 +83,6 @@ export function useWorkbench(client: ApiClient = api) {
     profile: committedProfile.current ?? '',
     generation: committedGeneration.current,
   }), []);
-
-  const updateReviewError = useCallback((key: PrKey, runId: string | null | undefined, message: string | null) => {
-    const id = reviewErrorKey(key, runId);
-    setReviewErrors((current) => {
-      if (message === null) {
-        if (!(id in current)) return current;
-        const next = { ...current };
-        delete next[id];
-        return next;
-      }
-      return current[id] === message ? current : { ...current, [id]: message };
-    });
-  }, []);
 
   const recoverMutationError = useCallback((error: unknown, epoch: number): boolean => {
     if (!isProfileMismatch(error)) return false;
@@ -160,7 +137,6 @@ export function useWorkbench(client: ApiClient = api) {
 
   const invalidateRequests = useCallback(() => {
     detailRequest.current += 1;
-    reviewRequest.current += 1;
     previewRequest.current += 1;
     bootstrapRequest.current += 1;
     rowsRequest.current += 1;
@@ -179,8 +155,6 @@ export function useWorkbench(client: ApiClient = api) {
     setSelected(null);
     setDetail(null);
     setDetailError(null);
-    setReviewErrors({});
-    setReviewDrafts({});
     setDetailLoading(false);
     setPreview(null);
     setPreviewDetail(null);
@@ -266,34 +240,6 @@ export function useWorkbench(client: ApiClient = api) {
     }
   }, [addToast, client]);
 
-  const loadReview = useCallback(async (key: PrKey) => {
-    const epoch = profileEpoch.current;
-    const scope = mutationScope();
-    const request = ++reviewRequest.current;
-    const current = detailRef.current;
-    const runId = current && samePr(current.key, key) ? current.data.review.run?.id : null;
-    if (scope.generation === null) return null;
-    try {
-      const [bundle, messages] = await Promise.all([
-        client.reviewRun(key, scope.profile, scope.generation),
-        client.reviewMessages(key, scope.profile, scope.generation),
-      ]);
-      if (epoch !== profileEpoch.current || request !== reviewRequest.current || !samePr(selectedRef.current, key)) return null;
-      if (bundle.run && (bundle.run.repo !== key.repo || Number(bundle.run.number) !== Number(key.number))) return null;
-      updateReviewError(key, runId, null);
-      setDetail((current) => current && samePr(current.key, key)
-        ? { ...current, data: { ...current.data, review: applyReviewBundle(current.data.review, bundle, messages, current.data.head_sha) } }
-        : current);
-      return bundle;
-    } catch (error) {
-      if (recoverMutationError(error, epoch)) return null;
-      if (epoch === profileEpoch.current && request === reviewRequest.current && samePr(selectedRef.current, key) && !(error instanceof ApiError && error.status === 401)) {
-        updateReviewError(key, runId, `Couldn’t refresh review activity. ${messageFor(error)}`);
-      }
-      return null;
-    }
-  }, [client, mutationScope, recoverMutationError, updateReviewError]);
-
   const loadDetail = useCallback(async (key: PrKey) => {
     const epoch = profileEpoch.current;
     const id = prId(key);
@@ -323,7 +269,6 @@ export function useWorkbench(client: ApiClient = api) {
       }
       if (value.head_sha) expectedHeads.current.set(id, value.head_sha);
       setDetail({ key: { repo: key.repo, number: key.number }, data: value });
-      void loadReview(key);
       return value;
     } catch (error) {
       if (epoch === profileEpoch.current && request === detailRequest.current && samePr(selectedRef.current, key)) {
@@ -333,7 +278,7 @@ export function useWorkbench(client: ApiClient = api) {
     } finally {
       if (epoch === profileEpoch.current && request === detailRequest.current) setDetailLoading(false);
     }
-  }, [client, loadReview]);
+  }, [client]);
 
   const selectPr = useCallback((key: PrKey) => {
     selectedRef.current = { repo: key.repo, number: key.number };
@@ -345,7 +290,6 @@ export function useWorkbench(client: ApiClient = api) {
 
   const closeDetail = useCallback(() => {
     detailRequest.current += 1;
-    reviewRequest.current += 1;
     selectedRef.current = null;
     setSelected(null);
     setDetail(null);
@@ -457,8 +401,6 @@ export function useWorkbench(client: ApiClient = api) {
       setSelected(null);
       setDetail(null);
       setDetailError(null);
-      setReviewErrors({});
-      setReviewDrafts({});
       setDetailLoading(false);
       setPreview(null);
       setPreviewDetail(null);
@@ -521,7 +463,7 @@ export function useWorkbench(client: ApiClient = api) {
         if (event.profile && committedProfile.current && event.profile !== committedProfile.current) return;
         const epoch = profileEpoch.current;
         const key = event.repo && typeof event.number === 'number' ? { repo: event.repo, number: event.number } : null;
-        if (key && event.head_sha && !event.type.startsWith('review_')) expectedHeads.current.set(prId(key), event.head_sha);
+        if (key && event.head_sha) expectedHeads.current.set(prId(key), event.head_sha);
         const isSelected = samePr(selectedRef.current, key);
         switch (event.type) {
           case 'resync':
@@ -561,46 +503,13 @@ export function useWorkbench(client: ApiClient = api) {
             }
             break;
           case 'review_done':
-          case 'review_failed':
-          case 'review_settled': {
-            const failed = event.type === 'review_failed' || event.status === 'failed';
+          case 'review_failed': {
+            const failed = event.type === 'review_failed';
             addToast(failed ? 'error' : 'success', failed ? 'Review failed' : 'Review complete', event.text || (key ? `${key.repo} #${key.number}` : undefined), epoch);
             void loadRows().catch(() => undefined);
             if (isSelected && key) void loadDetail(key);
             break;
           }
-          case 'review_run_progress':
-            if (isSelected && key) {
-              setDetail((current) => {
-                if (epoch !== profileEpoch.current || !current || !samePr(current.key, key)) return current;
-                if (event.head_sha && current.data.head_sha && event.head_sha !== current.data.head_sha) return current;
-                const currentRun = current.data.review.run;
-                if (currentRun && event.run_id !== currentRun.id) return current;
-                const run = currentRun && event.run_id === currentRun.id ? {
-                  ...currentRun,
-                  status: event.status ?? currentRun.status,
-                  phase: event.phase ?? currentRun.phase,
-                  agent_id: event.agent_id ?? currentRun.agent_id,
-                  error: event.status === 'failed' ? event.text ?? currentRun.error : null,
-                } : currentRun;
-                return { ...current, data: { ...current.data, review_status: event.status ?? 'running', review_progress: event.text ?? '', review: { ...current.data.review, run } } };
-              });
-              void loadReview(key);
-            }
-            break;
-          case 'review_run_finished':
-            if (isSelected && key) {
-              if (event.status === 'failed') addToast('error', 'Review failed', event.text || `${key.repo} #${key.number}`, epoch);
-              void loadRows().catch(() => undefined);
-              void loadDetail(key);
-            }
-            break;
-          case 'review_interaction_settled':
-            if (isSelected && key) {
-              if (event.status === 'failed') addToast('error', 'Review feedback failed', event.text || 'Your draft is still available to retry.', epoch);
-              void loadReview(key);
-            }
-            break;
           case 'operation_status':
             if (event.text) addToast(event.status?.includes('fail') ? 'error' : 'info', event.status === 'done' ? 'Operation complete' : event.status || 'Server update', event.text, epoch);
             break;
@@ -614,7 +523,7 @@ export function useWorkbench(client: ApiClient = api) {
       events.close();
       setConnection('closed');
     };
-  }, [addToast, loadBootstrap, loadDetail, loadInbox, loadPreview, loadReview, loadRows, reloadAll, resetProfileState, session]);
+  }, [addToast, loadBootstrap, loadDetail, loadInbox, loadPreview, loadRows, reloadAll, resetProfileState, session]);
 
   useEffect(() => {
     if (!selected || !detail || detailLoading || !samePr(selected, detail.key)) return;
@@ -711,8 +620,6 @@ export function useWorkbench(client: ApiClient = api) {
       setSelected(null);
       setDetail(null);
       setDetailError(null);
-      setReviewErrors({});
-      setReviewDrafts({});
       setDetailLoading(false);
       setPreview(null);
       setPreviewDetail(null);
@@ -786,76 +693,12 @@ export function useWorkbench(client: ApiClient = api) {
   const refreshPr = useCallback((key: PrKey) => runOperation(`refresh-${prId(key)}`, 'Pull request refresh', (scope) => client.refreshPr(key, scope.profile, scope.generation)), [client, runOperation]);
   const reviewPr = useCallback(async (key: PrKey) => {
     const epoch = profileEpoch.current;
-    const id = prId(key);
-    const current = detailRef.current;
-    if (pendingRef.current.has(`review-interaction-${id}`) || (current && samePr(current.key, key) && reviewIsPending(current.data.review, current.data.review_status))) return false;
-    const started = await runOperation(`review-${id}`, 'AI review', (scope) => client.reviewPr(key, scope.profile, scope.generation));
+    const started = await runOperation(`review-${prId(key)}`, 'AI review', (scope) => client.reviewPr(key, scope.profile, scope.generation));
     if (started && epoch === profileEpoch.current) {
       setDetail((current) => current && samePr(current.key, key) ? { ...current, data: { ...current.data, review_status: 'queued', review_progress: 'Review queued by the server.' } } : current);
     }
     return started;
   }, [client, runOperation]);
-  const sendReviewInteraction = useCallback(async (key: PrKey, runId: string | null | undefined, draft: ReviewComposerDraft, retry = false, headSha?: string): Promise<boolean> => {
-    const text = draft.text.trim();
-    if (!text) return false;
-    const currentDetail = detailRef.current;
-    if (currentDetail && samePr(currentDetail.key, key) && reviewIsPending(currentDetail.data.review, currentDetail.data.review_status)) return false;
-    const epoch = profileEpoch.current;
-    const scope = mutationScope();
-    if (scope.generation === null) return false;
-    const pendingKey = `review-interaction-${prId(key)}`;
-    const token = beginPending(pendingKey, epoch);
-    if (token === null) return false;
-    const clientId = draft.clientId ?? `web-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${++reviewMessageSequence.current}`}`;
-    const request: ReviewInteractionRequest = { client_id: clientId, text, anchor: draft.anchor, retry };
-    const draftId = reviewDraftKey(key, runId, headSha);
-    const optimisticId = -++reviewMessageSequence.current;
-    updateReviewError(key, runId, null);
-    setReviewDrafts((current) => ({ ...current, [draftId]: { ...draft, text, clientId } }));
-    setDetail((current) => current && samePr(current.key, key)
-      ? { ...current, data: { ...current.data, review: upsertReviewMessage(current.data.review, optimisticReviewMessage(key, runId ?? current.data.review.run?.id ?? null, request, optimisticId)) } }
-      : current);
-    try {
-      const result = await client.reviewInteraction(key, request, scope.profile, scope.generation);
-      if (epoch !== profileEpoch.current) return false;
-      setDetail((current) => {
-        if (!current || !samePr(current.key, key)) return current;
-        const existing = current.data.review.discussion?.find((message) => message.client_id === clientId);
-        if (!existing) return current;
-        return { ...current, data: { ...current.data, review: upsertReviewMessage(current.data.review, { ...existing, id: result.message_id, run_id: result.run_id ?? existing.run_id, status: result.status, error: null }) } };
-      });
-      setReviewDrafts((current) => {
-        if (current[draftId]?.clientId !== clientId) return current;
-        const next = { ...current };
-        delete next[draftId];
-        return next;
-      });
-      await loadReview(key);
-      return epoch === profileEpoch.current;
-    } catch (error) {
-      if (recoverMutationError(error, epoch)) return false;
-      if (epoch === profileEpoch.current && !(error instanceof ApiError && error.status === 401)) {
-        const message = messageFor(error);
-        updateReviewError(key, runId, `Your feedback was not accepted. Your draft is preserved so you can retry. ${message}`);
-        setDetail((current) => {
-          if (!current || !samePr(current.key, key)) return current;
-          const existing = current.data.review.discussion?.find((item) => item.client_id === clientId);
-          if (!existing) return current;
-          return { ...current, data: { ...current.data, review: upsertReviewMessage(current.data.review, { ...existing, status: 'failed', error: message }) } };
-        });
-      }
-      return false;
-    } finally {
-      endPending(pendingKey, token, epoch);
-    }
-  }, [beginPending, client, endPending, loadReview, mutationScope, recoverMutationError, updateReviewError]);
-
-  const retryReviewInteraction = useCallback(async (key: PrKey, message: ReviewMessage, headSha?: string): Promise<boolean> => {
-    const request = message.draft?.request;
-    if (!request?.client_id) return false;
-    return sendReviewInteraction(key, message.run_id, { text: request.text, anchor: request.anchor ?? message.anchor ?? {}, clientId: request.client_id }, true, headSha);
-  }, [sendReviewInteraction]);
-
   const importPr = useCallback((url: string) => runOperation('import', 'Pull request import', (scope) => client.importPr(url, scope.profile, scope.generation)), [client, runOperation]);
   const refresh = useCallback(() => runOperation('refresh', 'Data refresh', (scope) => client.refresh(scope.profile, scope.generation)), [client, runOperation]);
   const sync = useCallback(() => runOperation('sync', 'Repository sync', (scope) => client.sync(scope.profile, scope.generation)), [client, runOperation]);
@@ -936,14 +779,6 @@ export function useWorkbench(client: ApiClient = api) {
     }
   }, [addToast, beginPending, client, closeDetail, closeInboxPreview, endPending, mutationScope, recoverMutationError]);
 
-  const reviewDraft = useCallback((key: PrKey, runId?: string | null, headSha?: string): ReviewComposerDraft => {
-    return reviewDrafts[reviewDraftKey(key, runId, headSha)] ?? emptyReviewDraft();
-  }, [reviewDrafts]);
-
-  const updateReviewDraft = useCallback((key: PrKey, runId: string | null | undefined, draft: ReviewComposerDraft, headSha?: string) => {
-    setReviewDrafts((current) => ({ ...current, [reviewDraftKey(key, runId, headSha)]: draft }));
-  }, []);
-
   const notify = useCallback((tone: ToastMessage['tone'], title: string, message?: string) => {
     addToast(tone, title, message);
   }, [addToast]);
@@ -959,10 +794,6 @@ export function useWorkbench(client: ApiClient = api) {
     if (inboxLoading) return loadingView(Boolean(inbox?.rows.length));
     return { ...readyView(Boolean(inbox?.rows.length)), stale: Boolean(inbox?.rows.length) && connection !== 'connected' };
   }, [connection, inbox?.rows.length, inboxError, inboxLoading]);
-
-  const currentReviewError = selected && detail && samePr(detail.key, selected)
-    ? reviewErrors[reviewErrorKey(selected, detail.data.review.run?.id)] ?? null
-    : null;
 
   return {
     session,
@@ -980,7 +811,6 @@ export function useWorkbench(client: ApiClient = api) {
     detail: detail && selected && samePr(detail.key, selected) ? detail.data : null,
     detailLoading,
     detailError,
-    reviewError: currentReviewError,
     preview,
     previewDetail,
     previewLoading,
@@ -1001,11 +831,6 @@ export function useWorkbench(client: ApiClient = api) {
     loadDetail,
     loadInbox,
     loadRows,
-    loadReview,
-    reviewDraft,
-    updateReviewDraft,
-    sendReviewInteraction,
-    retryReviewInteraction,
     updatePr,
     batchUpdate,
     refreshPr,

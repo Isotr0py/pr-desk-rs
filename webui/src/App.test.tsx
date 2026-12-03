@@ -19,25 +19,11 @@ let scenario: WorkbenchScenario = { selected: null, detail: null };
 const mockCalls = {
   updatePr: vi.fn(),
   batchUpdate: vi.fn(),
-  loadReview: vi.fn<ReturnType<typeof useWorkbench>['loadReview']>(),
 };
 
 beforeEach(() => {
   mockCalls.updatePr.mockReset();
   mockCalls.batchUpdate.mockReset();
-  mockCalls.loadReview.mockReset().mockImplementation(async (key) => {
-    if (!scenario.detail || !scenario.selected || scenario.selected.repo !== key.repo || scenario.selected.number !== key.number) return null;
-    const review = scenario.detail.review;
-    return {
-      run: review.run ?? null,
-      report_run_id: review.report_run_id,
-      report: review.report ?? null,
-      activity: [...review.activity ?? []],
-      messages: [...review.discussion ?? []],
-      stale: Boolean(review.stale),
-      read_only: Boolean(review.read_only),
-    };
-  });
 });
 
 vi.mock('./state/useWorkbench', () => ({
@@ -70,7 +56,6 @@ function useWorkbenchMock(): ReturnType<typeof useWorkbench> {
     detail: selected && scenario.detail ? { ...scenario.detail, repo: selected.repo, number: selected.number } : null,
     detailLoading: Boolean(selected && !scenario.detail),
     detailError: null,
-    reviewError: null,
     pending: new Set<string>(),
     connection: 'connected',
     toasts: [],
@@ -87,15 +72,10 @@ function useWorkbenchMock(): ReturnType<typeof useWorkbench> {
     loadDetail: vi.fn(),
     loadInbox: vi.fn(),
     loadRows: vi.fn(),
-    loadReview: mockCalls.loadReview,
     updatePr: mockCalls.updatePr,
     batchUpdate: mockCalls.batchUpdate,
     refreshPr: vi.fn(),
     reviewPr: vi.fn(),
-    reviewDraft: () => ({ text: '', anchor: {} }),
-    updateReviewDraft: vi.fn(),
-    sendReviewInteraction: vi.fn().mockResolvedValue(true),
-    retryReviewInteraction: vi.fn().mockResolvedValue(true),
     importPr: vi.fn(),
     refresh: vi.fn(),
     sync: vi.fn(),

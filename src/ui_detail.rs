@@ -10,13 +10,14 @@ use crate::ui_components::{
     metric_text, progress_bar, score_tint, score_tone, section, section_heading,
 };
 use crate::ui_detail_model::{
-    CheckRow, DIFF_PAGE_SIZE, ImportanceGroupView, diff_page, importance_group_color,
+    CheckRow, DIFF_PAGE_SIZE, ImportanceGroupView, diff_page, elapsed_text, importance_group_color,
     importance_group_views, importance_score_note, importance_summary_segments,
-    localized_check_rows,
+    localized_check_rows, quality_dimension_label, quality_dimensions_title,
+    quality_provenance_labels, quality_score_text,
 };
 use crate::{EguiApp, worker};
 
-pub use crate::ui_components::{ci_color, kind_color, state_color};
+pub use crate::ui_components::{ci_color, kind_color, score_color, severity_color, state_color};
 pub use crate::ui_detail_model::parse_files_json;
 
 const DIFF_LINE_H: f32 = 20.0;
@@ -642,7 +643,201 @@ fn importance_summary(ui: &mut Ui, groups: &[ImportanceGroupView], score: Option
 }
 
 fn quality_tab(app: &mut EguiApp, ui: &mut Ui, review: &ReviewProps, lang: &str) {
-    crate::ui_review::review_tab(app, ui, review, lang);
+    let (status, progress) = app
+        .panel
+        .as_ref()
+        .map(|panel| (panel.review_status.clone(), panel.review_progress.clone()))
+        .unwrap_or_default();
+    if !status.is_empty() || !progress.is_empty() {
+        let error = status == "failed";
+        let color = if error {
+            kind_color(LineKind::Del, ui.visuals().dark_mode)
+        } else {
+            Color32::from_rgb(56, 139, 253)
+        };
+        section(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if matches!(status.as_str(), "queued" | "running") {
+                    ui.spinner();
+                }
+                let status_label = match status.as_str() {
+                    "queued" => tr(lang, "review_status_queued"),
+                    "running" => tr(lang, "review_running"),
+                    "failed" => tr(lang, "status_failed"),
+                    other => other,
+                };
+                ui.colored_label(color, status_label);
+                if !progress.is_empty() {
+                    ui.weak(&progress);
+                }
+                if status == "running" {
+                    if let Some(started) = app.review_run_started {
+                        ui.weak(elapsed_text(started.elapsed().as_secs()));
+                    }
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs(1));
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+    if !review.has {
+        empty_state(
+            ui,
+            tr(lang, "review_empty_title"),
+            tr(lang, "review_empty_hint"),
+        );
+        if status != "running"
+            && status != "queued"
+            && ui.button(tr(lang, "btn_review_start")).clicked()
+        {
+            app.start_standard_review();
+        }
+        return;
+    }
+
+    section(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(quality_score_text(review.score))
+                    .size(25.0)
+                    .strong()
+                    .color(score_tint(
+                        score_tone(review.score.map(|score| score as f64)),
+                        ui.visuals().dark_mode,
+                    )),
+            );
+            ui.vertical(|ui| {
+                ui.weak(tr(lang, "review_score_label"));
+                ui.strong(if review.size_line.is_empty() {
+                    tr(lang, "structured_review")
+                } else {
+                    &review.size_line
+                });
+                let reviewed = if review.reviewed_at.is_empty() {
+                    tr(lang, "not_recorded")
+                } else {
+                    &review.reviewed_at
+                };
+                let version = if review.scoring_version.is_empty() {
+                    tr(lang, "standard_scoring")
+                } else {
+                    &review.scoring_version
+                };
+                ui.weak(format!("{} · {}", reviewed, version));
+            });
+        });
+        let current_head = app
+            .panel
+            .as_ref()
+            .map(|panel| panel.head_sha.as_str())
+            .unwrap_or("");
+        let provenance = quality_provenance_labels(
+            &review.scoring_version,
+            &review.head_sha,
+            current_head,
+            lang,
+        );
+        if !provenance.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for label in provenance {
+                    ui.weak(format!("· {label}"));
+                }
+            });
+        }
+        ui.weak(format!(
+            "Head {}",
+            if review.head_sha.is_empty() {
+                "unknown"
+            } else {
+                &review.head_sha
+            }
+        ));
+    });
+    if !review.flagged.is_empty() {
+        ui.add_space(8.0);
+        section(ui, |ui| {
+            section_heading(ui, tr(lang, "review_flagged_title"), None);
+            for flag in &review.flagged {
+                ui.weak(format!("• {flag}"));
+            }
+        });
+    }
+    ui.add_space(8.0);
+    section(ui, |ui| {
+        section_heading(ui, tr(lang, "review_summary_title"), None);
+        if review.summary.is_empty() {
+            ui.weak(tr(lang, "no_summary"));
+        } else {
+            egui_commonmark::CommonMarkViewer::new().show(ui, &mut app.md_cache, &review.summary);
+        }
+    });
+    if !review.dimensions.is_empty() {
+        ui.add_space(8.0);
+        section(ui, |ui| {
+            section_heading(ui, &quality_dimensions_title(lang), None);
+            let columns = if ui.available_width() >= 520.0 { 2 } else { 1 };
+            ui.columns(columns, |columns| {
+                let column_count = columns.len();
+                for (index, (label, score)) in review.dimensions.iter().enumerate() {
+                    let ui = &mut columns[index % column_count];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(quality_dimension_label(label, lang));
+                        ui.weak(score.to_string());
+                    });
+                    progress_bar(
+                        ui,
+                        (*score / 10.0).clamp(0.0, 1.0),
+                        score_color(*score as f64, ui.visuals().dark_mode),
+                        6.0,
+                    );
+                    ui.add_space(6.0);
+                }
+            });
+        });
+    }
+    ui.add_space(8.0);
+    section(ui, |ui| {
+        section_heading(
+            ui,
+            tr(lang, "review_comments_title"),
+            Some(trf(
+                lang,
+                "comments_count",
+                &[&review.comments.len().to_string()],
+            )),
+        );
+        if review.comments.is_empty() {
+            ui.colored_label(
+                kind_color(LineKind::Add, ui.visuals().dark_mode),
+                tr(lang, "no_actionable_comments"),
+            );
+        }
+        for comment in &review.comments {
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    severity_color(&comment.severity, ui.visuals().dark_mode),
+                ))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            severity_color(&comment.severity, ui.visuals().dark_mode),
+                            &comment.severity,
+                        );
+                        ui.weak(&comment.category);
+                    });
+                    if !comment.location.is_empty() {
+                        ui.monospace(&comment.location);
+                    }
+                    ui.add(egui::Label::new(&comment.content).wrap());
+                });
+            ui.add_space(5.0);
+        }
+    });
 }
 
 fn convo_tab(app: &mut EguiApp, ui: &mut Ui, convo: &[PlainConvoEntry], lang: &str) {
@@ -921,7 +1116,7 @@ fn line_content<'a>(kind: LineKind, text: &'a str) -> &'a str {
     }
 }
 
-pub(crate) fn render_diff_lines(ui: &mut Ui, lines: &[(LineKind, String, i32)], id_prefix: &str) {
+fn render_diff_lines(ui: &mut Ui, lines: &[(LineKind, String, i32)], id_prefix: &str) {
     let dark = ui.visuals().dark_mode;
     let mono = FontId::monospace(12.0);
     let char_w = ui.fonts_mut(|fonts| fonts.glyph_width(&mono, '8'));

@@ -38,6 +38,8 @@ pub fn open_settings(app: &mut EguiApp) {
     app.s_ocr_path = cfg.ocr_path.clone();
     app.s_review_conc = cfg.review_concurrency as i64;
     app.s_auto_review_on_insert = cfg.auto_review_on_insert;
+    app.s_auto_agent_rereview = cfg.auto_agent_rereview;
+    app.s_agent_review_conc = cfg.agent_review_concurrency as i64;
     app.s_kimi_cli_path = cfg.kimi_cli_path.clone();
     app.s_kimi_workspace_root = cfg.kimi_workspace_root.clone();
     app.s_web_bind = cfg.web_bind.clone();
@@ -179,6 +181,8 @@ fn save_settings(app: &mut EguiApp) -> bool {
         },
         review_concurrency,
         auto_review_on_insert: app.s_auto_review_on_insert,
+        auto_agent_rereview: app.s_auto_agent_rereview,
+        agent_review_concurrency: app.s_agent_review_conc.clamp(1, 4) as u64,
         kimi_cli_path: {
             let path = app.s_kimi_cli_path.trim();
             if path.is_empty() {

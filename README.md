@@ -1,8 +1,8 @@
 # PR Desk (pr-desk-rs)
 
 A native GitHub PR review workbench built with Rust and egui/eframe. It combines
-a dense, keyboard-driven PR dashboard with dynamic multi-agent pre-review and a
-real, embedded Kimi CLI.
+a dense, keyboard-driven PR dashboard with LLM/OCR pre-review and a real,
+embedded Kimi CLI.
 
 ![PR list and review details](docs/screenshot-review.png)
 ![Embedded Kimi CLI session](docs/screenshot-kimi.png)
@@ -17,10 +17,11 @@ real, embedded Kimi CLI.
   diff size and age. Includes search, batch actions and keyboard navigation.
 - Provides conversation, checks and a compact Files/Diff view with real line
   numbers and per-file collapse.
-- Runs dynamic multi-agent pre-reviews from natural-language requirements. A
-  coordinator selects task-appropriate experts and real diff hunks within bounded
-  call and round budgets, with live activity, explicit coverage, readable reports
-  and persistent follow-up feedback.
+- Runs conventional LLM pre-reviews with summaries, dimensions and OCR
+  line-level comments, live progress and optional auto-review.
+- Runs persistent Kimi deep reviews with structured findings, resumable sessions,
+  incremental re-reviews and a Needs-you inbox for reports, stale heads, CI and
+  agent decisions.
 - Embeds the full Kimi CLI, including plugins, MCP tools, slash commands and
   resumable sessions. Multiple PR sessions can stay open at once.
 - Gives each PR a lightweight bare context with base/head history, the PR body
@@ -54,8 +55,11 @@ the three packages in one GitHub Release.
 Optional runtime tools:
 
 - An installed, signed-in `kimi` CLI for embedded sessions.
-- An OpenAI-compatible endpoint for dynamic multi-agent pre-review. Kimi CLI uses
-  its own account and configuration.
+- `bin/ocr.exe` (Windows) or `bin/ocr` (Unix) for OCR line-level comments. Run
+  `python scripts/fetch_ocr.py` to download it, or set `ocr_path`. Scored LLM
+  reviews work without OCR.
+- An OpenAI-compatible endpoint for conventional pre-review. Kimi CLI uses its
+  own account and configuration.
 
 The desktop UI uses eframe's glow renderer; wgpu/naga is intentionally not
 compiled. The independent React client lives in `webui/`; the Rust server only
@@ -116,7 +120,7 @@ For frontend development, run the Rust server and then
 ## Configuration
 
 A commented `config.toml` is created on first launch. Prefer editing it from the
-in-app settings page, which covers GitHub access, LLM settings, concurrency,
+in-app settings page, which covers GitHub access, LLM/OCR settings, concurrency,
 automatic pre-review, themes, data-source profiles and Kimi paths.
 
 Configuration is read from `config.toml` beside the executable, or from the
@@ -131,64 +135,38 @@ relative to the data directory. Each PR has a lightweight context containing
 only metadata and a `.git` pointer to one shared bare mirror per remote
 repository under `.git-mirrors/`. Kimi reads the complete source and history with
 `git show`, `git grep` and `git diff`; there is no persistent source checkout or
-duplicate pack file. Keep mirrors with the workspace when moving or backing it
-up, and only delete legacy `worktree/` directories after confirming they contain
-no uncommitted changes.
+duplicate pack file. Conventional OCR uses a temporary checkout that is deleted
+when the task finishes or is cancelled. Keep mirrors with the workspace when
+moving or backing it up, and only delete legacy `worktree/` directories after
+confirming they contain no uncommitted changes.
 
-## Dynamic multi-agent pre-review
+## Agent deep reviews
 
-**Run review**, or send natural-language requirements in the review discussion,
-to freeze a base/head/diff snapshot. A coordinator examines those real hunks and
-chooses the number and roles of experts for the task: a small change can use one
-generalist, while security, database, concurrency or other specialists are added
-only when the change calls for them. Generalists fill unassigned hunks, and an
-optional second round can recheck failures, coverage gaps and cross-domain
-interactions. There is no fixed expert panel.
+**Review with Kimi** creates a durable review session and run queue in the active
+profile's SQLite database. Each run captures a consistent base/head/diff snapshot.
+Only a complete, validated report can advance the reviewed head. Failures,
+cancellations, partial reports, CI-only checks and late superseded runs do not
+move that baseline.
 
-The default budget is 8 model calls per review run across the coordinator and
-experts, with at most 2 rounds, 4 experts per round and 12 hunks per expert.
-Reports show calls used against that budget, role activity, warnings, per-file
-and total hunk coverage, and excluded files. Failed experts, invalid references,
-incomplete coverage, or follow-up work left unfinished by budget limits make the
-result explicitly partial; such a result cannot be marked ready. Each follow-up
-discussion has a separate bounded budget and also consumes model-provider quota.
+A new PR head marks the review stale. Re-review resumes the same Kimi session,
+checks the delta from the last successful head, and reconciles every previous
+finding as open, fixed or obsolete. Findings also have independent local
+accept/dismiss/reopen decisions. The Needs-you view collects unread reports,
+failures, stale reviews, CI failures and agent decision cards.
 
-`review_concurrency` (1-16) limits concurrent PR review runs, not the number of
-agents within one run. `auto_review_on_insert` defaults to `false`; enable it
-only when automatic model usage is acceptable. Quiet watch polls never invoke a
+`agent_review_concurrency` defaults to 2 and is independent of conventional
+pre-review concurrency. `auto_agent_rereview` defaults to `false`; enable it only
+when automatic Kimi quota usage is acceptable. Quiet watch polls never invoke a
 model.
 
-Every finding must cite a hunk assigned to its expert and a valid old- or new-side
-line range. The app verifies citations against the frozen diff and backfills the
-path and source excerpt; unverifiable findings are discarded and the report is
-marked partial. The readable report includes a core-change guide, deduplicated
-findings with severity and suggested fixes, validation, coverage and orchestration
-details, and can be copied as Markdown.
-
-Runs, role activity, reports and discussion messages are persisted in the active
-profile's SQLite database. Feedback can be anchored to a finding or hunk; the
-coordinator routes it to relevant existing experts and adds a new domain expert
-only when needed, using the same frozen snapshot without refetching GitHub.
-Feedback is persisted before queueing, and interrupted messages become retryable
-drafts when the worker restarts. Previous reports and older heads are read-only;
-review the current head to continue.
-
-Desktop and Web share the same backend review projection and equivalent UX for
-requirements, live agent activity, readable reports, finding/hunk-anchored
-feedback, and loading, pending, partial, error and stale states. Responsive
-layout can differ without removing functionality.
-
-Validation describes static inspection only. The review engine does not execute
-shell commands, builds or tests: executable tests are **Not run**, model-provided
-validation notes are labelled as non-engine execution, and unexecuted tests are
-never marked as passed. A ready verdict is not a claim that tests or visual
-verification ran.
-
-The retired Kimi deep-review track no longer starts or resumes runs. Migration
-preserves existing legacy deep/agent-review tables and their history; active work
-and open decisions are marked superseded rather than deleted, and fresh databases
-do not create those legacy tables. Legacy pre-review reports remain available as
-read-only fallback, with legacy scores labelled separately.
+Reviews are read-only by default. GitHub comments, review submission, merge,
+push and code edits require an application-level confirmation separate from the
+agent's suggestion. Free text is only accepted for clarification. Every external
+action rechecks that its run head, reviewed head and remote head still match;
+stale decisions cannot write to a newer PR head. The application records the
+decision and result. Kimi plugins and MCP tools are not an OS-level sandbox, so
+the approval boundary does not replace isolating untrusted repositories or
+configuring CLI permissions.
 
 ## Testing
 
@@ -209,20 +187,17 @@ npm --prefix webui test
 npm --prefix webui run build
 ```
 
-The suite covers frozen snapshots, dynamic expert selection and budgets,
-real-hunk citation validation, coverage and partial verdicts, Markdown reports,
-persistent runs and feedback, legacy-history freezing, shared Desktop/Web
-fixtures, review and sync logic, configuration, database migration and backup,
-deep Git history, shared mirror reuse, offline bare-context rebuilding,
-concurrent context creation, real terminal I/O, the authenticated Web API and
-React client behavior. Model orchestration tests use mocks; they do not certify a
-real provider or Desktop/Web visual behavior.
+Tests cover review and sync logic, agent report validation, review baselines,
+finding reconciliation, persistent queues, decisions, configuration, database
+migration and backup, deep Git history, shared mirror reuse, offline bare-context
+rebuilding, concurrent context creation, temporary OCR checkout cleanup, real
+terminal I/O, the authenticated Web API and React client behavior.
 
 ## Third-party
 
 - [egui / eframe](https://github.com/emilk/egui)
 - [open-code-review](https://github.com/alibaba/open-code-review), used by the
-  retained legacy OCR integration
+  optional OCR sidecar
 - [egui_xterm](https://crates.io/crates/egui_xterm), with a small vendored patch
   for Glass terminal backgrounds
 - [React](https://react.dev/), [Vite](https://vite.dev/) and
