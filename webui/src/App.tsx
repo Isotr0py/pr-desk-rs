@@ -1,13 +1,4 @@
-import {
-  ArrowUpDown,
-  CheckSquare2,
-  ChevronDown,
-  ListFilter,
-  LoaderCircle,
-  Search,
-  Sparkles,
-  X,
-} from 'lucide-react';
+import { CheckSquare2, ChevronDown, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Brand } from './components/Brand';
 import { DetailPanel } from './components/DetailPanel';
@@ -17,21 +8,26 @@ import { Login } from './components/Login';
 import { PrTable } from './components/PrTable';
 import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
-import { filterPrs, groupPrs, isFlagSet, PRIORITIES, prId, qualityScore, samePr } from './lib/utils';
-import type { GroupMode, SortMode } from './lib/utils';
+import { DEFAULT_PR_SORT, filterPrs, groupPrs, isFlagSet, nextPrSort, PRIORITIES, prId, safeExternalUrl, samePr } from './lib/utils';
+import type { PrSort, PrSortColumn } from './lib/utils';
 import { useWorkbench } from './state/useWorkbench';
-import type { DetailTab, PrChanges, PrRow } from './types';
+import type { DetailTab, PrChanges, PrKey, PrRow } from './types';
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('input, textarea, select, button, a, summary, [contenteditable="true"]'));
+}
 
 export default function App() {
   const workbench = useWorkbench();
   const [view, setView] = useState<'prs' | 'inbox'>('prs');
   const [search, setSearch] = useState('');
   const [highScoreOnly, setHighScoreOnly] = useState(false);
-  const [groupMode, setGroupMode] = useState<GroupMode>('status');
-  const [sortMode, setSortMode] = useState<SortMode>('updated');
+  const [sort, setSort] = useState<PrSort>(DEFAULT_PR_SORT);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [active, setActive] = useState<PrKey | null>(workbench.selected);
+  const [anchor, setAnchor] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<DetailTab>('overview');
-  const [detailFocused, setDetailFocused] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [importOpen, setImportOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -43,38 +39,45 @@ export default function App() {
 
   useEffect(() => {
     setChecked(new Set());
+    setActive(null);
+    setAnchor(null);
   }, [workbench.bootstrap?.active_profile, workbench.profileRevision]);
 
   useEffect(() => {
-    setDetailFocused(false);
+    setActive(workbench.selected);
   }, [workbench.selected]);
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === '/' && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) {
-        event.preventDefault();
-        setView('prs');
-        searchRef.current?.focus();
-      }
-      if (event.key === 'Escape' && workbench.selected && !importOpen) closeDetail();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importOpen, workbench]);
+    const ids = new Set(workbench.rows.map(prId));
+    setChecked((current) => {
+      const next = new Set([...current].filter((id) => ids.has(id)));
+      return next.size === current.size ? current : next;
+    });
+    setActive((current) => current && !ids.has(prId(current)) ? null : current);
+    setAnchor((current) => current && !ids.has(current) ? null : current);
+  }, [workbench.rows]);
 
   const filteredRows = useMemo(() => filterPrs(workbench.rows, { search, highScoreOnly }), [highScoreOnly, search, workbench.rows]);
-  const groups = useMemo(() => groupPrs(filteredRows, groupMode, sortMode), [filteredRows, groupMode, sortMode]);
+  const groups = useMemo(() => groupPrs(filteredRows, 'status', sort), [filteredRows, sort]);
+  const visibleRows = useMemo(() => groups.flatMap((group) => collapsed.has(group.key) ? [] : group.rows), [collapsed, groups]);
+  const activeRow = workbench.rows.find((row) => samePr(row, active));
+  const targetRows = checked.size > 0 ? workbench.rows.filter((row) => checked.has(prId(row))) : activeRow ? [activeRow] : [];
+  const allPinned = targetRows.length > 0 && targetRows.every((row) => isFlagSet(row.pinned));
+  const allOnBoard = targetRows.length > 0 && targetRows.every((row) => isFlagSet(row.on_board));
   const selectedRow = workbench.rows.find((row) => samePr(row, workbench.selected));
   const unread = workbench.inbox?.rows.filter((row) => row.unread).length ?? 0;
   const detailStale = Boolean(selectedRow?.head_sha && workbench.detail?.head_sha && selectedRow.head_sha !== workbench.detail.head_sha);
 
   function toggleRow(row: PrRow, value: boolean) {
+    const id = prId(row);
     setChecked((current) => {
       const next = new Set(current);
-      if (value) next.add(prId(row));
-      else next.delete(prId(row));
+      if (value) next.add(id);
+      else next.delete(id);
       return next;
     });
+    setActive(row);
+    setAnchor(id);
   }
 
   function toggleGroup(rows: PrRow[], value: boolean) {
@@ -88,15 +91,155 @@ export default function App() {
     });
   }
 
-  async function applyBatch(changes: PrChanges) {
-    const keys = workbench.rows.filter((row) => checked.has(prId(row))).map((row) => ({ repo: row.repo, number: row.number }));
-    if (await workbench.batchUpdate(keys, changes)) setChecked(new Set());
+  function toggleCollapsed(key: string) {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function selectRow(row: PrRow, modifiers: { toggle: boolean; range: boolean }) {
+    const id = prId(row);
+    setActive(row);
+    if (modifiers.range) {
+      const rangeAnchor = anchor ?? id;
+      const anchorIndex = visibleRows.findIndex((candidate) => prId(candidate) === rangeAnchor);
+      const targetIndex = visibleRows.findIndex((candidate) => samePr(candidate, row));
+      setChecked((current) => {
+        if (anchorIndex < 0 || targetIndex < 0) return new Set([id]);
+        const next = new Set(current);
+        const start = Math.min(anchorIndex, targetIndex);
+        const end = Math.max(anchorIndex, targetIndex);
+        for (const candidate of visibleRows.slice(start, end + 1)) next.add(prId(candidate));
+        return next;
+      });
+      if (!anchor) setAnchor(rangeAnchor);
+      return;
+    }
+    if (modifiers.toggle) {
+      setChecked((current) => {
+        const next = new Set(current);
+        if (current.size === 0 && active && !samePr(active, row)) next.add(prId(active));
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+      setAnchor(id);
+      return;
+    }
+    setChecked(new Set());
+    setAnchor(id);
+    workbench.selectPr(row);
+  }
+
+  function activateRow(row: PrRow) {
+    setActive(row);
+    workbench.selectPr(row);
+  }
+
+  function clearSelection() {
+    setChecked(new Set());
+    setAnchor(null);
+    if (checked.size === 0) {
+      setActive(null);
+      if (workbench.selected) workbench.closeDetail();
+    }
   }
 
   function closeDetail() {
-    setDetailFocused(false);
+    setActive(null);
     workbench.closeDetail();
   }
+
+  async function applyBatch(changes: PrChanges) {
+    const keys = targetRows.map((row) => ({ repo: row.repo, number: row.number }));
+    await workbench.batchUpdate(keys, changes);
+  }
+
+  function openTargets() {
+    for (const row of targetRows) {
+      const url = safeExternalUrl(row.url);
+      if (url) window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  async function copyTargetLinks() {
+    const links = targetRows.map((row) => safeExternalUrl(row.url)).filter((url): url is string => Boolean(url));
+    if (!links.length) return;
+    try {
+      await navigator.clipboard.writeText(links.join('\n'));
+    } catch {
+      return;
+    }
+  }
+
+  function reviewTargets() {
+    for (const row of targetRows) void workbench.reviewPr(row);
+  }
+
+  function moveActive(delta: number) {
+    if (!visibleRows.length || delta === 0) return;
+    const currentIndex = visibleRows.findIndex((row) => samePr(row, active));
+    const nextIndex = currentIndex < 0
+      ? delta > 0 ? Math.min(delta - 1, visibleRows.length - 1) : Math.max(visibleRows.length + delta, 0)
+      : Math.max(0, Math.min(visibleRows.length - 1, currentIndex + delta));
+    setActive(visibleRows[nextIndex]);
+  }
+
+  function changeSort(column: PrSortColumn) {
+    setSort((current) => nextPrSort(current, column));
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === '/' && !isInteractiveTarget(event.target)) {
+        event.preventDefault();
+        setView('prs');
+        searchRef.current?.focus();
+        return;
+      }
+      if (event.key === 'Escape' && !importOpen) {
+        if (checked.size > 0) {
+          setChecked(new Set());
+          setAnchor(null);
+        } else if (workbench.selected) {
+          closeDetail();
+        } else {
+          setActive(null);
+        }
+        return;
+      }
+      if (importOpen || view !== 'prs' || isInteractiveTarget(event.target) || event.ctrlKey || event.metaKey || event.altKey) return;
+
+      let delta = 0;
+      if (event.key === 'ArrowDown') delta = 1;
+      if (event.key === 'ArrowUp') delta = -1;
+      if (event.key === 'PageDown') delta = Math.max(1, Math.floor((window.innerHeight - 140) / 24));
+      if (event.key === 'PageUp') delta = -Math.max(1, Math.floor((window.innerHeight - 140) / 24));
+      if (delta !== 0) {
+        event.preventDefault();
+        moveActive(delta);
+        return;
+      }
+      if (event.key === 'Enter' && activeRow) {
+        event.preventDefault();
+        workbench.selectPr(activeRow);
+      } else if (event.key.toLocaleLowerCase() === 'p' && targetRows.length) {
+        event.preventDefault();
+        void applyBatch({ pinned: !allPinned });
+      } else if (event.key.toLocaleLowerCase() === 'o' && targetRows.length) {
+        event.preventDefault();
+        openTargets();
+      } else if (['1', '2', '3'].includes(event.key) && targetRows.length) {
+        event.preventDefault();
+        void applyBatch({ priority: Number(event.key) });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, activeRow, allPinned, anchor, checked, importOpen, targetRows, view, visibleRows, workbench]);
 
   if (workbench.session === 'loading') {
     return <main className="loading-screen"><Brand /><LoaderCircle className="spin" size={24} /><p>Opening your review workspace…</p></main>;
@@ -108,7 +251,7 @@ export default function App() {
 
   const selected = workbench.selected;
   return (
-    <div className={`app-shell ${selected ? 'has-detail' : ''} ${detailFocused ? 'detail-focused' : ''}`}>
+    <div className={`app-shell ${selected ? 'has-detail' : ''}`}>
       <TopBar
         bootstrap={workbench.bootstrap}
         view={view}
@@ -116,6 +259,9 @@ export default function App() {
         pending={workbench.pending}
         connection={workbench.connection}
         theme={theme}
+        search={search}
+        highScoreOnly={highScoreOnly}
+        searchRef={searchRef}
         onView={setView}
         onOperation={(key) => {
           if (key === 'refresh') void workbench.refresh();
@@ -126,23 +272,42 @@ export default function App() {
         onProfile={(name) => void workbench.setProfile(name)}
         onTheme={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}
         onLogout={() => void workbench.logout()}
+        onSearch={setSearch}
+        onHighScoreOnly={() => setHighScoreOnly((current) => !current)}
       />
       {view === 'inbox' ? <InboxPanel inbox={workbench.inbox} loading={workbench.inboxLoading} pending={workbench.pending} onRefresh={(options) => void workbench.refreshInbox(options)} onRead={(row) => void workbench.markInboxRead(row)} onReadAll={() => void workbench.markAllInboxRead()} onAddReview={(row) => void workbench.addInboxReview(row)} /> : (
         <main className="workbench">
           <section className="list-pane" aria-label="Pull request queue">
-            <div className="list-heading"><div><span className="eyebrow">Review queue</span><h1>Pull requests <span>{filteredRows.length}</span></h1></div><div className="list-heading__summary"><Sparkles size={14} /><span>{workbench.rows.filter((row) => (qualityScore(row) ?? 0) >= 8).length} high quality</span></div></div>
-            <div className="filter-toolbar">
-              <div className="search-field"><Search size={16} /><input ref={searchRef} type="search" placeholder="Search title, repository, author…" aria-label="Search pull requests" value={search} onChange={(event) => setSearch(event.target.value)} />{search ? <button className="icon-button" aria-label="Clear search" onClick={() => setSearch('')}><X size={14} /></button> : <kbd>/</kbd>}</div>
-              <button className={`filter-button ${highScoreOnly ? 'is-active' : ''}`} onClick={() => setHighScoreOnly((current) => !current)} aria-pressed={highScoreOnly}><Sparkles size={14} /> Quality ≥ 8</button>
-            </div>
-            <div className="table-controls">
-              <div><ListFilter size={14} /><label>Group by<select value={groupMode} onChange={(event) => setGroupMode(event.target.value as GroupMode)}><option value="status">Status</option><option value="repo">Repository</option><option value="priority">Priority</option></select><ChevronDown size={12} /></label></div>
-              <div><ArrowUpDown size={14} /><label>Sort<select value={sortMode} onChange={(event) => setSortMode(event.target.value as SortMode)}><option value="updated">Recently updated</option><option value="score">Quality score</option><option value="priority">Priority</option><option value="number">PR number</option></select><ChevronDown size={12} /></label></div>
-              <span className="table-controls__count">{checked.size ? `${checked.size} selected` : `${workbench.rows.length} total`}</span>
-            </div>
-            {checked.size > 0 && <div className="batch-bar"><span><CheckSquare2 size={15} /><strong>{checked.size}</strong> selected</span><button className="button button--small" onClick={() => void applyBatch({ on_board: true })} disabled={workbench.pending.has('batch')}>Add to board</button><label><span className="sr-only">Set selected status</span><select value="" onChange={(event) => event.target.value && void applyBatch({ status: event.target.value as PrChanges['status'] })} disabled={workbench.pending.has('batch')}><option value="" disabled>Set status</option><option value="pending">Pending</option><option value="reviewed">Reviewed</option><option value="rejected">Rejected</option></select><ChevronDown size={12} /></label><label><span className="sr-only">Set selected priority</span><select value="" onChange={(event) => event.target.value && void applyBatch({ priority: Number(event.target.value) })} disabled={workbench.pending.has('batch')}><option value="" disabled>Priority</option>{PRIORITIES.map((priority) => <option key={priority} value={priority}>P{priority}</option>)}</select><ChevronDown size={12} /></label><button className="icon-button" aria-label="Clear selected pull requests" onClick={() => setChecked(new Set())}><X size={16} /></button></div>}
-            <PrTable groups={groups} selected={selected} checked={checked} loading={workbench.rowsLoading} onSelect={(key) => { setDetailFocused(false); workbench.selectPr(key); }} onCheck={toggleRow} onCheckGroup={toggleGroup} onPin={(row) => void workbench.updatePr(row, { pinned: !isFlagSet(row.pinned) })} />
-            <footer className="list-footer"><span><span className={`status-dot status-dot--${workbench.connection === 'connected' ? 'good' : 'warn'}`} />{workbench.connection === 'connected' ? 'Live updates on' : 'Live updates reconnecting'}</span><span>v{workbench.bootstrap.version} · {workbench.bootstrap.repos_count} repositories</span></footer>
+            <PrTable
+              groups={groups}
+              selected={active}
+              checked={checked}
+              collapsed={collapsed}
+              loading={workbench.rowsLoading}
+              sort={sort}
+              onSort={changeSort}
+              onSelect={selectRow}
+              onActivate={activateRow}
+              onCheck={toggleRow}
+              onCheckGroup={toggleGroup}
+              onToggleGroup={toggleCollapsed}
+              onUpdate={(row, changes) => void workbench.updatePr(row, changes)}
+            />
+            {targetRows.length > 0 && <div className="batch-bar" aria-label="Selected pull request actions">
+              <span className="batch-bar__count"><CheckSquare2 size={13} /><strong>{targetRows.length}</strong> selected</span>
+              <button className="button button--small" onClick={() => void applyBatch({ pinned: !allPinned })} disabled={workbench.pending.has('batch')}>{allPinned ? 'Unpin' : 'Pin'}</button>
+              <button className="button button--small" onClick={() => void applyBatch({ on_board: !allOnBoard })} disabled={workbench.pending.has('batch')}>{allOnBoard ? 'Remove from board' : 'Add to board'}</button>
+              <label><span className="sr-only">Set selected status</span><select value="" onChange={(event) => event.target.value && void applyBatch({ status: event.target.value as PrChanges['status'] })} disabled={workbench.pending.has('batch')}><option value="" disabled>Set status</option><option value="pending">Pending</option><option value="reviewed">Reviewed</option><option value="rejected">Rejected</option></select><ChevronDown size={11} /></label>
+              <label><span className="sr-only">Set selected priority</span><select value="" onChange={(event) => event.target.value && void applyBatch({ priority: Number(event.target.value) })} disabled={workbench.pending.has('batch')}><option value="" disabled>Priority</option>{PRIORITIES.map((priority) => <option key={priority} value={priority}>{priority === 0 ? 'Clear' : `P${priority - 1}`}</option>)}</select><ChevronDown size={11} /></label>
+              <button className="button button--small" aria-label="Review selected pull requests" onClick={reviewTargets}>Review</button>
+              <button className="button button--small" onClick={() => void copyTargetLinks()}>Copy links</button>
+              <button className="button button--small" onClick={openTargets}>Open</button>
+              <button className="icon-button" aria-label="Clear selected pull requests" title="Clear selection" onClick={clearSelection}><X size={13} /></button>
+            </div>}
+            <footer className="list-footer">
+              <span><span className={`status-dot status-dot--${workbench.connection === 'connected' ? 'good' : 'warn'}`} />{workbench.connection === 'connected' ? 'Live updates on' : 'Live updates reconnecting'}<span className="status-hints"> · ↑/↓ move · Enter details · Ctrl/Shift+click multi-select · / search</span></span>
+              <span>{workbench.rows.length} PRs · v{workbench.bootstrap.version} · {workbench.bootstrap.repos_count} repositories</span>
+            </footer>
           </section>
           {selected && <DetailPanel
             detail={workbench.detail}
@@ -155,8 +320,8 @@ export default function App() {
             pending={workbench.pending}
             stale={detailStale}
             status={selectedRow?.status ?? 'pending'}
-            focused={detailFocused}
-            onToggleFocus={() => setDetailFocused((current) => !current)}
+            focused={false}
+            onToggleFocus={() => undefined}
             onTab={setActiveTab}
             onClose={closeDetail}
             onPatch={(changes) => selected && void workbench.updatePr(selected, changes)}
@@ -171,7 +336,6 @@ export default function App() {
       )}
       {importOpen && <ImportDialog busy={workbench.pending.has('import')} onClose={() => setImportOpen(false)} onImport={workbench.importPr} />}
       <ToastStack toasts={workbench.toasts} onDismiss={workbench.dismissToast} />
-      <div className="mobile-detail-backdrop" onClick={closeDetail} aria-hidden="true" />
     </div>
   );
 }

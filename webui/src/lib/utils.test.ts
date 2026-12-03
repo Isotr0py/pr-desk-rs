@@ -1,10 +1,13 @@
 import { makeRow } from '../test/fixtures';
 import {
+  DEFAULT_PR_SORT,
   filterPrs,
   formatMetric,
+  formatRelativeTimeCompact,
   groupPrs,
   importanceScore,
   isFlagSet,
+  nextPrSort,
   parseFlexibleList,
   qualityScore,
   safeExternalUrl,
@@ -75,7 +78,7 @@ describe('PR selectors', () => {
     ];
     const snapshot = [...rows];
 
-    expect(sortPrs(rows, 'score').map((row) => row.number)).toEqual([3, 4, 2, 1]);
+    expect(sortPrs(rows, { column: 'score', ascending: false }).map((row) => row.number)).toEqual([3, 4, 2, 1]);
     expect(rows).toEqual(snapshot);
   });
 
@@ -96,6 +99,7 @@ describe('PR selectors', () => {
     const groups = groupPrs(rows, 'status');
 
     expect(groups.map((group) => group.key)).toEqual(['pinned', 'board', 'needs-review', 'reviewed', 'rejected', 'closed']);
+    expect(groups.map((group) => group.label)).toEqual(['Pinned', 'Board', 'To Review', 'Reviewed', 'Rejected', 'Merged / Closed']);
     expect(groups.map((group) => group.rows.map((row) => row.number))).toEqual([[1, 10], [2], [3], [4, 5], [6], [7, 8]]);
     expect(groups.flatMap((group) => group.rows)).toHaveLength(9);
     expect(groupPrs([makeRow({ status: 'pending' })], 'status').map((group) => group.key)).toEqual(['needs-review']);
@@ -124,8 +128,66 @@ describe('PR selectors', () => {
     expect(parseFlexibleList(['acme'])).toEqual(['acme']);
   });
 
-  it('sorts by PR number and rejects unsafe external links', () => {
-    expect(sortPrs([makeRow({ number: 1 }), makeRow({ number: 2 })], 'number')[0]?.number).toBe(2);
+  it('uses desktop first-click directions and toggles the active column', () => {
+    expect(DEFAULT_PR_SORT).toEqual({ column: 'upd', ascending: false });
+    expect(nextPrSort(DEFAULT_PR_SORT, 'title')).toEqual({ column: 'title', ascending: true });
+    expect(nextPrSort(DEFAULT_PR_SORT, 'score')).toEqual({ column: 'score', ascending: false });
+    expect(nextPrSort({ column: 'score', ascending: false }, 'score')).toEqual({ column: 'score', ascending: true });
+    expect(nextPrSort(DEFAULT_PR_SORT, 'changes')).toEqual({ column: 'changes', ascending: false });
+  });
+
+  it('keeps missing scores last in both desktop quality directions', () => {
+    const rows = [
+      makeRow({ number: 1, score: null }),
+      makeRow({ number: 2, score: 0 }),
+      makeRow({ number: 3, score: 9 }),
+      makeRow({ number: 4, score: 1 }),
+    ];
+
+    expect(sortPrs(rows, { column: 'score', ascending: true }).map((row) => row.number)).toEqual([2, 4, 3, 1]);
+    expect(sortPrs(rows, { column: 'score', ascending: false }).map((row) => row.number)).toEqual([3, 4, 2, 1]);
+  });
+
+  it('sorts CI and size by desktop semantic rank rather than label text', () => {
+    const rows = [
+      makeRow({ number: 1, ci_status: 'success', size_label: 'XL' }),
+      makeRow({ number: 2, ci_status: null, size_label: 'XS' }),
+      makeRow({ number: 3, ci_status: 'failure', size_label: 'M' }),
+      makeRow({ number: 4, ci_status: 'pending', size_label: 'S' }),
+    ];
+
+    expect(sortPrs(rows, { column: 'ci', ascending: true }).map((row) => row.number)).toEqual([3, 4, 2, 1]);
+    expect(sortPrs(rows, { column: 'size', ascending: true }).map((row) => row.number)).toEqual([2, 4, 3, 1]);
+  });
+
+  it('sorts grouped rows with the same desktop column specification', () => {
+    const rows = [
+      makeRow({ number: 1, title: 'Bravo' }),
+      makeRow({ number: 2, title: 'Alpha' }),
+    ];
+
+    expect(groupPrs(rows, 'status', { column: 'title', ascending: true })[0]?.rows.map((row) => row.number)).toEqual([2, 1]);
+  });
+
+  it('formats compact desktop ages and clamps future dates to zero minutes', () => {
+    const now = Date.parse('2027-01-01T00:00:00Z');
+    expect(formatRelativeTimeCompact('2026-12-31T23:59:00Z', now)).toBe('1m');
+    expect(formatRelativeTimeCompact('2026-12-31T22:00:00Z', now)).toBe('2h');
+    expect(formatRelativeTimeCompact('2026-12-29T00:00:00Z', now)).toBe('3d');
+    expect(formatRelativeTimeCompact('2026-11-01T00:00:00Z', now)).toBe('2mo');
+    expect(formatRelativeTimeCompact('2025-12-01T00:00:00Z', now)).toBe('1y');
+    expect(formatRelativeTimeCompact('2027-01-02T00:00:00Z', now)).toBe('0m');
+    expect(formatRelativeTimeCompact('', now)).toBe('');
+  });
+
+  it('sorts PR numbers in both Desktop directions', () => {
+    const rows = [makeRow({ number: 1 }), makeRow({ number: 2 })];
+
+    expect(sortPrs(rows, { column: 'num', ascending: true }).map((row) => row.number)).toEqual([1, 2]);
+    expect(sortPrs(rows, { column: 'num', ascending: false }).map((row) => row.number)).toEqual([2, 1]);
+  });
+
+  it('rejects unsafe external links', () => {
     expect(safeExternalUrl('javascript:alert(1)')).toBeUndefined();
     expect(safeExternalUrl('https://github.com/acme/orbit/pull/42')).toContain('github.com');
   });

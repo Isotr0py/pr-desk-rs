@@ -1,20 +1,23 @@
 import {
-  Bell,
   ChevronDown,
   Download,
   Github,
   Inbox,
-  ListFilter,
+  List,
   LogOut,
   Moon,
   Plus,
   RefreshCw,
+  Search,
+  Settings,
   Sun,
   UsersRound,
+  X,
 } from 'lucide-react';
+import { useState } from 'react';
+import type { RefObject } from 'react';
 import type { Bootstrap } from '../types';
 import type { ConnectionStatus } from '../lib/events';
-import { Brand } from './Brand';
 
 interface TopBarProps {
   bootstrap: Bootstrap;
@@ -23,64 +26,79 @@ interface TopBarProps {
   pending: Set<string>;
   connection: ConnectionStatus;
   theme: 'dark' | 'light';
+  search: string;
+  highScoreOnly: boolean;
+  searchRef: RefObject<HTMLInputElement | null>;
   onView: (view: 'prs' | 'inbox') => void;
   onOperation: (key: 'refresh' | 'sync' | 'sync-assigned') => void;
   onImport: () => void;
   onProfile: (name: string) => void;
   onTheme: () => void;
   onLogout: () => void;
+  onSearch: (value: string) => void;
+  onHighScoreOnly: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
   const { bootstrap, view, unread, pending, connection, theme } = props;
-  const running = bootstrap.gh_refreshing || bootstrap.sync_inflight || bootstrap.assigned_sync_inflight;
+  const refreshing = pending.has('refresh') || bootstrap.gh_refreshing;
+  const syncing = pending.has('sync') || bootstrap.sync_inflight;
+  const assignedSyncing = pending.has('sync-assigned') || bootstrap.assigned_sync_inflight;
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
   return (
     <header className="topbar">
-      <div className="topbar__brand"><Brand /></div>
-      <nav className="primary-nav" aria-label="Workspace">
-        <button className={view === 'prs' ? 'is-active' : ''} onClick={() => props.onView('prs')}>
-          <ListFilter size={16} /> Pull requests
-          <span className="nav-count">{bootstrap.total}</span>
-        </button>
-        <button className={view === 'inbox' ? 'is-active' : ''} onClick={() => props.onView('inbox')}>
-          <Inbox size={16} /> Inbox
-          {unread > 0 && <span className="nav-count nav-count--accent">{unread > 99 ? '99+' : unread}</span>}
-        </button>
-      </nav>
       <div className="topbar__actions">
-        <span className={`connection-pill connection-pill--${connection}`} title={`Live updates: ${connection}`}>
-          <span className="status-dot" /> <span className="connection-label">{connection === 'connected' ? 'Live' : connection}</span>
-        </span>
         <div className="sync-actions" aria-label="Synchronization">
-          <button className="icon-button" title="Refresh pull request data" aria-label="Refresh pull request data" onClick={() => props.onOperation('refresh')} disabled={pending.has('refresh')}>
-            <RefreshCw size={16} className={pending.has('refresh') || running ? 'spin' : ''} />
+          <button className="button button--subtle" title="Refresh from GitHub" aria-label="Refresh pull request data" onClick={() => props.onOperation('refresh')} disabled={refreshing}>
+            <RefreshCw size={13} className={refreshing ? 'spin' : ''} /><span>Refresh</span>
           </button>
-          <button className="button button--subtle sync-button" onClick={() => props.onOperation('sync')} disabled={!bootstrap.sync_enabled || pending.has('sync')} title={bootstrap.sync_enabled ? 'Sync configured repositories' : 'Repository sync is disabled'}>
-            <Download size={15} /> Sync
+          <button className="button button--subtle assigned-sync" title="Sync assigned pull requests" aria-label="Sync assigned pull requests" onClick={() => props.onOperation('sync-assigned')} disabled={assignedSyncing}>
+            <UsersRound size={13} className={assignedSyncing ? 'spin' : ''} /><span>Assigned</span>
           </button>
-          <button className="icon-button assigned-sync" title="Sync assigned pull requests" aria-label="Sync assigned pull requests" onClick={() => props.onOperation('sync-assigned')} disabled={pending.has('sync-assigned')}>
-            <UsersRound size={16} />
+          <button className="button button--subtle sync-button" onClick={() => props.onOperation('sync')} disabled={!bootstrap.sync_enabled || syncing} title={bootstrap.sync_enabled ? 'Sync server' : 'Repository sync is disabled'} aria-label="Sync server">
+            <Download size={13} className={syncing ? 'spin' : ''} /><span>Sync</span>
           </button>
         </div>
-        <button className="button button--primary import-button" onClick={props.onImport}><Plus size={16} /> Import PR</button>
-        <div className="topbar__secondary">
-          {bootstrap.rate_limit !== null && <span className="rate-limit" title="GitHub API requests remaining"><Github size={14} /> {bootstrap.rate_limit.toLocaleString()}</span>}
-          <label className="profile-picker" title="Active server profile">
-            <span className="sr-only">Active profile</span>
-            <select value={bootstrap.active_profile} onChange={(event) => props.onProfile(event.target.value)} disabled={pending.has('profile')}>
-              {bootstrap.profiles.map((profile) => <option key={profile} value={profile}>{profile}</option>)}
-            </select>
-            <ChevronDown size={13} aria-hidden="true" />
-          </label>
-          <button className="icon-button" aria-label={`Use ${theme === 'dark' ? 'light' : 'dark'} theme`} title={`Use ${theme === 'dark' ? 'light' : 'dark'} theme`} onClick={props.onTheme}>
-            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+        <button className="button button--subtle import-button" onClick={props.onImport} title="Import a GitHub pull request URL"><Plus size={13} /> URL</button>
+        <span className="toolbar-separator" aria-hidden="true" />
+        <div className="search-field">
+          <Search size={13} aria-hidden="true" />
+          <input ref={props.searchRef} type="search" placeholder="Search PRs…" aria-label="Search pull requests" value={props.search} onChange={(event) => props.onSearch(event.target.value)} />
+          {props.search ? <button className="icon-button" aria-label="Clear search" onClick={() => props.onSearch('')}><X size={12} /></button> : <kbd>/</kbd>}
+        </div>
+        <span className="toolbar-separator" aria-hidden="true" />
+        <nav className="primary-nav" aria-label="Workspace">
+          <button className={view === 'prs' ? 'is-active' : ''} aria-pressed={view === 'prs'} onClick={() => props.onView('prs')}>
+            <List size={13} /> List <span className="nav-count">{bootstrap.total}</span>
           </button>
-          <button className="icon-button" aria-label="Log out" title="Log out" onClick={props.onLogout}><LogOut size={16} /></button>
+          <button className={view === 'inbox' ? 'is-active' : ''} aria-pressed={view === 'inbox'} onClick={() => props.onView('inbox')}>
+            <Inbox size={13} /> Inbox{unread > 0 && <span className="nav-count">{unread > 99 ? '99+' : unread}</span>}
+          </button>
+        </nav>
+        <span className="toolbar-separator" aria-hidden="true" />
+        <label className="profile-picker" title="Active server profile">
+          <span className="sr-only">Active profile</span>
+          <select value={bootstrap.active_profile} onChange={(event) => props.onProfile(event.target.value)} disabled={pending.has('profile')}>
+            {bootstrap.profiles.map((profile) => <option key={profile} value={profile}>{profile === 'local' ? 'Local' : profile}</option>)}
+          </select>
+          <ChevronDown size={11} aria-hidden="true" />
+        </label>
+        <span className="toolbar-separator" aria-hidden="true" />
+        <button className={`button button--subtle quality-filter ${props.highScoreOnly ? 'is-active' : ''}`} onClick={props.onHighScoreOnly} aria-pressed={props.highScoreOnly} title="Show only quality scores of 8.0 or higher">★≥8</button>
+        <span className="toolbar-separator" aria-hidden="true" />
+        <button className="icon-button theme-button" aria-label={`Use ${theme === 'dark' ? 'light' : 'dark'} theme`} title={`Use ${theme === 'dark' ? 'light' : 'dark'} theme`} onClick={props.onTheme}>
+          {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
+        </button>
+        <div className="settings-menu">
+          <button className="icon-button" aria-label="Settings" title="Settings" aria-expanded={settingsOpen} aria-controls="workspace-settings" onClick={() => setSettingsOpen((current) => !current)}><Settings size={13} /></button>
+          {settingsOpen && <div className="settings-menu__content" id="workspace-settings">
+            <span className={`connection-pill connection-pill--${connection}`}><span className={`status-dot status-dot--${connection === 'connected' ? 'good' : 'warn'}`} />Live updates: {connection}</span>
+            {bootstrap.rate_limit !== null && <span className="rate-limit" title="GitHub API requests remaining"><Github size={12} /> API {bootstrap.rate_limit.toLocaleString()}</span>}
+            <button className="button button--subtle" onClick={props.onLogout}><LogOut size={13} /> Log out</button>
+          </div>}
         </div>
       </div>
-      <button className="mobile-inbox icon-button" aria-label="Open inbox" onClick={() => props.onView(view === 'inbox' ? 'prs' : 'inbox')}>
-        <Bell size={18} />{unread > 0 && <span className="notification-dot" />}
-      </button>
     </header>
   );
 }

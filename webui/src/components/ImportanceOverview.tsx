@@ -5,8 +5,8 @@ const MAX_RAW_SCORE = 100;
 
 const IMPORTANCE_GROUPS = [
   'how_bad',
-  'who_it_hits',
   'release',
+  'who_it_hits',
   'evidence',
   'community',
   'pr_signals',
@@ -84,6 +84,12 @@ function formatSignedPoints(points: number): string {
   return `${points > 0 ? '+' : ''}${(points / 10).toFixed(1)}`;
 }
 
+function methodLabel(method: string | undefined): string {
+  if (method?.startsWith('llm:')) return 'AI-calibrated';
+  if (method?.startsWith('llm_failed')) return 'AI calibration unavailable; using rule fallback';
+  return 'Rule-based score';
+}
+
 interface ImportanceOverviewProps {
   importance: Importance | null | undefined;
 }
@@ -95,76 +101,72 @@ export function ImportanceOverview({ importance }: ImportanceOverviewProps) {
   const groups = groupImportanceFactors(factors);
   const actualGroups = groups.filter((group) => group.factors.length > 0);
   const summarySegments = importanceSummarySegments(actualGroups);
-  const headlineScore = score ?? 0;
+  const rawPoints = actualGroups.reduce((total, group) => total + group.points, 0);
+  const scoreNote = rawPoints > MAX_RAW_SCORE
+    ? `Raw ${(rawPoints / 10).toFixed(1)} · capped at 10.0`
+    : rawPoints < 0 ? `Raw ${(rawPoints / 10).toFixed(1)} · clamped to 0.0` : null;
 
   return (
-    <>
-      <section className="score-hero">
-        <div
-          className={`score-value score-value--${scoreTone(score ?? 0)}`}
-          aria-label={`Importance score ${formattedScore} out of 10`}
-        >
-          <strong>{formattedScore}</strong>
-          <span>/10</span>
+    <section className="importance-overview" aria-label="Importance">
+      <div className="score-hero">
+        <div className={`score-value score-value--${scoreTone(score ?? 0)}`} aria-label={`Importance score ${formattedScore} out of 10`}>
+          <strong>{formattedScore}</strong><span>/10 · Importance</span>
         </div>
-        <div className="score-hero__copy">
-          <span className="eyebrow">Review importance</span>
-          <h3>{headlineScore >= 8 ? 'Worth your attention now' : headlineScore >= 5 ? 'A solid review candidate' : 'Review when the queue slows down'}</h3>
-          <p>Calculated from repository context, change size, review state, and activity. This is distinct from review quality.</p>
-          <span className="method-label">{importance?.method || 'Rules-based scoring'} · {importance?.version || 'current'}</span>
-        </div>
-      </section>
-      <section className="detail-section">
-        <div className="section-heading"><h3>Why this score</h3><span>{factors.length} factors</span></div>
-        <div className="importance-summary">
-          <div className="importance-summary__bar" role="group" aria-label="Importance score breakdown">
-            {summarySegments.map(({ group, fraction }) => {
-              const accessibleLabel = `${group.label}: ${formatSignedPoints(group.points)}`;
+        <p>{`Repository impact and review order, independent of code quality · ${factors.length} factors`}</p>
+      </div>
+      {score === null || score === undefined ? (
+        <p className="muted importance-pending">Importance pending (refresh GitHub to calculate)</p>
+      ) : (
+        <section className="detail-section">
+          <div className="importance-summary">
+            <div className="importance-summary__bar" role="group" aria-label="Importance score breakdown">
+              {summarySegments.map(({ group, fraction }) => {
+                const accessibleLabel = `${group.label}: ${formatSignedPoints(group.points)}`;
+                return (
+                  <span
+                    key={group.group}
+                    className={`importance-segment importance-segment--${group.colorGroup}`}
+                    style={{ width: `${fraction * 100}%` }}
+                    title={accessibleLabel}
+                    role="img"
+                    aria-label={accessibleLabel}
+                  />
+                );
+              })}
+            </div>
+            <div className="importance-summary__legend">
+              {actualGroups.map((group) => (
+                <span key={group.group} className={`importance-summary__legend-item importance-summary__legend-item--${group.colorGroup}`}>
+                  ● {group.label} {formatSignedPoints(group.points)}
+                </span>
+              ))}
+              <strong>= {formattedScore}</strong>
+              {scoreNote && <span className="importance-score-note">{scoreNote}</span>}
+            </div>
+          </div>
+          <div className="factor-list">
+            {actualGroups.length ? actualGroups.map((group) => {
+              const fraction = group.max_points > 0
+                ? Math.min(100, Math.max(0, Math.abs(group.points) / group.max_points * 100))
+                : 0;
               return (
-                <span
-                  key={group.group}
-                  className={`importance-segment importance-segment--${group.colorGroup}`}
-                  style={{ width: `${fraction * 100}%` }}
-                  title={accessibleLabel}
-                  role="img"
-                  aria-label={accessibleLabel}
-                />
-              );
-            })}
-          </div>
-          <div className="importance-summary__legend">
-            {actualGroups.map((group) => (
-              <span
-                key={group.group}
-                className={`importance-summary__legend-item importance-summary__legend-item--${group.colorGroup}`}
-              >
-                {group.label} {formatSignedPoints(group.points)}
-              </span>
-            ))}
-            {score !== null && score !== undefined && <strong>= {formattedScore}</strong>}
-          </div>
-        </div>
-        <div className="factor-list">
-          {actualGroups.length ? actualGroups.map((group) => {
-            const fraction = group.max_points > 0
-              ? Math.min(100, Math.max(0, Math.abs(group.points) / group.max_points * 100))
-              : 0;
-            return (
-              <div className={`factor factor--${group.colorGroup}`} key={group.group}>
-                <div className="factor__top">
-                  <strong>{group.label}</strong>
-                  <span>{formatSignedPoints(group.points)} / {(group.max_points / 10).toFixed(1)}</span>
+                <div className={`factor factor--${group.colorGroup}`} key={group.group}>
+                  <div className="factor__top">
+                    <strong>{group.label}</strong>
+                    <span>{formatSignedPoints(group.points)}/{(group.max_points / 10).toFixed(1)}</span>
+                  </div>
+                  <div className="factor__bar" aria-hidden="true"><span style={{ width: `${fraction}%` }} /></div>
+                  {group.factors.map((factor, index) => {
+                    const evidence = factor.evidence || factor.rule_evidence;
+                    return evidence ? <p key={`${factor.label_key || factor.label}-${index}`}>{evidence}</p> : null;
+                  })}
                 </div>
-                <div className="factor__bar" aria-hidden="true"><span style={{ width: `${fraction}%` }} /></div>
-                {group.factors.map((factor, index) => {
-                  const evidence = factor.evidence || factor.rule_evidence;
-                  return evidence ? <p key={`${factor.label_key || factor.label}-${index}`}>{evidence}</p> : null;
-                })}
-              </div>
-            );
-          }) : <p className="muted">No scoring factors have been recorded for this pull request.</p>}
-        </div>
-      </section>
-    </>
+              );
+            }) : <p className="muted">No scoring factors have been recorded for this pull request.</p>}
+          </div>
+        </section>
+      )}
+      <span className="method-label">{`${methodLabel(importance?.method)} · scoring ${importance?.version || 'current'}`}</span>
+    </section>
   );
 }

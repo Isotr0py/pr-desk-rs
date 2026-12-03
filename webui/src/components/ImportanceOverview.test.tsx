@@ -31,7 +31,7 @@ function makeImportance(factors: ImportanceFactor[], overrides: Partial<Importan
 }
 
 describe('groupImportanceFactors', () => {
-  it('aggregates points, maximums, labels, and evidence in the fixed group order', () => {
+  it('aggregates points, maximums, labels, and evidence in the Desktop group order', () => {
     const factors = [
       makeFactor({ group: 'release', label: '', label_key: 'release_key', points: 15, max_points: 20, evidence: 'Release evidence' }),
       makeFactor({ group: 'how_bad', label: '', label_key: 'unused_key', points: 20, max_points: 30, evidence: 'First evidence' }),
@@ -43,8 +43,8 @@ describe('groupImportanceFactors', () => {
     const groups = groupImportanceFactors(factors);
     expect(groups.map((group) => group.group)).toEqual([
       'how_bad',
-      'who_it_hits',
       'release',
+      'who_it_hits',
       'evidence',
       'community',
       'pr_signals',
@@ -80,10 +80,10 @@ describe('importanceSummarySegments', () => {
     ]).filter((group) => group.factors.length > 0);
 
     const segments = importanceSummarySegments(groups);
-    expect(segments.map((segment) => segment.group.group)).toEqual(['how_bad', 'who_it_hits', 'release']);
+    expect(segments.map((segment) => segment.group.group)).toEqual(['how_bad', 'release', 'who_it_hits']);
     expect(segments[0].fraction).toBeCloseTo(60 / 120);
-    expect(segments[1].fraction).toBeCloseTo(40 / 120);
-    expect(segments[2].fraction).toBeCloseTo(20 / 120);
+    expect(segments[1].fraction).toBeCloseTo(20 / 120);
+    expect(segments[2].fraction).toBeCloseTo(40 / 120);
   });
 
   it('uses the larger positive total as the baseline and leaves unused track space', () => {
@@ -110,13 +110,12 @@ describe('ImportanceOverview', () => {
       makeFactor({ points: -5, max_points: 10, evidence: '', rule_evidence: 'Second group evidence' }),
     ], { score: 7.25 })} />);
 
-    expect(container.querySelector('.score-value')).toHaveTextContent('7.3/10');
-    expect(screen.getByText('Review importance')).toBeInTheDocument();
-    expect(screen.getByText('2 factors')).toBeInTheDocument();
-    expect(screen.getByText('rules · v2')).toBeInTheDocument();
+    expect(container.querySelector('.score-value')).toHaveTextContent('7.3/10 · Importance');
+    expect(screen.getByText(/· 2 factors$/)).toBeInTheDocument();
+    expect(screen.getByText('Rule-based score · scoring v2')).toBeInTheDocument();
 
     expect(container.querySelectorAll('.factor')).toHaveLength(1);
-    expect(container.querySelector('.factor__top span')).toHaveTextContent('+2.0 / 5.0');
+    expect(container.querySelector('.factor__top span')).toHaveTextContent('+2.0/5.0');
     expect(container.querySelector('.factor__bar span')).toHaveStyle({ width: '40%' });
     expect(screen.getByText('First group evidence')).toBeInTheDocument();
     expect(screen.getByText('Second group evidence')).toBeInTheDocument();
@@ -137,26 +136,27 @@ describe('ImportanceOverview', () => {
 
     const penalty = container.querySelector('.factor--penalty');
     const evidence = container.querySelector('.factor--evidence');
-    expect(penalty?.querySelector('.factor__top span')).toHaveTextContent('-3.0 / 4.0');
+    expect(penalty?.querySelector('.factor__top span')).toHaveTextContent('-3.0/4.0');
     expect(penalty?.querySelector('.factor__bar span')).toHaveStyle({ width: '75%' });
-    expect(evidence?.querySelector('.factor__top span')).toHaveTextContent('+1.5 / 0.0');
+    expect(evidence?.querySelector('.factor__top span')).toHaveTextContent('+1.5/0.0');
     expect(evidence?.querySelector('.factor__bar span')).toHaveStyle({ width: '0%' });
     expect(container.querySelector('.importance-segment--penalty')).toHaveStyle({ width: `${30 / 130 * 100}%` });
     expect(container.querySelector('.importance-segment--evidence')).toHaveStyle({ width: `${15 / 130 * 100}%` });
   });
 
-  it('handles empty and missing importance data without factors or segments', () => {
+  it('handles empty factors and shows the pending state for missing importance data', () => {
     const { container, rerender } = render(<ImportanceOverview importance={makeImportance([])} />);
 
     expect(container.querySelectorAll('.factor')).toHaveLength(0);
     expect(container.querySelectorAll('.importance-segment')).toHaveLength(0);
     expect(screen.getByText('No scoring factors have been recorded for this pull request.')).toBeInTheDocument();
-    expect(screen.getByText('0 factors')).toBeInTheDocument();
+    expect(screen.getByText(/· 0 factors$/)).toBeInTheDocument();
     expect(container.querySelector('.importance-summary__legend')).toHaveTextContent('= 7.2');
 
     rerender(<ImportanceOverview importance={undefined} />);
-    expect(container.querySelector('.score-value')).toHaveTextContent('—/10');
-    expect(screen.getByText('Rules-based scoring · current')).toBeInTheDocument();
-    expect(container.querySelector('.importance-summary__legend')).toBeEmptyDOMElement();
+    expect(container.querySelector('.score-value')).toHaveTextContent('—/10 · Importance');
+    expect(screen.getByText('Importance pending (refresh GitHub to calculate)')).toBeInTheDocument();
+    expect(screen.getByText('Rule-based score · scoring current')).toBeInTheDocument();
+    expect(container.querySelector('.importance-summary__legend')).not.toBeInTheDocument();
   });
 });

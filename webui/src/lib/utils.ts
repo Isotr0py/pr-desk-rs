@@ -2,6 +2,14 @@ import type { Assignee, FlexibleList, PrKey, PrRow } from '../types';
 
 export type GroupMode = 'repo' | 'status' | 'priority';
 export type SortMode = 'score' | 'updated' | 'priority' | 'number';
+export type PrSortColumn = 'priority' | 'num' | 'title' | 'author' | 'assignees' | 'turn' | 'review' | 'ci' | 'size' | 'changes' | 'importance' | 'score' | 'upd';
+
+export interface PrSort {
+  column: PrSortColumn;
+  ascending: boolean;
+}
+
+export const DEFAULT_PR_SORT: PrSort = { column: 'upd', ascending: false };
 
 export interface PrFilters {
   search: string;
@@ -88,7 +96,73 @@ export function filterPrs(rows: PrRow[], filters: PrFilters): PrRow[] {
   });
 }
 
-export function sortPrs(rows: PrRow[], mode: SortMode): PrRow[] {
+const defaultSortDirections: Record<PrSortColumn, boolean> = {
+  priority: false,
+  num: true,
+  title: true,
+  author: true,
+  assignees: true,
+  turn: true,
+  review: true,
+  ci: true,
+  size: true,
+  changes: false,
+  importance: false,
+  score: false,
+  upd: false,
+};
+
+export function nextPrSort(current: PrSort, column: PrSortColumn): PrSort {
+  return {
+    column,
+    ascending: current.column === column ? !current.ascending : defaultSortDirections[column],
+  };
+}
+
+function directed(difference: number, ascending: boolean): number {
+  return ascending ? difference : -difference;
+}
+
+function textDifference(a: string, b: string, ascending: boolean): number {
+  return directed(a.toLocaleLowerCase().localeCompare(b.toLocaleLowerCase()), ascending);
+}
+
+function optionalScoreDifference(a: number | null, b: number | null, ascending: boolean): number {
+  if (a === null || b === null) {
+    if (a === b) return 0;
+    return a === null ? 1 : -1;
+  }
+  return directed(a - b, ascending);
+}
+
+function compareColumn(a: PrRow, b: PrRow, sort: PrSort): number {
+  const ascending = sort.ascending;
+  switch (sort.column) {
+    case 'priority': return directed(a.priority - b.priority, ascending);
+    case 'num': return directed(a.number - b.number, ascending);
+    case 'title': return textDifference(a.title, b.title, ascending);
+    case 'author': return textDifference(a.author, b.author, ascending);
+    case 'assignees': return textDifference(parseFlexibleList(a.assignees).map(personName).join(','), parseFlexibleList(b.assignees).map(personName).join(','), ascending);
+    case 'turn': return textDifference(a.turn, b.turn, ascending);
+    case 'review': return textDifference(a.review_decision ?? '', b.review_decision ?? '', ascending);
+    case 'ci': {
+      const rank = (row: PrRow) => row.ci_status === 'failure' ? 0 : row.ci_status === 'pending' ? 1 : row.ci_status === 'success' ? 3 : 2;
+      return directed(rank(a) - rank(b), ascending);
+    }
+    case 'size': {
+      const rank = (row: PrRow) => ({ XS: 0, S: 1, M: 2, L: 3, XL: 4 } as Record<string, number>)[row.size_label] ?? 2;
+      return directed(rank(a) - rank(b), ascending);
+    }
+    case 'changes': return directed(a.additions + a.deletions - b.additions - b.deletions, ascending);
+    case 'importance': return optionalScoreDifference(importanceScore(a), importanceScore(b), ascending);
+    case 'score': return optionalScoreDifference(qualityScore(a), qualityScore(b), ascending);
+    case 'upd': return directed(timestamp(a.updated_at) - timestamp(b.updated_at), ascending);
+  }
+}
+
+export function sortPrs(rows: PrRow[], mode: SortMode | PrSort = 'updated'): PrRow[] {
+  if (typeof mode !== 'string') return [...rows].sort((a, b) => compareColumn(a, b, mode));
+
   return [...rows].sort((a, b) => {
     let difference = 0;
     if (mode === 'score') {
@@ -116,13 +190,13 @@ export function sortPrs(rows: PrRow[], mode: SortMode): PrRow[] {
 const statusGroups: Array<{ key: string; label: string; includes: (row: PrRow) => boolean }> = [
   { key: 'pinned', label: 'Pinned', includes: (row) => isFlagSet(row.pinned) },
   { key: 'board', label: 'Board', includes: (row) => !isFlagSet(row.pinned) && isFlagSet(row.on_board) },
-  { key: 'needs-review', label: 'Needs review', includes: (row) => !isFlagSet(row.pinned) && !isFlagSet(row.on_board) && row.status === 'pending' },
+  { key: 'needs-review', label: 'To Review', includes: (row) => !isFlagSet(row.pinned) && !isFlagSet(row.on_board) && row.status === 'pending' },
   { key: 'reviewed', label: 'Reviewed', includes: (row) => !isFlagSet(row.pinned) && !isFlagSet(row.on_board) && (row.status === 'reviewed' || row.status === 'failed') },
   { key: 'rejected', label: 'Rejected', includes: (row) => !isFlagSet(row.pinned) && !isFlagSet(row.on_board) && row.status === 'rejected' },
-  { key: 'closed', label: 'Closed', includes: (row) => !isFlagSet(row.pinned) && !isFlagSet(row.on_board) && (row.status === 'merged' || row.status === 'closed') },
+  { key: 'closed', label: 'Merged / Closed', includes: (row) => !isFlagSet(row.pinned) && !isFlagSet(row.on_board) && (row.status === 'merged' || row.status === 'closed') },
 ];
 
-export function groupPrs(rows: PrRow[], mode: GroupMode, sortMode: SortMode = 'updated'): PrGroup[] {
+export function groupPrs(rows: PrRow[], mode: GroupMode, sortMode: SortMode | PrSort = 'updated'): PrGroup[] {
   if (mode === 'status') {
     return statusGroups.map((group) => ({
       key: group.key,
@@ -169,6 +243,17 @@ export function formatRelativeTime(value: string | number | undefined, now = Dat
   if (absolute < 86400) return formatter.format(Math.round(seconds / 3600), 'hour');
   if (absolute < 604800) return formatter.format(Math.round(seconds / 86400), 'day');
   return new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(time);
+}
+
+export function formatRelativeTimeCompact(value: string | number | undefined, now = Date.now()): string {
+  const time = timestamp(value);
+  if (!time) return '';
+  const minutes = Math.max(0, Math.floor((now - time) / 60000));
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+  if (minutes < 43200) return `${Math.floor(minutes / 1440)}d`;
+  if (minutes < 525600) return `${Math.floor(minutes / 43200)}mo`;
+  return `${Math.floor(minutes / 525600)}y`;
 }
 
 export function formatDateTime(value: string | number | undefined): string {

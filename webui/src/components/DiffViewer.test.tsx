@@ -22,6 +22,8 @@ describe('DiffViewer', () => {
     render(<DiffViewer pr={{ repo: 'acme/orbit', number: 42 }} headSha="head-1" file={{ path: 'src/example.rs', adds: 1, dels: 0 }} fileIndex={0} />);
     const metadata = await screen.findByText('diff --git a/src/example.rs b/src/example.rs');
     expect(metadata.closest('.diff-line')?.querySelector('.diff-line__number')).toHaveTextContent('');
-    expect(screen.getByText('+new_line').closest('.diff-line')?.querySelector('.diff-line__number')).toHaveTextContent('2');
+    const addedLine = screen.getByText('+new_line').closest('.diff-line');
+    expect(addedLine?.querySelector('.diff-line__number')).toHaveTextContent('2');
+    expect(addedLine?.querySelector('.diff-line__sign')).not.toBeInTheDocument();
   });
 });
