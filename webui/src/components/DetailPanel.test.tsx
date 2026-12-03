@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { makeDetail } from '../test/fixtures';
 import type { DetailTab, PrDetail } from '../types';
 import { buildReviewMarkdown, DetailPanel } from './DetailPanel';
+import detailCss from './detail.css?raw';
 
 vi.mock('../lib/api', () => ({
   api: {
@@ -53,6 +54,18 @@ function renderDetail(
 ) {
   return render(detailPanel(detail, activeTab, 'en', overrides));
 }
+
+describe('DetailPanel overlay sizing', () => {
+  it('caps viewports up to 1200px at 860px and uses an uncapped proportional width above 1200px', () => {
+    const defaultRule = detailCss.match(/\.detail-overlay__dialog\s*\{(?<body>[^}]*)\}/)?.groups?.body;
+    const smallViewportRule = detailCss.match(/@media \(max-width: 1200px\)\s*\{\s*\.detail-overlay__dialog\s*\{(?<body>[^}]*)\}/)?.groups?.body;
+
+    expect(defaultRule).toContain('width: 80vw;');
+    expect(defaultRule).not.toContain('max-width');
+    expect(smallViewportRule).toContain('width: min(calc(100vw - 16px), 860px);');
+    expect(smallViewportRule).not.toContain('max-width');
+  });
+});
 
 describe('DetailPanel compact Desktop alignment', () => {
   it('shows Desktop tabs, pull request state, CI, and the GitHub link', () => {
