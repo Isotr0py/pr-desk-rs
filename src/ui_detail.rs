@@ -250,7 +250,91 @@ pub fn diff_view(ui: &mut Ui, files: &mut [DiffFileData], lang: &str, id_prefix:
     }
 }
 
-// ── 详情面板 ──
+// ── 详情浮层 ──
+
+const DETAIL_MAX_WIDTH: f32 = 860.0;
+const DETAIL_WIDTH_FRACTION: f32 = 0.80;
+const DETAIL_WIDE_BREAKPOINT: f32 = 1200.0;
+const DETAIL_NARROW_GUTTER: f32 = 16.0;
+const DETAIL_VERTICAL_MARGIN: f32 = 16.0;
+const DETAIL_BACKDROP_ID: &str = "detail-overlay-backdrop";
+const DETAIL_PANEL_ID: &str = "detail-overlay-panel";
+
+fn detail_overlay_rect(viewport: egui::Rect) -> egui::Rect {
+    let viewport_width = viewport.width().max(0.0);
+    let viewport_height = viewport.height().max(0.0);
+    let width = if viewport_width <= DETAIL_WIDE_BREAKPOINT {
+        (viewport_width - DETAIL_NARROW_GUTTER).clamp(0.0, DETAIL_MAX_WIDTH)
+    } else {
+        viewport_width * DETAIL_WIDTH_FRACTION
+    };
+    let vertical_margin = DETAIL_VERTICAL_MARGIN.min(viewport_height * 0.5);
+    let height = (viewport_height - 2.0 * vertical_margin).max(0.0);
+    egui::Rect::from_min_size(
+        egui::pos2(viewport.right() - width, viewport.top() + vertical_margin),
+        egui::vec2(width, height),
+    )
+}
+
+struct DetailOverlayResponse {
+    close: bool,
+    #[cfg(test)]
+    panel_rect: egui::Rect,
+}
+
+fn show_detail_overlay(
+    ctx: &egui::Context,
+    content: impl FnOnce(&mut Ui),
+) -> DetailOverlayResponse {
+    let viewport = ctx.content_rect();
+    let panel_rect = detail_overlay_rect(viewport);
+    let frame = egui::Frame::window(&ctx.global_style());
+    let frame_margin = frame.total_margin();
+    let content_size = egui::vec2(
+        (panel_rect.width() - frame_margin.left - frame_margin.right).max(0.0),
+        (panel_rect.height() - frame_margin.top - frame_margin.bottom).max(0.0),
+    );
+    let overlay = egui::Area::new(egui::Id::unique(DETAIL_PANEL_ID))
+        .kind(egui::UiKind::Modal)
+        .order(egui::Order::Foreground)
+        .sense(egui::Sense::hover())
+        .fixed_pos(viewport.min)
+        .default_size(viewport.size())
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_width(viewport.width());
+            ui.set_height(viewport.height());
+            ui.painter()
+                .rect_filled(viewport, 0.0, Color32::from_black_alpha(96));
+            let backdrop = ui.interact(
+                viewport,
+                ui.scope_id().with(DETAIL_BACKDROP_ID),
+                egui::Sense::CLICK | egui::Sense::DRAG,
+            );
+            let panel = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(panel_rect)
+                    .sense(egui::Sense::CLICK | egui::Sense::DRAG),
+                |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(content_size.x);
+                        ui.set_height(content_size.y);
+                        content(ui);
+                    });
+                },
+            );
+            (backdrop, panel.response.rect)
+        });
+    let (backdrop, panel_rect) = overlay.inner;
+    let pointer_in_panel = ctx
+        .pointer_interact_pos()
+        .is_some_and(|pos| panel_rect.contains(pos));
+    DetailOverlayResponse {
+        close: backdrop.clicked() && !pointer_in_panel,
+        #[cfg(test)]
+        panel_rect,
+    }
+}
 
 pub fn detail_panel(app: &mut EguiApp, ui: &mut Ui) {
     let (selected, panel_open) = {
@@ -260,30 +344,28 @@ pub fn detail_panel(app: &mut EguiApp, ui: &mut Ui) {
     if selected.is_none() || !panel_open {
         return;
     }
-    egui::Panel::right("detail")
-        .resizable(true)
-        .default_size(app.panel_width_cur)
-        .size_range(300.0..=600.0)
-        .show(ui, |ui| {
-            // 面板宽度记忆（退出时写回 config.toml）
-            app.panel_width_cur = ui.clip_rect().width();
-            // 滚动状态按 PR 隔离：跨 PR 复用会把上一个面板的滚动偏移带过来（内容错位）
-            let sid = app
-                .panel
-                .as_ref()
-                .map(|p| format!("detail-scroll-{}#{}", p.repo, p.number))
-                .unwrap_or_default();
-            if app.panel_tab == 5 {
-                detail_body(app, ui);
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt(sid)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        detail_body(app, ui);
-                    });
-            }
-        });
+    let ctx = ui.ctx().clone();
+    let overlay = show_detail_overlay(&ctx, |ui| {
+        // 滚动状态按 PR 隔离：跨 PR 复用会把上一个面板的滚动偏移带过来（内容错位）
+        let sid = app
+            .panel
+            .as_ref()
+            .map(|p| format!("detail-scroll-{}#{}", p.repo, p.number))
+            .unwrap_or_default();
+        if app.panel_tab == 5 {
+            detail_body(app, ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt(sid)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    detail_body(app, ui);
+                });
+        }
+    });
+    if overlay.close {
+        app.close_pr_panel();
+    }
 }
 
 fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
@@ -311,8 +393,7 @@ fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
     //（ horizontal 里混排 wrap Label 会把 galley 高度算炸——实测面板全空，勿合并）
     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
         if ui.small_button("✕").clicked() {
-            app.app.lock_recover().selected = None;
-            app.panel = None;
+            app.close_pr_panel();
         }
     });
     ui.add(egui::Label::new(RichText::new(&title).size(15.0).strong()).wrap());
@@ -1421,6 +1502,443 @@ mod tests {
             let (_, released) = header_frame(&ctx, vec![button(false)]);
             assert!(pressed || released, "click_icon={click_icon}");
         }
+    }
+
+    fn assert_rect_eq(actual: egui::Rect, expected: egui::Rect) {
+        assert!(
+            (actual.left() - expected.left()).abs() < 0.001,
+            "{actual:?}"
+        );
+        assert!((actual.top() - expected.top()).abs() < 0.001, "{actual:?}");
+        assert!(
+            (actual.width() - expected.width()).abs() < 0.001,
+            "{actual:?}"
+        );
+        assert!(
+            (actual.height() - expected.height()).abs() < 0.001,
+            "{actual:?}"
+        );
+    }
+
+    #[test]
+    fn detail_overlay_uses_narrow_cap_and_unbounded_wide_fraction() {
+        assert_rect_eq(
+            detail_overlay_rect(egui::Rect::from_min_size(
+                egui::pos2(100.0, 50.0),
+                egui::vec2(1000.0, 700.0),
+            )),
+            egui::Rect::from_min_size(egui::pos2(240.0, 66.0), egui::vec2(860.0, 668.0)),
+        );
+        assert_rect_eq(
+            detail_overlay_rect(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            egui::Rect::from_min_size(egui::pos2(340.0, 16.0), egui::vec2(860.0, 868.0)),
+        );
+        assert_rect_eq(
+            detail_overlay_rect(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            egui::Rect::from_min_size(egui::pos2(288.0, 16.0), egui::vec2(1152.0, 868.0)),
+        );
+        assert_rect_eq(
+            detail_overlay_rect(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(2560.0, 1440.0),
+            )),
+            egui::Rect::from_min_size(egui::pos2(512.0, 16.0), egui::vec2(2048.0, 1408.0)),
+        );
+    }
+
+    #[test]
+    fn detail_overlay_is_nearly_full_width_on_narrow_screens() {
+        assert_rect_eq(
+            detail_overlay_rect(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(390.0, 844.0),
+            )),
+            egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(374.0, 812.0)),
+        );
+        assert_rect_eq(
+            detail_overlay_rect(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 600.0),
+            )),
+            egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(704.0, 568.0)),
+        );
+    }
+
+    #[test]
+    fn detail_overlay_never_produces_negative_sizes_on_tiny_screens() {
+        let rect = detail_overlay_rect(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(8.0, 20.0),
+        ));
+        assert_eq!(rect.size(), egui::Vec2::ZERO);
+        assert_eq!(rect.min, egui::pos2(8.0, 10.0));
+    }
+
+    fn pointer_click(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    struct RealOverlayState {
+        open: bool,
+        detail_active: bool,
+        background_clicks: usize,
+        backdrop_clicks: usize,
+    }
+
+    impl RealOverlayState {
+        fn open() -> Self {
+            Self {
+                open: true,
+                detail_active: false,
+                background_clicks: 0,
+                backdrop_clicks: 0,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RealOverlayFrame {
+        detail_rect: Option<egui::Rect>,
+        detail_scroll_rect: Option<egui::Rect>,
+        detail_scroll_offset: f32,
+        panel_rect: Option<egui::Rect>,
+    }
+
+    fn real_overlay_frame_at(
+        ctx: &egui::Context,
+        state: &mut RealOverlayState,
+        viewport_size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> RealOverlayFrame {
+        let mut frame = RealOverlayFrame::default();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport_size)),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let response = ui.put(ui.max_rect(), egui::Button::new("background"));
+                    state.background_clicks += usize::from(response.clicked());
+                });
+                if state.open {
+                    let overlay = show_detail_overlay(&ctx, |ui| {
+                        let scroll = egui::ScrollArea::vertical()
+                            .id_salt("test-real-detail-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(64.0);
+                                let label = if state.detail_active {
+                                    "active"
+                                } else {
+                                    "inactive"
+                                };
+                                let response = ui.button(label);
+                                frame.detail_rect = Some(response.rect);
+                                if response.clicked() {
+                                    state.detail_active = !state.detail_active;
+                                }
+                                for i in 0..100 {
+                                    ui.label(format!("detail row {i}"));
+                                }
+                            });
+                        frame.detail_scroll_rect = Some(scroll.inner_rect);
+                        frame.detail_scroll_offset = scroll.state.clamped_offset().y;
+                    });
+                    if overlay.close {
+                        state.open = false;
+                        state.backdrop_clicks += 1;
+                    }
+                    frame.panel_rect = Some(overlay.panel_rect);
+                }
+            },
+        );
+        output.drop_without_applying_deltas();
+        frame
+    }
+
+    fn real_overlay_frame(
+        ctx: &egui::Context,
+        state: &mut RealOverlayState,
+        events: Vec<egui::Event>,
+    ) -> RealOverlayFrame {
+        real_overlay_frame_at(ctx, state, egui::vec2(1000.0, 700.0), events)
+    }
+
+    #[test]
+    fn real_overlay_controls_never_click_through_and_only_outside_closes() {
+        let ctx = egui::Context::default();
+        let mut state = RealOverlayState::open();
+        let _ = real_overlay_frame(&ctx, &mut state, Vec::new());
+        let settled = real_overlay_frame(&ctx, &mut state, Vec::new());
+
+        let detail_pos = settled.detail_rect.unwrap().center();
+        let _ = real_overlay_frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(detail_pos)],
+        );
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(detail_pos, true)]);
+        assert!(state.open);
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(detail_pos, false)]);
+        assert!(state.detail_active);
+        assert!(state.open);
+        assert_eq!(state.background_clicks, 0);
+        assert_eq!(state.backdrop_clicks, 0);
+
+        let panel = settled.panel_rect.unwrap();
+        for pos in [
+            panel.left_top() + egui::vec2(1.0, 1.0),
+            panel.right_top() + egui::vec2(-1.0, 1.0),
+            panel.left_bottom() + egui::vec2(1.0, -1.0),
+            panel.right_bottom() + egui::vec2(-1.0, -1.0),
+        ] {
+            let _ = real_overlay_frame(&ctx, &mut state, vec![egui::Event::PointerMoved(pos)]);
+            let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(pos, true)]);
+            assert!(state.open, "panel edge pressed at {pos:?}");
+            let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(pos, false)]);
+            assert!(state.open, "panel edge released at {pos:?}");
+        }
+        assert_eq!(state.background_clicks, 0);
+        assert_eq!(state.backdrop_clicks, 0);
+
+        let inside = panel.left_top() + egui::vec2(1.0, 1.0);
+        let outside = egui::pos2(panel.left() - 8.0, panel.top() + 1.0);
+        let _ = real_overlay_frame(&ctx, &mut state, vec![egui::Event::PointerMoved(inside)]);
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(inside, true)]);
+        let _ = real_overlay_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(outside),
+                pointer_click(outside, false),
+            ],
+        );
+        assert!(state.open, "inside press must not close on outside release");
+
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(outside, true)]);
+        let _ = real_overlay_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(inside),
+                pointer_click(inside, false),
+            ],
+        );
+        assert!(state.open, "outside press must not close on inside release");
+        assert_eq!(state.background_clicks, 0);
+        assert_eq!(state.backdrop_clicks, 0);
+
+        let outside = egui::pos2(panel.left() - 8.0, panel.center().y);
+        let _ = real_overlay_frame(&ctx, &mut state, vec![egui::Event::PointerMoved(outside)]);
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(outside, true)]);
+        assert!(state.open);
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(outside, false)]);
+        assert!(!state.open);
+        assert_eq!(state.backdrop_clicks, 1);
+        assert_eq!(state.background_clicks, 0);
+    }
+
+    #[test]
+    fn real_overlay_resize_press_release_uses_current_panel_geometry() {
+        let ctx = egui::Context::default();
+        let mut state = RealOverlayState::open();
+        let _ = real_overlay_frame(&ctx, &mut state, Vec::new());
+        let _ = real_overlay_frame(&ctx, &mut state, Vec::new());
+
+        let resized_size = egui::vec2(390.0, 844.0);
+        let resized_panel =
+            detail_overlay_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, resized_size));
+        let edge = resized_panel.left_top() + egui::vec2(2.0, 2.0);
+        let _ = real_overlay_frame_at(
+            &ctx,
+            &mut state,
+            resized_size,
+            vec![
+                egui::Event::PointerMoved(edge),
+                pointer_click(edge, true),
+                pointer_click(edge, false),
+            ],
+        );
+        assert!(state.open, "resize click closed the overlay");
+        assert_eq!(state.backdrop_clicks, 0);
+        assert_eq!(state.background_clicks, 0);
+
+        let _ = real_overlay_frame_at(&ctx, &mut state, resized_size, Vec::new());
+        let resized = real_overlay_frame_at(&ctx, &mut state, resized_size, Vec::new());
+        let detail_pos = resized.detail_rect.unwrap().center();
+        let _ = real_overlay_frame_at(
+            &ctx,
+            &mut state,
+            resized_size,
+            vec![egui::Event::PointerMoved(detail_pos)],
+        );
+        let _ = real_overlay_frame_at(
+            &ctx,
+            &mut state,
+            resized_size,
+            vec![pointer_click(detail_pos, true)],
+        );
+        let _ = real_overlay_frame_at(
+            &ctx,
+            &mut state,
+            resized_size,
+            vec![pointer_click(detail_pos, false)],
+        );
+        assert!(state.detail_active);
+        assert!(state.open);
+        assert_eq!(state.background_clicks, 0);
+    }
+
+    #[test]
+    fn real_overlay_scrolled_control_click_does_not_close_or_reach_background() {
+        let ctx = egui::Context::default();
+        let mut state = RealOverlayState::open();
+        let _ = real_overlay_frame(&ctx, &mut state, Vec::new());
+        let settled = real_overlay_frame(&ctx, &mut state, Vec::new());
+        let scroll_pos = settled.detail_scroll_rect.unwrap().center();
+        let _ = real_overlay_frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(scroll_pos)],
+        );
+        let mut scrolled = real_overlay_frame(&ctx, &mut state, vec![mouse_wheel()]);
+        assert!(scrolled.detail_scroll_offset > 0.0);
+        assert!(state.open);
+        assert_eq!(state.background_clicks, 0);
+        assert_eq!(state.backdrop_clicks, 0);
+        for _ in 0..8 {
+            scrolled = real_overlay_frame(&ctx, &mut state, Vec::new());
+        }
+
+        let detail_pos = scrolled.detail_rect.unwrap().center();
+        let _ = real_overlay_frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(detail_pos)],
+        );
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(detail_pos, true)]);
+        assert!(state.open);
+        let _ = real_overlay_frame(&ctx, &mut state, vec![pointer_click(detail_pos, false)]);
+        assert!(state.detail_active);
+        assert!(state.open);
+        assert_eq!(state.background_clicks, 0);
+        assert_eq!(state.backdrop_clicks, 0);
+    }
+
+    #[derive(Default)]
+    struct ScrollFrame {
+        background_offset: f32,
+        detail_offset: f32,
+        detail_scroll_rect: Option<egui::Rect>,
+    }
+
+    fn scroll_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> ScrollFrame {
+        let mut frame = ScrollFrame::default();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let scroll = egui::ScrollArea::vertical()
+                        .id_salt("test-background-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for i in 0..100 {
+                                ui.label(format!("background {i}"));
+                            }
+                        });
+                    frame.background_offset = scroll.state.clamped_offset().y;
+                });
+                show_detail_overlay(&ctx, |ui| {
+                    let scroll = egui::ScrollArea::vertical()
+                        .id_salt("test-detail-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for i in 0..100 {
+                                ui.label(format!("detail {i}"));
+                            }
+                        });
+                    frame.detail_offset = scroll.state.clamped_offset().y;
+                    frame.detail_scroll_rect = Some(scroll.inner_rect);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        frame
+    }
+
+    fn mouse_wheel() -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -48.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn detail_overlay_recomputes_actual_area_after_viewport_resize() {
+        let ctx = egui::Context::default();
+        let mut state = RealOverlayState::open();
+        let _ = real_overlay_frame(&ctx, &mut state, Vec::new());
+        let _ = real_overlay_frame(&ctx, &mut state, Vec::new());
+
+        for (size, expected) in [
+            (
+                egui::vec2(390.0, 844.0),
+                egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(374.0, 812.0)),
+            ),
+            (
+                egui::vec2(1440.0, 900.0),
+                egui::Rect::from_min_size(egui::pos2(288.0, 16.0), egui::vec2(1152.0, 868.0)),
+            ),
+        ] {
+            let _ = real_overlay_frame_at(&ctx, &mut state, size, Vec::new());
+            let resized = real_overlay_frame_at(&ctx, &mut state, size, Vec::new());
+            assert_rect_eq(resized.panel_rect.unwrap(), expected);
+            assert!(state.open);
+        }
+    }
+
+    #[test]
+    fn detail_overlay_scrolls_content_without_scrolling_background() {
+        let ctx = egui::Context::default();
+        let _ = scroll_frame(&ctx, Vec::new());
+        let settled = scroll_frame(&ctx, Vec::new());
+
+        let background_pos = egui::pos2(30.0, 300.0);
+        let _ = scroll_frame(&ctx, vec![egui::Event::PointerMoved(background_pos)]);
+        let background_scroll = scroll_frame(&ctx, vec![mouse_wheel()]);
+        assert_eq!(background_scroll.background_offset, 0.0);
+        assert_eq!(background_scroll.detail_offset, 0.0);
+
+        let detail_pos = settled.detail_scroll_rect.unwrap().center();
+        let _ = scroll_frame(&ctx, vec![egui::Event::PointerMoved(detail_pos)]);
+        let detail_scroll = scroll_frame(&ctx, vec![mouse_wheel()]);
+        assert!(detail_scroll.detail_offset > 0.0);
+        assert_eq!(detail_scroll.background_offset, 0.0);
     }
 
     #[test]

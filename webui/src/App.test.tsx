@@ -92,64 +92,100 @@ beforeEach(() => {
   operations.batchUpdate.mockResolvedValue(true);
 });
 
-describe('App desktop list layout', () => {
+describe('App detail overlay', () => {
   it('keeps the pull request list full width without rendering an empty detail panel', () => {
     const { container } = renderApp();
 
     expect(screen.queryByText('Select a pull request')).not.toBeInTheDocument();
+    expect(container.querySelector('.detail-overlay')).not.toBeInTheDocument();
     expect(container.querySelector('.detail-panel')).not.toBeInTheDocument();
     expect(container.querySelector('.list-pane')).toBeInTheDocument();
-    expect(container.querySelector('.app-shell')).not.toHaveClass('has-detail');
+    expect(container.querySelector('.app-background')).not.toHaveAttribute('inert');
     expect(container.querySelector('.list-heading')).not.toBeInTheDocument();
     expect(screen.getByRole('searchbox', { name: 'Search pull requests' })).toBeInTheDocument();
   });
 
-  it('keeps a loading detail skeleton while the selected pull request loads', () => {
+  it('keeps a loading detail skeleton inside the overlay while the selected pull request loads', () => {
     scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: null };
     const { container } = renderApp();
 
-    expect(container.querySelector('.detail-skeleton')).toBeInTheDocument();
+    expect(container.querySelector('.detail-overlay .detail-skeleton')).toBeInTheDocument();
     expect(screen.queryByText('Select a pull request')).not.toBeInTheDocument();
   });
 
-  it('docks details beside the pull request list', () => {
+  it('overlays details without replacing or resizing the pull request list', () => {
     scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: makeDetail() };
     const { container } = renderApp();
 
-    expect(container.querySelector('.app-shell')).toHaveClass('has-detail');
     expect(container.querySelector('.workbench > .list-pane')).toBeInTheDocument();
-    expect(container.querySelector('.workbench > .detail-panel--compact')).toBeInTheDocument();
+    expect(container.querySelector('.workbench > .detail-panel')).not.toBeInTheDocument();
+    expect(container.querySelector('.detail-overlay__dialog > .detail-panel--compact')).toBeInTheDocument();
+    expect(container.querySelector('.app-background')).toHaveAttribute('inert');
+    expect(container.querySelector('.app-background')).toHaveAttribute('aria-hidden', 'true');
+    expect(screen.getByRole('dialog', { name: 'Pull request details for acme/orbit #42' })).toHaveAttribute('aria-modal', 'true');
+    expect(screen.getByRole('dialog', { name: 'Pull request details for acme/orbit #42' })).toHaveFocus();
     expect(screen.getByRole('complementary', { name: 'Details for acme/orbit #42' })).toHaveClass('detail-panel--compact');
+  });
+
+  it('does not close the overlay when interacting inside the detail panel', () => {
+    scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: makeDetail() };
+    const { container } = renderApp();
+
+    fireEvent.click(screen.getByRole('complementary', { name: 'Details for acme/orbit #42' }));
+
+    expect(operations.closeDetail).not.toHaveBeenCalled();
+    expect(container.querySelector('.detail-overlay')).toBeInTheDocument();
   });
 
   it.each([
     ['Escape', () => fireEvent.keyDown(window, { key: 'Escape' })],
     ['the close button', () => fireEvent.click(screen.getByRole('button', { name: 'Close pull request details' }))],
-  ])('restores the full-width list when closing with %s', (_name, close) => {
+    ['the backdrop', () => fireEvent.click(document.querySelector('.detail-overlay')!)],
+  ])('closes the overlay and re-enables the background with %s', (_name, close) => {
     scenario = { selected: { repo: 'acme/orbit', number: 42 }, detail: makeDetail() };
     const { container } = renderApp();
 
     close();
 
-    expect(container.querySelector('.app-shell')).not.toHaveClass('has-detail');
+    expect(container.querySelector('.detail-overlay')).not.toBeInTheDocument();
     expect(container.querySelector('.detail-panel')).not.toBeInTheDocument();
     expect(container.querySelector('.list-pane')).toBeInTheDocument();
+    expect(container.querySelector('.app-background')).not.toHaveAttribute('inert');
+    expect(container.querySelector('.app-background')).not.toHaveAttribute('aria-hidden');
   });
 
-  it('keeps the side-by-side layout when another pull request is selected', () => {
+  it('closes the overlay with Escape before clearing checked pull requests', () => {
+    const row = makeRow();
+    scenario = { selected: null, detail: null, rows: [row] };
+    const { container } = renderApp();
+    const tableRow = screen.getByRole('row', { name: 'acme/orbit #42: Improve review routing' });
+    fireEvent.click(tableRow, { ctrlKey: true });
+    fireEvent.keyDown(tableRow, { key: 'Enter' });
+    expect(container.querySelector('.detail-overlay')).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    expect(container.querySelector('.detail-overlay')).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Select acme/orbit #42' })).toBeChecked();
+  });
+
+  it('ignores background queue shortcuts while the overlay is open', () => {
     scenario = {
       selected: { repo: 'acme/orbit', number: 42 },
       detail: makeDetail(),
-      rows: [makeRow(), makeRow({ number: 43, title: 'Another pull request' })],
+      rows: [makeRow({ title: 'First pull request' }), makeRow({ number: 43, title: 'Another pull request' })],
     };
     const { container } = renderApp();
+    const search = container.querySelector('.search-field input')!;
 
-    fireEvent.click(screen.getByRole('row', { name: 'acme/orbit #43: Another pull request' }));
-
-    expect(operations.selectPr).toHaveBeenCalledWith(expect.objectContaining({ number: 43 }));
-    expect(container.querySelector('.app-shell')).toHaveClass('has-detail');
-    expect(container.querySelector('.workbench > .detail-panel--compact')).toBeInTheDocument();
-    expect(screen.getByRole('row', { name: 'acme/orbit #43: Another pull request' })).toHaveClass('is-selected');
+    fireEvent.keyDown(window, { key: '/' });
+    expect(search).not.toHaveFocus();
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(container.querySelector('.pr-row.is-selected')).toHaveTextContent('First pull request');
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(operations.selectPr).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: 'p' });
+    expect(operations.batchUpdate).not.toHaveBeenCalled();
   });
 });
 

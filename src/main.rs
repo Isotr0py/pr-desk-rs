@@ -1421,7 +1421,7 @@ impl EguiApp {
         true
     }
 
-    fn close_pr_panel(&mut self) {
+    pub(crate) fn close_pr_panel(&mut self) {
         if let Some(terminal) = self.kimi_terminal.as_ref() {
             terminal.surrender_focus();
         }
@@ -1448,10 +1448,10 @@ impl EguiApp {
         {
             return;
         }
-        if !self.app.lock_recover().selection.is_empty() {
-            self.clear_multi_selection();
-        } else if self.panel.is_some() {
+        if self.panel.is_some() {
             self.close_pr_panel();
+        } else if !self.app.lock_recover().selection.is_empty() {
+            self.clear_multi_selection();
         } else {
             self.app.lock_recover().selected = None;
         }
@@ -1619,14 +1619,17 @@ impl EguiApp {
         }
     }
 
-    /// 模态 Esc 先于输入焦点处理；其余快捷键只在无输入框聚焦时进入统一 Action。
+    /// 模态 Esc 先于输入焦点处理；其余快捷键受输入焦点和详情浮层守卫，避免穿透到背景列表。
     fn hotkeys(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.escape();
             return;
         }
-        if self.handle_modal_key(false) || ctx.egui_wants_keyboard_input() {
+        if self.handle_modal_key(false)
+            || ctx.egui_wants_keyboard_input()
+            || (self.view_mode == 0 && self.panel.is_some())
+        {
             return;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
@@ -1760,8 +1763,8 @@ impl eframe::App for EguiApp {
         ui_list::selection_bar(self, ui);
         match self.view_mode {
             0 => {
-                ui_detail::detail_panel(self, ui);
                 ui_list::pr_list_view(self, ui);
+                ui_detail::detail_panel(self, ui);
             }
             1 => {
                 ui_inbox::notif_preview(self, ui);
