@@ -29,15 +29,13 @@ describe('InboxPanel', () => {
     await user.click(screen.getByRole('button', { name: 'Add to queue' }));
     await user.click(screen.getByRole('button', { name: `Mark ${notification.title} as read` }));
     await user.click(screen.getByRole('button', { name: 'Mark all read' }));
-    expect(onReadAll).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Confirm mark all read?' }));
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
 
     expect(onAddReview).toHaveBeenCalledWith(notification);
     expect(onRead).toHaveBeenCalledWith(notification);
     expect(onReadAll).toHaveBeenCalledTimes(1);
     expect(onRefresh).toHaveBeenCalledWith({ all: false });
-    expect(screen.getByRole('link', { name: `Open ${notification.title} on GitHub` })).toHaveAttribute('href', notification.url);
+    expect(screen.getByRole('link', { name: notification.title })).toHaveAttribute('href', notification.url);
   });
 
   it('requests All and Unread modes from the server without redundant calls', async () => {

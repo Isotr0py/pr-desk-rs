@@ -61,7 +61,6 @@ export function makeBootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
   return {
     language: 'en',
     active_profile: 'default',
-    generation: 1,
     profiles: ['default'],
     total: 1,
     rate_limit: 4500,

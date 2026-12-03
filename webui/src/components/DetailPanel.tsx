@@ -6,31 +6,30 @@ import {
   ChevronDown,
   Clipboard,
   Clock3,
+  ExternalLink,
+  FileCode2,
+  Files,
   GitPullRequest,
+  ListChecks,
   Maximize2,
+  MessageSquareText,
   Minimize2,
   Pin,
   Play,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
+  SquareTerminal,
   X,
   XCircle,
 } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
-import type { DetailTab, PrChanges, PrDetail, ReviewComment, WorkbenchViewState } from '../types';
-import { formatDateTime, formatMetric, formatRelativeTime, isLegacyReview, PRIORITIES, prId, priorityDescription, safeExternalUrl, scoreTone } from '../lib/utils';
-import { api } from '../lib/api';
-import { failedView, loadingView, readyView } from '../state/viewState';
-import { AsyncSection, StateNotices } from './AsyncSection';
+import { lazy, Suspense, useEffect, useState } from 'react';
+import type { CheckRun, DetailTab, PrChanges, PrDetail, ReviewComment } from '../types';
+import { formatDateTime, formatMetric, formatRelativeTime, PRIORITIES, prId, safeExternalUrl, scoreTone } from '../lib/utils';
 import { Avatar } from './Avatar';
-import { ChecksPanel } from './ChecksPanel';
-import { ConversationList } from './ConversationList';
-import { FilesPanel } from './FilesPanel';
+import { DiffViewer } from './DiffViewer';
 import { ImportanceOverview } from './ImportanceOverview';
-import { MarkdownContent } from './MarkdownContent';
 import { QualityDimensions } from './QualityDimensions';
-import { statusClass } from './PrTable';
 
 const KimiTerminal = lazy(() => import('./KimiTerminal').then((module) => ({ default: module.KimiTerminal })));
 
@@ -54,14 +53,18 @@ interface DetailPanelProps {
   onReview: () => void;
 }
 
-const tabs: Array<{ id: DetailTab; label: string }> = [
-  { id: 'overview', label: 'Importance' },
-  { id: 'review', label: 'Quality' },
-  { id: 'conversation', label: 'Conversation' },
-  { id: 'checks', label: 'Checks' },
-  { id: 'files', label: 'Files' },
-  { id: 'kimi', label: 'Kimi session' },
+const tabs: Array<{ id: DetailTab; label: string; icon: typeof GitPullRequest }> = [
+  { id: 'overview', label: 'Overview', icon: Sparkles },
+  { id: 'review', label: 'Review', icon: ShieldCheck },
+  { id: 'conversation', label: 'Conversation', icon: MessageSquareText },
+  { id: 'checks', label: 'Checks', icon: ListChecks },
+  { id: 'files', label: 'Files', icon: Files },
+  { id: 'kimi', label: 'Kimi', icon: SquareTerminal },
 ];
+
+function unknownText(value: unknown, fallback = '—'): string {
+  return typeof value === 'string' || typeof value === 'number' ? String(value) : fallback;
+}
 
 function SeverityIcon({ severity }: { severity: string }) {
   const normalized = severity.toLowerCase();
@@ -75,147 +78,88 @@ function ReviewCommentCard({ comment }: { comment: ReviewComment }) {
     <article className={`review-comment review-comment--${comment.severity.toLowerCase()}`}>
       <div className="review-comment__header"><SeverityIcon severity={comment.severity} /><strong>{comment.severity}</strong><span>{comment.category}</span></div>
       {comment.location && <code className="review-comment__location">{comment.location}</code>}
-      <MarkdownContent>{comment.content}</MarkdownContent>
+      <p className="prewrapped">{comment.content}</p>
     </article>
   );
 }
 
 export function DetailPanel(props: DetailPanelProps) {
   const { detail, loading, error, activeTab, pending } = props;
-  const [copied, setCopied] = useState<'link' | 'review' | null>(null);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const copyRequest = useRef(0);
-  const detailIdentity = useRef('');
+  const [copied, setCopied] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<number | null>(null);
 
   useEffect(() => {
-    copyRequest.current += 1;
-    setCopied(null);
-    setCopyError(null);
-    if (copyTimer.current) clearTimeout(copyTimer.current);
-  }, [detail?.head_sha, detail?.number, detail?.repo, detail?.review.head_sha, detail?.review.reviewed_at]);
-
-  useEffect(() => () => {
-    if (copyTimer.current) clearTimeout(copyTimer.current);
-  }, []);
-
-  const emptyState: WorkbenchViewState = error
-    ? failedView('detail', error, false)
-    : loading ? loadingView(false) : readyView(false);
-  const skeleton = <div className="detail-skeleton"><div className="skeleton-heading" /><div className="skeleton-tabs" />{Array.from({ length: 5 }, (_, index) => <div className="skeleton-content" key={index} />)}</div>;
+    setSelectedFile(null);
+    setCopied(false);
+  }, [detail?.head_sha, detail?.number, detail?.repo]);
 
   if (!detail) {
-    return <aside className="detail-panel detail-panel--empty" tabIndex={-1}><AsyncSection state={emptyState} loading={skeleton} emptyTitle="Select a pull request" emptyHint="Choose a PR from the queue to see its review, conversation, checks, and files." emptyIcon={<GitPullRequest size={30} />} onRetry={props.onRefresh} /></aside>;
+    return <aside className="detail-panel detail-panel--empty">{loading ? <div className="detail-skeleton"><div className="skeleton-heading" /><div className="skeleton-tabs" />{Array.from({ length: 5 }, (_, index) => <div className="skeleton-content" key={index} />)}</div> : error ? <div className="empty-state"><XCircle size={28} /><h3>Couldn’t load this PR</h3><p>{error}</p><button className="button" onClick={props.onRefresh}><RefreshCw size={15} /> Try again</button></div> : <div className="empty-state empty-state--detail"><span className="empty-state__icon"><GitPullRequest size={30} /></span><h3>Select a pull request</h3><p>Choose a PR from the queue to see its review, conversation, checks, and files.</p><span className="keyboard-hint"><kbd>↵</kbd> Open selected PR</span></div>}</aside>;
   }
 
   const id = prId(detail);
-  const detailKey = { repo: detail.repo, number: detail.number };
-  const reviewHead = detail.review.head_sha;
-  detailIdentity.current = `${id}:${detail.head_sha}:${reviewHead}:${detail.review.reviewed_at}`;
   const reviewPending = pending.has(`review-${id}`);
   const refreshPending = pending.has(`refresh-${id}`);
-  const reviewRunning = reviewPending || ['queued', 'running'].includes(detail.review_status);
   const url = safeExternalUrl(detail.url);
   const owner = detail.repo.split('/')[0] || detail.repo;
-  const state = error
-    ? failedView('detail', error, true)
-    : loading ? loadingView(true) : {
-      ...readyView(true),
-      pending: Boolean(detail.view?.pending),
-      stale: Boolean(props.stale || detail.view?.stale),
-    };
-  const sectionState = activeTab === 'overview' ? detail.sections?.importance.state
-    : activeTab === 'review' ? detail.sections?.review.state
-      : activeTab === 'conversation' ? detail.sections?.conversation.state
-        : activeTab === 'checks' ? detail.sections?.checks.state
-          : activeTab === 'files' ? detail.sections?.files.state : undefined;
 
-  async function copyText(text: string, target: 'link' | 'review') {
-    if (!text) return;
+  async function copyLink() {
+    if (!url) return;
     try {
-      await navigator.clipboard.writeText(text);
-      setCopyError(null);
-      setCopied(target);
-      if (copyTimer.current) clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(null), 1800);
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
     } catch {
-      setCopied(null);
-      setCopyError('Clipboard access failed. Allow clipboard access and try again.');
+      setCopied(false);
     }
-  }
-
-  async function copyReview() {
-    const request = ++copyRequest.current;
-    const identity = detailIdentity.current;
-    try {
-      const result = await api.reviewMarkdown(detailKey);
-      if (request !== copyRequest.current || identity !== detailIdentity.current) return;
-      const identityMatches = result.repo === detailKey.repo
-        && Number(result.number) === Number(detailKey.number)
-        && Boolean(reviewHead)
-        && result.head_sha === reviewHead;
-      if (!identityMatches) {
-        setCopyError('The review changed while it was being copied. Refresh and try again.');
-        return;
-      }
-      await copyText(result.markdown, 'review');
-    } catch {
-      if (request === copyRequest.current && identity === detailIdentity.current) setCopyError('Couldn’t load the review Markdown. Refresh and try again.');
-    }
-  }
-
-  function tabKeyboard(event: KeyboardEvent<HTMLElement>) {
-    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-    event.preventDefault();
-    const current = tabs.findIndex((tab) => tab.id === activeTab);
-    const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : event.key === 'ArrowRight' ? (current + 1) % tabs.length : (current - 1 + tabs.length) % tabs.length;
-    const next = tabs[nextIndex]!;
-    props.onTab(next.id);
-    event.currentTarget.querySelector<HTMLButtonElement>(`[data-tab="${next.id}"]`)?.focus();
   }
 
   return (
-    <aside className="detail-panel" aria-label={`Details for ${detail.repo} #${detail.number}`} tabIndex={-1}>
+    <aside className="detail-panel" aria-label={`Details for ${detail.repo} #${detail.number}`}>
       <div className="detail-header">
-        <div className="detail-header__topline"><div className="detail-repo"><GitPullRequest size={15} /><Avatar name={owner} kind="org" size="sm" /><strong>{detail.repo}</strong>{url ? <a href={url} target="_blank" rel="noreferrer" className="detail-number">#{detail.number}</a> : <span>#{detail.number}</span>}<span className={`status-badge status-badge--${statusClass(detail.state)}`}>{detail.state || 'open'}</span>{props.stale && <span className="updating-label"><RefreshCw size={11} className="spin" /> Updating</span>}</div><div className="detail-header__window-actions"><button className="icon-button" title="Refresh this pull request" aria-label="Refresh this pull request" onClick={props.onRefresh} disabled={refreshPending}><RefreshCw size={16} className={refreshPending || loading ? 'spin' : ''} /></button><button className="icon-button detail-focus" title={props.focused ? 'Restore overlay view' : 'Expand details to full width'} aria-label={props.focused ? 'Restore overlay view' : 'Expand details to full width'} onClick={props.onToggleFocus}>{props.focused ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button><button className="icon-button detail-close" aria-label="Close pull request details" onClick={props.onClose}><X size={18} /></button></div></div>
+        <div className="detail-header__topline"><div className="detail-repo"><GitPullRequest size={15} /><Avatar name={owner} kind="org" size="sm" /><strong>{detail.repo}</strong><span>#{detail.number}</span><span className={`status-badge status-badge--${detail.state === 'open' ? 'good' : 'neutral'}`}>{detail.state}</span>{props.stale && <span className="updating-label"><RefreshCw size={11} className="spin" /> Updating</span>}</div><div className="detail-header__window-actions"><button className="icon-button" title="Refresh this pull request" aria-label="Refresh this pull request" onClick={props.onRefresh} disabled={refreshPending}><RefreshCw size={16} className={refreshPending || loading ? 'spin' : ''} /></button><button className="icon-button detail-focus" title={props.focused ? 'Restore overlay view' : 'Expand details to full width'} aria-label={props.focused ? 'Restore overlay view' : 'Expand details to full width'} onClick={props.onToggleFocus}>{props.focused ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button><button className="icon-button detail-close" aria-label="Close pull request details" onClick={props.onClose}><X size={18} /></button></div></div>
         <h2>{detail.title}</h2>
-        <div className="detail-byline"><span className="detail-author"><Avatar name={detail.author} size="sm" />{detail.author || 'Unknown author'}</span><span><Clock3 size={13} />Updated {formatRelativeTime(detail.updated_at || detail.updated)}</span><span className="head-sha" title={detail.head_sha}>@{detail.head_sha.slice(0, 8) || 'unknown'}</span></div>
+        <div className="detail-byline"><span className="detail-author"><Avatar name={detail.author} size="sm" />{detail.author}</span><span><Clock3 size={13} />Updated {formatRelativeTime(detail.updated_at || detail.updated)}</span><span className="head-sha" title={detail.head_sha}>@{detail.head_sha?.slice(0, 8) || 'unknown'}</span></div>
         <div className="detail-actions">
-          <div className="detail-actions__primary"><button className="button button--primary" onClick={props.onReview} disabled={reviewRunning}><Play size={15} />{reviewRunning ? 'Review running…' : detail.review_status === 'failed' ? 'Retry review' : detail.review.has ? 'Review again' : 'Run review'}</button>{url && <a className="button" href={url} target="_blank" rel="noreferrer">Open on GitHub <ArrowUpRight size={15} /></a>}{url && <button className="icon-button bordered" title="Copy GitHub URL" aria-label="Copy GitHub URL" onClick={() => void copyText(url, 'link')}>{copied === 'link' ? <Check size={16} /> : <Clipboard size={16} />}</button>}<button className="icon-button bordered" title="Copy review as Markdown" aria-label="Copy review as Markdown" disabled={!detail.review.has} onClick={() => void copyReview()}>{copied === 'review' ? <Check size={16} /> : <Clipboard size={16} />}</button></div>
-          <div className="detail-actions__flags"><button className={`button button--small ${detail.pinned ? 'is-active' : ''}`} onClick={() => props.onPatch({ pinned: !detail.pinned })}><Pin size={14} />{detail.pinned ? 'Pinned' : 'Pin'}</button><label className={`board-toggle ${detail.on_board ? 'is-active' : ''}`}><input type="checkbox" checked={detail.on_board} onChange={(event) => props.onPatch({ on_board: event.target.checked })} /><span>{detail.on_board ? 'Remove from board' : 'Add to board'}</span></label></div>
+          <div className="detail-actions__primary"><button className="button button--primary" onClick={props.onReview} disabled={reviewPending}><Play size={15} />{reviewPending ? 'Queuing…' : detail.review?.has ? 'Review again' : 'Run review'}</button>{url && <a className="button" href={url} target="_blank" rel="noreferrer">Open on GitHub <ArrowUpRight size={15} /></a>}{url && <button className="icon-button bordered" title="Copy GitHub URL" aria-label="Copy GitHub URL" onClick={() => void copyLink()}>{copied ? <Check size={16} /> : <Clipboard size={16} />}</button>}</div>
+          <div className="detail-actions__flags"><button className={`button button--small ${detail.pinned ? 'is-active' : ''}`} onClick={() => props.onPatch({ pinned: !detail.pinned })}><Pin size={14} />{detail.pinned ? 'Pinned' : 'Pin'}</button><label className={`board-toggle ${detail.on_board ? 'is-active' : ''}`}><input type="checkbox" checked={detail.on_board} onChange={(event) => props.onPatch({ on_board: event.target.checked })} /><span>Review board</span></label></div>
         </div>
-        {copyError && <p className="inline-error" role="alert">{copyError}</p>}
       </div>
       <div className="detail-properties">
         <label>Status<select value={['pending', 'reviewed', 'rejected'].includes(props.status) ? props.status : 'pending'} onChange={(event) => props.onPatch({ status: event.target.value as PrChanges['status'] })}><option value="pending">Pending</option><option value="reviewed">Reviewed</option><option value="rejected">Rejected</option></select><ChevronDown size={12} /></label>
-        <label>Priority<select value={detail.priority} aria-label="Pull request priority" onChange={(event) => props.onPatch({ priority: Number(event.target.value) })}>{PRIORITIES.map((priority) => <option key={priority} value={priority}>{priorityDescription(priority)}</option>)}</select><ChevronDown size={12} /></label>
-        <span className={`detail-ci ci-label--${statusClass(detail.ci)}`}><span className="status-dot" />{detail.ci || 'No CI status'}</span>
+        <label>Priority<select value={detail.priority} onChange={(event) => props.onPatch({ priority: Number(event.target.value) })}>{PRIORITIES.map((priority) => <option key={priority} value={priority}>P{priority}</option>)}</select><ChevronDown size={12} /></label>
+        <span className="detail-ci"><span className="status-dot" />{detail.ci || 'No CI status'}</span>
       </div>
-      <nav className="detail-tabs" aria-label="Pull request details" role="tablist" onKeyDown={tabKeyboard}>
+      <nav className="detail-tabs" aria-label="Pull request details">
         {tabs.map((tab) => {
-          const count = tab.id === 'conversation' ? detail.convo.length : tab.id === 'checks' ? detail.checks.length : tab.id === 'files' ? detail.files.length : tab.id === 'review' ? detail.review.comments.length : undefined;
-          return <button key={tab.id} data-tab={tab.id} role="tab" className={activeTab === tab.id ? 'is-active' : ''} onClick={() => props.onTab(tab.id)} aria-selected={activeTab === tab.id} aria-controls={`detail-tab-${tab.id}`} tabIndex={activeTab === tab.id ? 0 : -1}><span>{tab.label}</span>{Boolean(count) && <span className="tab-count">{count}</span>}</button>;
+          const Icon = tab.icon;
+          const count = tab.id === 'conversation' ? detail.convo?.length : tab.id === 'checks' ? detail.checks?.length : tab.id === 'files' ? detail.files?.length : tab.id === 'review' ? detail.review?.comments?.length : undefined;
+          return <button key={tab.id} className={activeTab === tab.id ? 'is-active' : ''} onClick={() => props.onTab(tab.id)} aria-current={activeTab === tab.id ? 'page' : undefined}><Icon size={15} /><span>{tab.label}</span>{Boolean(count) && <span className="tab-count">{count}</span>}</button>;
         })}
       </nav>
-      <div className="detail-content" role="tabpanel" id={`detail-tab-${activeTab}`} key={id}>
-        <StateNotices state={state} onRetry={props.onRefresh} />
-        {sectionState && sectionState.content !== 'empty' && <StateNotices state={sectionState} onRetry={props.onRefresh} />}
-        {activeTab === 'overview' && <div className="tab-stack"><ImportanceOverview importance={detail.sections?.importance.data ?? detail.importance} language={props.language} /></div>}
+      <div className="detail-content">
+        {error && <div className="inline-error" role="alert">{error}</div>}
+        {activeTab === 'overview' && (
+          <div className="tab-stack">
+            <ImportanceOverview importance={detail.importance} />
+            {detail.review?.has && <section className="detail-section"><div className="section-heading"><h3>Latest review</h3><button className="text-button" onClick={() => props.onTab('review')}>Open review <ArrowUpRight size={13} /></button></div><p className="review-summary prewrapped">{detail.review.summary || 'Review completed without a summary.'}</p></section>}
+          </div>
+        )}
         {activeTab === 'review' && (
           <div className="tab-stack">
-            {(detail.review_status || detail.review_progress) && <div className={`review-progress ${detail.review_status === 'failed' ? 'review-progress--error' : ''}`}><RefreshCw size={16} className={reviewRunning ? 'spin' : ''} /><div><strong>{detail.review_status === 'failed' ? 'Review failed' : reviewRunning ? 'Review in progress' : detail.review_status}</strong><p>{detail.review_progress}</p>{detail.review_started_at && <span className="review-elapsed">Started {formatDateTime(detail.review_started_at)}</span>}</div></div>}
-            {!detail.review.has ? sectionState?.load === 'error' ? <AsyncSection state={sectionState} emptyTitle="No review yet" emptyHint="Run a review to get a structured assessment." onRetry={props.onRefresh} /> : <div className="empty-state empty-state--tab"><span className="empty-state__icon"><ShieldCheck size={28} /></span><h3>{reviewRunning ? 'Review is running' : 'No review yet'}</h3><p>{reviewRunning ? 'The structured assessment will replace this state when it completes.' : 'Run a review to get a structured assessment, risk flags, and actionable comments for this head commit.'}</p>{!reviewRunning && <button className="button button--primary" onClick={props.onReview}><Play size={15} /> Start review</button>}</div> : <>
-              <section className="review-overview"><div className={`review-score ${detail.review.score === null ? 'review-score--missing' : `review-score--${scoreTone(detail.review.score)}`}`}><strong>{formatMetric(detail.review.score)}</strong><span>Quality score</span></div><div><span className="eyebrow">Head {detail.review.head_sha.slice(0, 8) || 'unknown'}</span><h3>{detail.review.size_line || 'Structured code review'}</h3><p>Reviewed {formatDateTime(detail.review.reviewed_at)} · {detail.review.scoring_version || 'standard scoring'}</p>{(detail.review.stale_head || (detail.review.head_sha && detail.head_sha && detail.review.head_sha !== detail.head_sha)) && <span className="provenance-badge">Review of an older head</span>}{isLegacyReview(detail.review) && <span className="provenance-badge">Legacy score</span>}</div></section>
-              {detail.review.flagged.length > 0 && <section className="flagged"><AlertTriangle size={17} /><div><strong>Review flags</strong><ul>{detail.review.flagged.map((flag, index) => <li key={`${flag}-${index}`}>{flag}</li>)}</ul></div></section>}
-              <section className="detail-section"><div className="section-heading"><h3>Summary</h3></div>{detail.review.summary ? <MarkdownContent>{detail.review.summary}</MarkdownContent> : <p className="muted">No summary was provided.</p>}</section>
-              {detail.review.dimensions.length > 0 && <QualityDimensions dimensions={detail.review.dimensions} language={props.language} />}
-              <section className="detail-section"><div className="section-heading"><h3>Review comments</h3><span>{detail.review.comments.length}</span></div>{detail.review.comments.length ? <div className="review-comments">{detail.review.comments.map((comment, index) => <ReviewCommentCard comment={comment} key={`${comment.location}-${index}`} />)}</div> : <div className="quiet-success"><CheckCircle2 size={18} />No actionable comments were generated.</div>}</section>
+            {(detail.review_status || detail.review_progress) && <div className={`review-progress ${detail.review_status === 'failed' ? 'review-progress--error' : ''}`}><RefreshCw size={16} className={detail.review_status === 'running' ? 'spin' : ''} /><div><strong>{detail.review_status || 'Review status'}</strong><p>{detail.review_progress}</p></div></div>}
+            {!detail.review?.has ? <div className="empty-state empty-state--tab"><span className="empty-state__icon"><ShieldCheck size={28} /></span><h3>No review yet</h3><p>Run a review to get a structured assessment, risk flags, and actionable comments for this head commit.</p><button className="button button--primary" onClick={props.onReview} disabled={reviewPending}><Play size={15} /> Start review</button></div> : <>
+              <section className="review-overview"><div className={`review-score review-score--${scoreTone(detail.review.score)}`}><strong>{formatMetric(detail.review.score)}</strong><span>Quality score</span></div><div><span className="eyebrow">Head {detail.review.head_sha?.slice(0, 8) || 'unknown'}</span><h3>{detail.review.size_line || 'Structured code review'}</h3><p>Reviewed {formatDateTime(detail.review.reviewed_at)} · {detail.review.scoring_version || 'standard scoring'}</p></div></section>
+              {detail.review.flagged?.length > 0 && <section className="flagged"><AlertTriangle size={17} /><div><strong>Review flags</strong><ul>{detail.review.flagged.map((flag, index) => <li key={`${flag}-${index}`}>{flag}</li>)}</ul></div></section>}
+              <section className="detail-section"><div className="section-heading"><h3>Summary</h3></div><p className="review-summary prewrapped">{detail.review.summary || 'No summary was provided.'}</p></section>
+              {detail.review.dimensions?.length > 0 && <QualityDimensions dimensions={detail.review.dimensions} language={props.language} />}
+              <section className="detail-section"><div className="section-heading"><h3>Review comments</h3><span>{detail.review.comments?.length ?? 0}</span></div>{detail.review.comments?.length ? <div className="review-comments">{detail.review.comments.map((comment, index) => <ReviewCommentCard comment={comment} key={`${comment.location}-${index}`} />)}</div> : <div className="quiet-success"><CheckCircle2 size={18} />No actionable comments were generated.</div>}</section>
             </>}
           </div>
         )}
-        {activeTab === 'conversation' && <ConversationList items={detail.sections?.conversation.data ?? detail.convo} state={detail.sections?.conversation.state} onRetry={props.onRefresh} />}
-        {activeTab === 'checks' && <ChecksPanel checks={detail.sections?.checks.data ?? detail.checks} state={detail.sections?.checks.state} onRetry={props.onRefresh} />}
-        {activeTab === 'files' && <FilesPanel detail={detail} state={detail.sections?.files.state} onRefresh={props.onRefresh} />}
+        {activeTab === 'conversation' && <section className="detail-section conversation"><div className="section-heading"><h3>Conversation</h3><span>{detail.convo?.length ?? 0} entries</span></div>{detail.convo?.length ? detail.convo.map((item, index) => <article className="conversation-item" key={`${item.time}-${item.author}-${index}`}>{item.author ? <Avatar name={item.author} size="md" className="conversation-avatar" /> : <div className="conversation-avatar" aria-hidden="true">??</div>}<div className="conversation-item__body"><div><strong>{item.author || 'Unknown author'}</strong><span className="kind-badge">{item.kind}</span><time title={item.time}>{formatRelativeTime(item.time)}</time></div><div className="markdown-text prewrapped">{item.text || 'No text content.'}</div></div></article>) : <div className="empty-state empty-state--tab"><MessageSquareText size={28} /><h3>No conversation entries</h3><p>Comments and review discussion will appear here.</p></div>}</section>}
+        {activeTab === 'checks' && <section className="detail-section"><div className="section-heading"><h3>Checks</h3><span>{detail.checks?.length ?? 0} runs</span></div>{detail.checks?.length ? <div className="checks-list">{detail.checks.map((check: CheckRun, index) => { const name = unknownText(check.name ?? check.title, `Check ${index + 1}`); const conclusion = unknownText(check.conclusion ?? check.state ?? check.status, 'Unknown'); const checkUrl = safeExternalUrl(typeof check.details_url === 'string' ? check.details_url : typeof check.url === 'string' ? check.url : undefined); return <article className="check-row" key={`${name}-${index}`}><span className={`check-row__icon check-row__icon--${conclusion.toLowerCase()}`}>{['success', 'passed', 'neutral'].includes(conclusion.toLowerCase()) ? <CheckCircle2 size={18} /> : ['failure', 'failed', 'error', 'timed_out'].includes(conclusion.toLowerCase()) ? <XCircle size={18} /> : <Clock3 size={18} />}</span><div><strong>{name}</strong><span>{unknownText(check.status)} · {conclusion}</span></div>{checkUrl && <a className="icon-button" href={checkUrl} target="_blank" rel="noreferrer" aria-label={`Open ${name} on GitHub`}><ExternalLink size={15} /></a>}</article>; })}</div> : <div className="empty-state empty-state--tab"><ListChecks size={28} /><h3>No checks reported</h3><p>This pull request does not have any check runs yet.</p></div>}</section>}
+        {activeTab === 'files' && <section className="detail-section files-section"><div className="section-heading"><h3>Changed files</h3><span>{detail.files?.length ?? 0} files</span></div>{detail.files?.length ? <><div className="files-list">{detail.files.map((file, index) => <button className={`file-row ${selectedFile === index ? 'is-active' : ''}`} key={`${file.path}-${index}`} onClick={() => setSelectedFile(selectedFile === index ? null : index)} disabled={!detail.has_diff}><FileCode2 size={15} /><span>{file.path}</span><small className="diff-add">+{file.adds}</small><small className="diff-del">−{file.dels}</small><ChevronDown size={14} /></button>)}</div>{selectedFile !== null && detail.files[selectedFile] && <DiffViewer key={`${id}:${detail.head_sha}:${selectedFile}`} pr={detail} headSha={detail.head_sha} file={detail.files[selectedFile]} fileIndex={selectedFile} />}</> : <div className="empty-state empty-state--tab"><Files size={28} /><h3>No changed files</h3><p>File information is not available for this pull request.</p></div>}{!detail.has_diff && <p className="field-help">Diff content is not available on the server.</p>}</section>}
         {activeTab === 'kimi' && <Suspense fallback={<div className="centered-state"><RefreshCw className="spin" size={22} /><p>Loading terminal…</p></div>}><KimiTerminal pr={detail} enabled={props.kimiEnabled} theme={props.theme} /></Suspense>}
       </div>
       <footer className="detail-footer"><span>Head <code>{detail.head_sha || 'unknown'}</code></span><span>Updated {formatDateTime(detail.updated_at || detail.updated)}</span></footer>

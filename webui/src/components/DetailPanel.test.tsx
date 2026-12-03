@@ -1,8 +1,7 @@
-import { render, screen } from '@testing-library/react';
+import { render } from '@testing-library/react';
 import { makeDetail } from '../test/fixtures';
 import type { DetailTab, PrDetail } from '../types';
 import { DetailPanel } from './DetailPanel';
-import { failedView } from '../state/viewState';
 
 function detailPanel(detail: PrDetail, activeTab: DetailTab = 'overview', language = 'en') {
   return <DetailPanel
@@ -37,14 +36,14 @@ describe('DetailPanel conversation avatars', () => {
 
     expect(getByText('Unknown author')).toBeInTheDocument();
     expect(container.querySelector('.conversation-item .avatar')).not.toBeInTheDocument();
-    expect(container.querySelector('.conversation-avatar')).toHaveTextContent('?');
+    expect(container.querySelector('.conversation-avatar')).toHaveTextContent('??');
   });
 });
 
 describe('DetailPanel importance overview', () => {
-  it('passes importance scoring without duplicating the quality tab', () => {
+  it('passes importance scoring and preserves the latest review section', () => {
     const base = makeDetail();
-    const { container, getByText, queryByText } = renderDetail(makeDetail({
+    const { container, getByText } = renderDetail(makeDetail({
       importance: {
         score: 8.25,
         method: 'rules',
@@ -56,8 +55,8 @@ describe('DetailPanel importance overview', () => {
     }));
 
     expect(container.querySelector('.score-value')).toHaveTextContent('8.3/10');
-    expect(getByText('Review priority')).toBeInTheDocument();
-    expect(queryByText('Latest review summary')).not.toBeInTheDocument();
+    expect(getByText('Latest review')).toBeInTheDocument();
+    expect(getByText('Latest review summary')).toBeInTheDocument();
   });
 });
 
@@ -75,53 +74,5 @@ describe('DetailPanel review quality', () => {
 
     expect(getByText('9.0')).toBeInTheDocument();
     expect(getByRole('heading', { name: '质量分项（可读性 20% · 正确性风险 40% · 测试覆盖 20% · 安全 20%）' })).toBeInTheDocument();
-  });
-});
-
-describe('DetailPanel runtime semantics', () => {
-  it('distinguishes an unscored review from a zero score', () => {
-    const base = makeDetail();
-    const { container } = renderDetail(makeDetail({ review: { ...base.review, has: true, score: null } }), 'review');
-
-    expect(container.querySelector('.review-score')).toHaveClass('review-score--missing');
-    expect(container.querySelector('.review-score')).toHaveTextContent('—');
-    expect(container.querySelector('.review-score')).not.toHaveTextContent('0.0');
-  });
-
-  it('disables duplicate reviews while one is queued or running', () => {
-    renderDetail(makeDetail({ review_status: 'running', review_progress: 'Checking' }), 'review');
-    expect(screen.getByRole('button', { name: 'Review running…' })).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Start review' })).not.toBeInTheDocument();
-  });
-
-  it('uses raw_time for conversation timestamps', () => {
-    const raw_time = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
-    const { getByText } = renderDetail(makeDetail({ convo: [{ kind: 'comment', author: 'octocat', time: '1h', raw_time, text: 'Current time' }] }), 'conversation');
-    expect(getByText('2h')).toBeInTheDocument();
-    expect(getByText('2h')).not.toHaveTextContent('1h');
-  });
-
-  it.each([
-    ['conversation', 'No conversation entries'],
-    ['checks', 'No checks reported'],
-    ['files', 'No changed files'],
-    ['review', 'No review yet'],
-  ] as const)('does not render a success empty state beside a %s error', (tab, emptyCopy) => {
-    const state = failedView('load_failed', 'load failed', false);
-    const section = { state, data: null };
-    const { getAllByText, queryByText } = renderDetail(makeDetail({
-      review_status: 'failed',
-      review_progress: 'load failed',
-      sections: {
-        conversation: section,
-        checks: section,
-        files: section,
-        importance: section,
-        review: section,
-      },
-    }), tab);
-
-    expect(getAllByText('load failed').length).toBeGreaterThan(0);
-    expect(queryByText(emptyCopy)).not.toBeInTheDocument();
   });
 });

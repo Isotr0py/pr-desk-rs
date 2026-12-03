@@ -846,6 +846,17 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
         tr(lang, "settings_auto_review_on_insert"),
     );
     ui.weak(tr(lang, "settings_auto_review_on_insert_hint"));
+    field(ui, tr(lang, "settings_agent_review_concurrency"), |ui| {
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut app.s_agent_review_conc).range(1..=4));
+            ui.weak(tr(lang, "settings_agent_concurrency_hint"));
+        });
+    });
+    ui.checkbox(
+        &mut app.s_auto_agent_rereview,
+        tr(lang, "settings_auto_agent_rereview"),
+    );
+    ui.weak(tr(lang, "settings_auto_agent_rereview_hint"));
     field(ui, tr(lang, "settings_kimi_cli_path"), |ui| {
         ui.add(
             egui::TextEdit::singleline(&mut app.s_kimi_cli_path)

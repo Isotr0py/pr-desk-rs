@@ -1,1234 +1,1039 @@
-//! PR detail overlay, tabs and virtualized diff rendering.
+//! 详情面板：头部 + 评审/会话/Checks/Files/Kimi CLI + 行虚拟化 diff 渲染。
 
 use egui::{Color32, FontId, RichText, Ui};
 use pr_desk_rs::diffview::LineKind;
+use pr_desk_rs::github::CheckState;
 use pr_desk_rs::i18n::{tr, trf};
 
 use crate::state::*;
-use crate::ui_components::{
-    self, AvatarKind, accent, badge, disclosure_header, empty_state, inline_error, loading_state,
-    metric_text, progress_bar, score_tint, score_tone, section, section_heading,
-};
-use crate::ui_detail_model::{
-    CheckRow, DIFF_PAGE_SIZE, ImportanceGroupView, diff_page, elapsed_text, importance_group_color,
-    importance_group_views, importance_score_note, importance_summary_segments,
-    localized_check_rows, quality_dimension_label, quality_dimensions_title,
-    quality_provenance_labels, quality_score_text,
-};
-use crate::{EguiApp, worker};
+use crate::{EguiApp, avatars};
 
-pub use crate::ui_components::{ci_color, kind_color, score_color, severity_color, state_color};
-pub use crate::ui_detail_model::parse_files_json;
+// ── 颜色 ──
 
-const DIFF_LINE_H: f32 = 20.0;
-const DETAIL_BREAKPOINT: f32 = 1080.0;
-
-pub fn avatar_chip(ui: &mut Ui, author: &str) {
-    ui_components::avatar(ui, author, 20.0, AvatarKind::User);
+pub fn kind_color(kind: LineKind, dark: bool) -> Color32 {
+    match (kind, dark) {
+        (LineKind::Add, true) => Color32::from_rgb(86, 211, 100),
+        (LineKind::Add, false) => Color32::from_rgb(26, 127, 55),
+        (LineKind::Del, true) => Color32::from_rgb(248, 81, 73),
+        (LineKind::Del, false) => Color32::from_rgb(209, 36, 47),
+        (LineKind::Hunk, true) => Color32::from_rgb(151, 128, 255),
+        (LineKind::Hunk, false) => Color32::from_rgb(102, 57, 186),
+        (LineKind::Meta, true) => Color32::from_rgb(160, 160, 160),
+        (LineKind::Meta, false) => Color32::from_rgb(90, 90, 90),
+        (LineKind::Ctx, true) => Color32::from_rgb(190, 190, 190),
+        (LineKind::Ctx, false) => Color32::from_rgb(80, 80, 80),
+    }
 }
 
-fn selected_row(app: &EguiApp, repo: &str, number: i64) -> Option<serde_json::Value> {
-    let a = app.app.lock_recover();
-    find_row(&a, repo, number).map(|index| a.rows[index].clone())
+pub fn ci_color(ci: &str) -> Color32 {
+    match ci {
+        "success" => Color32::from_rgb(46, 160, 67),
+        "failure" => Color32::from_rgb(209, 36, 47),
+        "pending" => Color32::from_rgb(191, 135, 0),
+        _ => Color32::GRAY,
+    }
 }
 
-fn detail_stale(app: &EguiApp, panel: &PanelData) -> bool {
-    selected_row(app, &panel.repo, panel.number)
-        .and_then(|row| row["head_sha"].as_str().map(str::to_string))
-        .is_some_and(|head| panel.is_stale_for(&head))
+pub fn score_color(s: f64, dark: bool) -> Color32 {
+    let high = pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD;
+    match (s, dark) {
+        (s, false) if s >= 9.0 => Color32::from_rgb(9, 105, 218),
+        (s, false) if s >= high => Color32::from_rgb(26, 127, 55),
+        (s, false) if s >= 7.0 => Color32::from_rgb(154, 103, 0),
+        (s, false) if s >= 6.0 => Color32::from_rgb(188, 76, 0),
+        (s, true) if s >= 9.0 => Color32::from_rgb(88, 166, 255),
+        (s, true) if s >= high => Color32::from_rgb(63, 185, 80),
+        (s, true) if s >= 7.0 => Color32::from_rgb(210, 153, 34),
+        (s, true) if s >= 6.0 => Color32::from_rgb(240, 136, 62),
+        _ => kind_color(LineKind::Del, dark),
+    }
 }
 
-fn detail_url(repo: &str, number: i64) -> String {
-    format!("https://github.com/{repo}/pull/{number}")
+pub fn state_color(state: &str, dark: bool) -> Color32 {
+    match state {
+        "merged" => Color32::from_rgb(137, 87, 229),
+        "closed" => kind_color(LineKind::Del, dark),
+        _ => kind_color(LineKind::Add, dark),
+    }
 }
 
-fn show_detail_content(app: &mut EguiApp, ui: &mut Ui) {
-    let lang = app.lang();
-    if app.panel.is_none() {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            if ui
-                .small_button("✕")
-                .on_hover_text(tr(&lang, "detail_close"))
-                .clicked()
-            {
-                app.close_pr_panel();
-            }
-        });
-        section(ui, |ui| {
-            if app.panel_loading {
-                loading_state(ui, tr(&lang, "detail_loading"));
+pub fn severity_color(sev: &str, dark: bool) -> Color32 {
+    match sev {
+        "critical" | "high" => kind_color(LineKind::Del, dark),
+        "medium" => Color32::from_rgb(191, 135, 0),
+        _ => kind_color(LineKind::Ctx, dark),
+    }
+}
+
+// ── Checks / Files 的 JSON 解析（Msg::Panel / PanelLive / NotifDetail 共用）──
+
+pub fn parse_checks_json(json: &str) -> Vec<(String, CheckState)> {
+    serde_json::from_str::<Vec<serde_json::Value>>(json)
+        .unwrap_or_default()
+        .iter()
+        .map(|check| {
+            let conclusion = check["conclusion"].as_str();
+            // 新数据已是规范三态；旧缓存只有 conclusion，按已完成检查解析。
+            let status = check["status"].as_str().or_else(|| {
+                conclusion
+                    .filter(|conclusion| !conclusion.is_empty())
+                    .map(|_| "completed")
+            });
+            (
+                check["name"].as_str().unwrap_or("").to_string(),
+                CheckState::from_check_run(status, conclusion),
+            )
+        })
+        .collect()
+}
+
+pub fn parse_files_json(json: &str) -> Vec<(String, i64, i64)> {
+    serde_json::from_str::<Vec<serde_json::Value>>(json)
+        .unwrap_or_default()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap_or("").to_string(),
+                f["adds"].as_i64().unwrap_or(0),
+                f["dels"].as_i64().unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+// ── diff 视图（行虚拟化）──
+
+const DIFF_LINE_H: f32 = 17.0;
+
+/// 行背景色（GitHub 风格整行底色；深浅主题各一套，深色用半透明叠加）。
+fn kind_bg(kind: LineKind, dark: bool) -> Option<Color32> {
+    match (kind, dark) {
+        (LineKind::Add, false) => Some(Color32::from_rgb(0xda, 0xfb, 0xe1)),
+        (LineKind::Del, false) => Some(Color32::from_rgb(0xff, 0xeb, 0xe9)),
+        (LineKind::Hunk, false) => Some(Color32::from_rgb(0xdd, 0xf4, 0xff)),
+        (LineKind::Add, true) => Some(Color32::from_rgba_unmultiplied(46, 160, 67, 40)),
+        (LineKind::Del, true) => Some(Color32::from_rgba_unmultiplied(248, 81, 73, 40)),
+        (LineKind::Hunk, true) => Some(Color32::from_rgba_unmultiplied(56, 139, 253, 32)),
+        _ => None,
+    }
+}
+
+pub(crate) fn disclosure_header(ui: &mut Ui, text: RichText, expanded: bool) -> egui::Response {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (rect, icon_resp) =
+                ui.allocate_exact_size(egui::vec2(12.0, 24.0), egui::Sense::click());
+            let c = rect.center();
+            let stroke = egui::Stroke::new(1.5, ui.visuals().weak_text_color());
+            let points = if expanded {
+                [
+                    c + egui::vec2(-3.0, -1.5),
+                    c + egui::vec2(0.0, 1.5),
+                    c + egui::vec2(3.0, -1.5),
+                ]
             } else {
-                empty_state(
-                    ui,
-                    tr(&lang, "detail_load_failed"),
-                    tr(&lang, "select_pr_hint"),
-                );
-                if !app.panel_error.is_empty() {
-                    inline_error(ui, &app.panel_error.clone());
-                }
-                if ui.button(tr(&lang, "retry")).clicked() {
-                    app.refresh_detail();
-                }
-            }
+                [
+                    c + egui::vec2(-1.5, -3.0),
+                    c + egui::vec2(1.5, 0.0),
+                    c + egui::vec2(-1.5, 3.0),
+                ]
+            };
+            ui.painter().line_segment([points[0], points[1]], stroke);
+            ui.painter().line_segment([points[1], points[2]], stroke);
+            let text_resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+            icon_resp.union(text_resp)
+        })
+        .inner;
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// diff 文件列表渲染：折叠头 + 展开文件的行虚拟化绘制（只画可见行，大 diff 不卡）。
+/// 长行不自动换行：内容宽度按最长行估算，横向滚动与纵向滚动解耦。
+pub fn diff_view(ui: &mut Ui, files: &mut [DiffFileData], lang: &str, id_prefix: &str) {
+    if files.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.weak(tr(lang, "diff_empty_title"));
+            ui.weak(tr(lang, "diff_empty_hint"));
         });
         return;
     }
-
-    let panel = app.panel.clone().unwrap();
-    let stale = detail_stale(app, &panel);
-    detail_header(app, ui, &panel, stale, &lang);
-    detail_properties(app, ui, &panel, &lang);
-    detail_tabs(app, ui, &panel, &lang);
-    if !app.panel_error.is_empty() {
-        inline_error(ui, &app.panel_error.clone());
-    }
-    let sid = format!(
-        "detail-scroll-{}#{}-{}",
-        panel.repo, panel.number, app.panel_tab
-    );
-    if app.panel_tab == 5 {
-        detail_tab_body(app, ui, &panel, &lang);
-    } else {
-        egui::ScrollArea::vertical()
-            .id_salt(sid)
-            .auto_shrink([false, false])
+    let dark = ui.visuals().dark_mode;
+    let mono = FontId::monospace(12.0);
+    // 等宽字体单字符宽（'8' 在等宽字体里与其它 ASCII 同宽；CJK 按 2 倍估）
+    let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '8'));
+    for (fi, f) in files.iter_mut().enumerate() {
+        let adds = f
+            .lines
+            .iter()
+            .filter(|(k, _, _)| *k == LineKind::Add)
+            .count();
+        let dels = f
+            .lines
+            .iter()
+            .filter(|(k, _, _)| *k == LineKind::Del)
+            .count();
+        let header = format!("{}  (+{adds}/-{dels})", f.path);
+        let resp = disclosure_header(ui, RichText::new(header).monospace().strong(), f.expanded);
+        if resp.clicked() {
+            f.expanded = !f.expanded;
+        }
+        if !f.expanded {
+            continue;
+        }
+        let n = f.lines.len();
+        // 最长行的显示宽度（ASCII 计 1、其余计 2）→ 横向滚动内容宽
+        let max_disp = f
+            .lines
+            .iter()
+            .map(|(_, t, _)| {
+                t.chars()
+                    .map(|c| if c.is_ascii() { 1 } else { 2 })
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        let content_w = (max_disp as f32 + 8.0) * char_w + 56.0; // 56 = 行号 gutter
+        egui::ScrollArea::horizontal()
+            .id_salt(format!("{id_prefix}-diff-h-{fi}"))
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                detail_tab_body(app, ui, &panel, &lang);
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(content_w.max(ui.available_width()), n as f32 * DIFF_LINE_H),
+                    egui::Sense::hover(),
+                );
+                // 行虚拟化：只画与可见区相交的行
+                let clip = ui.clip_rect();
+                let first = ((clip.top() - rect.top()) / DIFF_LINE_H).floor().max(0.0) as usize;
+                let last =
+                    (((clip.bottom() - rect.top()) / DIFF_LINE_H).ceil() as usize + 1).min(n);
+                if first >= last {
+                    return;
+                }
+                let painter = ui.painter();
+                for (i, (kind, text, no)) in f.lines[first..last].iter().enumerate() {
+                    let y = rect.top() + (first + i) as f32 * DIFF_LINE_H;
+                    // 行背景（整行宽，含 gutter）：新增淡绿 / 删除淡红 / hunk 淡蓝
+                    if let Some(bg) = kind_bg(*kind, dark) {
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(rect.left(), y),
+                                egui::vec2(rect.width(), DIFF_LINE_H),
+                            ),
+                            0.0,
+                            bg,
+                        );
+                    }
+                    // 行号 gutter（0 = 无行号）
+                    if *no > 0 {
+                        painter.text(
+                            egui::pos2(rect.left() + 4.0, y),
+                            egui::Align2::LEFT_TOP,
+                            format!("{:>5}", no),
+                            FontId::monospace(11.0),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+                    painter.text(
+                        egui::pos2(rect.left() + 56.0, y),
+                        egui::Align2::LEFT_TOP,
+                        text,
+                        mono.clone(),
+                        kind_color(*kind, dark),
+                    );
+                }
             });
     }
-    detail_footer(app, ui, &panel, &lang);
 }
+
+// ── 详情面板 ──
 
 pub fn detail_panel(app: &mut EguiApp, ui: &mut Ui) {
-    if !app.detail_is_open() {
+    let (selected, panel_open) = {
+        let a = app.app.lock_recover();
+        (a.selected.clone(), app.panel.is_some())
+    };
+    if selected.is_none() || !panel_open {
         return;
     }
-    let narrow = ui.available_width() <= DETAIL_BREAKPOINT;
-    if narrow || app.detail_focused {
-        egui::CentralPanel::default().show(ui, |ui| {
-            show_detail_content(app, ui);
+    egui::Panel::right("detail")
+        .resizable(true)
+        .default_size(app.panel_width_cur)
+        .size_range(300.0..=600.0)
+        .show(ui, |ui| {
+            // 面板宽度记忆（退出时写回 config.toml）
+            app.panel_width_cur = ui.clip_rect().width();
+            // 滚动状态按 PR 隔离：跨 PR 复用会把上一个面板的滚动偏移带过来（内容错位）
+            let sid = app
+                .panel
+                .as_ref()
+                .map(|p| format!("detail-scroll-{}#{}", p.repo, p.number))
+                .unwrap_or_default();
+            if app.panel_tab == 5 {
+                detail_body(app, ui);
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt(sid)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        detail_body(app, ui);
+                    });
+            }
         });
-        return;
-    }
+}
 
-    let root = ui.max_rect();
-    let width = (root.width() * 0.82).clamp(320.0, 1040.0);
-    let backdrop = ui.interact(
-        root,
-        egui::Id::unique("detail-backdrop"),
-        egui::Sense::click(),
+fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
+    let lang = app.lang();
+    let Some(p) = app.panel.as_ref() else { return };
+    let (repo, number) = (p.repo.clone(), p.number);
+    let (title, author, state, ci, updated, priority, pinned, on_board) = (
+        p.title.clone(),
+        p.author.clone(),
+        p.state.clone(),
+        p.ci.clone(),
+        p.updated.clone(),
+        p.priority,
+        p.pinned,
+        p.on_board,
     );
-    ui.painter()
-        .rect_filled(root, 0.0, Color32::from_rgba_unmultiplied(3, 6, 12, 110));
-    if backdrop.clicked() {
-        app.close_pr_panel();
-        return;
-    }
-    egui::Area::new(egui::Id::unique("pr-detail-overlay"))
-        .order(egui::Order::Middle)
-        .fixed_pos(egui::pos2(root.right() - width, root.top()))
-        .default_size(egui::vec2(width, root.height()))
-        .show(ui.ctx(), |ui| {
-            ui.set_min_size(egui::vec2(width, root.height()));
-            ui.set_max_size(egui::vec2(width, root.height()));
-            egui::Frame::new()
-                .fill(ui.visuals().panel_fill)
-                .stroke(ui.visuals().window_stroke)
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    show_detail_content(app, ui);
-                });
-        });
-}
+    let review_status = p.review_status.clone();
+    let review_progress = p.review_progress.clone();
+    let review = p.review.clone();
+    let convo = p.convo.clone();
+    let checks = parse_checks_json(&p.checks_json);
+    let files = parse_files_json(&p.files_json);
 
-fn detail_header(app: &mut EguiApp, ui: &mut Ui, panel: &PanelData, stale: bool, lang: &str) {
-    let repo = panel.repo.clone();
-    let number = panel.number;
-    ui.horizontal_wrapped(|ui| {
-        ui.colored_label(accent(ui.visuals().dark_mode), "↗");
-        ui_components::avatar(
-            ui,
-            repo.split('/').next().unwrap_or(""),
-            20.0,
-            AvatarKind::Org,
-        );
-        ui.strong(&repo);
-        ui.weak(format!("#{number}"));
-        let state_label = match panel.state.as_str() {
-            "merged" => tr(lang, "state_merged"),
-            "closed" => tr(lang, "state_closed"),
-            _ => tr(lang, "state_open"),
-        };
-        badge(
-            ui,
-            state_label,
-            state_color(&panel.state, ui.visuals().dark_mode),
-        );
-        if stale {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.colored_label(Color32::YELLOW, tr(lang, "updating"));
-            });
+    // ── 头部：✕ 单独一行钉右上；标题独占一行按面板宽度换行 ──
+    //（ horizontal 里混排 wrap Label 会把 galley 高度算炸——实测面板全空，勿合并）
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+        if ui.small_button("✕").clicked() {
+            app.app.lock_recover().selected = None;
+            app.panel = None;
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("✕")
-                .on_hover_text(tr(lang, "detail_close"))
-                .clicked()
-            {
-                app.close_pr_panel();
-            }
-            let viewport_wide = ui.ctx().input(|input| {
-                input
-                    .viewport()
-                    .inner_rect
-                    .is_some_and(|rect| rect.width() > DETAIL_BREAKPOINT)
-            });
-            if viewport_wide {
-                let label = if app.detail_focused { "⇙" } else { "⇗" };
-                let tooltip = if app.detail_focused {
-                    tr(lang, "detail_restore")
-                } else {
-                    tr(lang, "detail_expand")
-                };
-                if ui.small_button(label).on_hover_text(tooltip).clicked() {
-                    app.detail_focused = !app.detail_focused;
-                }
-            }
-            let refreshing = app.panel_loading;
-            if ui
-                .add_enabled(!refreshing, egui::Button::new("⟳").small())
-                .on_hover_text(tr(lang, "detail_refresh"))
-                .clicked()
-            {
-                app.refresh_detail();
-            }
-        });
     });
-    ui.add_space(6.0);
-    ui.add(egui::Label::new(RichText::new(&panel.title).size(19.0).strong()).wrap());
+    ui.add(egui::Label::new(RichText::new(&title).size(15.0).strong()).wrap());
     ui.horizontal_wrapped(|ui| {
-        avatar_chip(ui, &panel.author);
-        if panel.author.is_empty() {
-            ui.weak(tr(lang, "unknown_author"));
-        } else {
-            ui.weak(&panel.author);
-        }
-        let raw_updated = selected_row(app, &repo, number)
-            .and_then(|row| row["updated_at"].as_str().map(str::to_string))
-            .unwrap_or_default();
-        let updated = if raw_updated.is_empty() {
-            panel.updated.clone()
-        } else {
-            rel_time(&raw_updated)
-        };
-        ui.weak(format!(
-            "{} {}",
-            tr(lang, "updated_prefix"),
-            if updated.is_empty() {
-                "—".into()
-            } else {
-                updated
-            }
-        ));
-        let short_head = panel.head_sha.chars().take(8).collect::<String>();
-        ui.monospace(format!(
-            "@{}",
-            if short_head.is_empty() {
-                "unknown".into()
-            } else {
-                short_head
-            }
-        ));
-    });
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        let status = panel.review_status.as_str();
-        let pending = matches!(status, "queued" | "running");
-        let review_label = if status == "queued" {
-            tr(lang, "review_status_queued")
-        } else if status == "running" {
-            tr(lang, "review_running")
-        } else if panel.review.has {
-            tr(lang, "review_again")
-        } else {
-            tr(lang, "btn_review_start")
-        };
-        if ui
-            .add_enabled(!pending, egui::Button::new(review_label))
-            .clicked()
-        {
-            app.start_standard_review();
-        }
-        if ui.button(tr(lang, "open_github")).clicked() {
-            worker::open_pr_url(&app.app, &repo, &number);
-        }
-        if ui.button(tr(lang, "copy_url")).clicked() {
-            let _ = app.cmd_tx.send(Cmd::CopyLinks(detail_url(&repo, number)));
-        }
-        if ui
-            .button("⧉")
-            .on_hover_text(tr(lang, "review_copy_tip"))
-            .clicked()
-        {
-            let _ = app.cmd_tx.send(Cmd::CopyReview);
-        }
-        let pending_patch = app.detail_pending;
-        if ui
-            .add_enabled(
-                !pending_patch,
-                egui::Button::new(if panel.pinned {
-                    tr(lang, "detail_pinned")
-                } else {
-                    tr(lang, "detail_pin")
-                }),
+        // 作者头像（磁盘缓存；miss → 字母降级）
+        // horizontal_wrapped：长 repo/作者名行内换行而非溢出（溢出会撑大
+        // 内容 ui 的 max_rect，毒化后续所有内容的换行宽度）
+        avatar_chip(ui, &author);
+        ui.label(&repo);
+        // #编号：可点超链接（浏览器打开 PR；行 url 缺失时兜底拼接）
+        let link = ui.add(
+            egui::Label::new(
+                RichText::new(format!("#{number}"))
+                    .color(ui.visuals().hyperlink_color)
+                    .underline(),
             )
+            .sense(egui::Sense::click()),
+        );
+        if link.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        link.clone().on_hover_text(tr(&lang, "inbox_open_browser"));
+        if link.clicked() {
+            crate::worker::open_pr_url(&app.app, &repo, &number);
+        }
+        if !author.is_empty() {
+            ui.weak(format!("· {author}"));
+        }
+        if !updated.is_empty() {
+            ui.weak(updated);
+        }
+    });
+    ui.horizontal(|ui| {
+        // 状态徽章
+        let state_label = match state.as_str() {
+            "merged" => tr(&lang, "state_merged"),
+            "closed" => tr(&lang, "state_closed"),
+            _ => tr(&lang, "state_open"),
+        };
+        ui.colored_label(state_color(&state, ui.visuals().dark_mode), state_label);
+        if !ci.is_empty() {
+            let ci_label = match ci.as_str() {
+                "success" => tr(&lang, "ci_success"),
+                "failure" => tr(&lang, "ci_failure"),
+                "pending" => tr(&lang, "ci_pending"),
+                other => other,
+            };
+            ui.colored_label(ci_color(&ci), ci_label);
+        }
+        ui.hyperlink_to(
+            "GitHub ↗",
+            format!("https://github.com/{repo}/pull/{number}"),
+        );
+    });
+    // 操作行：置顶 / 看板 / 优先级 / AI 评审 / 复制评审
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(if pinned {
+                tr(&lang, "detail_pinned")
+            } else {
+                tr(&lang, "detail_pin")
+            })
             .clicked()
         {
-            worker::toggle_field(&app.app, &repo, number, "pinned");
-            app.detail_pending = true;
-            if let Some(panel) = app.panel.as_mut() {
-                panel.pinned = !panel.pinned;
+            crate::worker::toggle_field(&app.app, &repo, number, "pinned");
+            if let Some(p) = app.panel.as_mut() {
+                p.pinned = !pinned;
             }
         }
         if ui
-            .add_enabled(
-                !pending_patch,
-                egui::Button::new(if panel.on_board {
-                    tr(lang, "ctx_remove_board")
-                } else {
-                    tr(lang, "detail_add_board")
-                }),
-            )
+            .button(if on_board {
+                tr(&lang, "ctx_remove_board")
+            } else {
+                tr(&lang, "detail_add_board")
+            })
             .clicked()
         {
-            worker::toggle_field(&app.app, &repo, number, "on_board");
-            app.detail_pending = true;
-            if let Some(panel) = app.panel.as_mut() {
-                panel.on_board = !panel.on_board;
+            crate::worker::toggle_field(&app.app, &repo, number, "on_board");
+            if let Some(p) = app.panel.as_mut() {
+                p.on_board = !on_board;
             }
         }
-    });
-    ui.add_space(8.0);
-}
-
-fn detail_properties(app: &mut EguiApp, ui: &mut Ui, panel: &PanelData, lang: &str) {
-    let status = selected_row(app, &panel.repo, panel.number)
-        .and_then(|row| row["status"].as_str().map(str::to_string))
-        .unwrap_or_else(|| "pending".into());
-    ui.horizontal_wrapped(|ui| {
-        ui.weak(tr(lang, "detail_status"));
-        egui::ComboBox::from_id_salt("panel-status")
-            .selected_text(tr(
-                lang,
-                match status.as_str() {
-                    "reviewed" => "status_reviewed",
-                    "rejected" => "status_rejected",
-                    _ => "status_pending",
-                },
-            ))
-            .show_ui(ui, |ui| {
-                for (value, key) in [
-                    ("pending", "status_pending"),
-                    ("reviewed", "status_reviewed"),
-                    ("rejected", "status_rejected"),
-                ] {
-                    if ui
-                        .selectable_label(status == value, tr(lang, key))
-                        .clicked()
-                    {
-                        worker::local_update(&app.app, &panel.repo, panel.number, "status", value);
-                        app.detail_pending = true;
-                    }
-                }
-            });
-        ui.weak(tr(lang, "detail_priority"));
+        // 优先级：内部存储 1/2/3，显示层 1→P0（最紧急）2→P1 3→P2；0=未设
+        let cur = crate::ui_list::priority_badge(priority.into()).0;
         egui::ComboBox::from_id_salt("panel-prio")
-            .selected_text(if panel.priority == 0 {
-                tr(lang, "priority_unset").to_string()
+            .selected_text(if cur.is_empty() {
+                "—".to_string()
             } else {
-                crate::ui_list_model::priority_label(panel.priority as i64, lang)
+                cur.to_string()
             })
             .show_ui(ui, |ui| {
-                for (value, key) in [
-                    (1, "ctx_priority_high"),
+                for (v, key) in [
+                    (1i64, "ctx_priority_high"),
                     (2, "ctx_priority_medium"),
                     (3, "ctx_priority_low"),
                     (0, "ctx_priority_clear"),
                 ] {
                     if ui
-                        .selectable_label(panel.priority as i64 == value, tr(lang, key))
+                        .selectable_label(priority as i64 == v, tr(&lang, key))
                         .clicked()
                     {
-                        worker::local_update(
-                            &app.app,
-                            &panel.repo,
-                            panel.number,
-                            "priority",
-                            value,
-                        );
-                        app.detail_pending = true;
-                        if let Some(panel) = app.panel.as_mut() {
-                            panel.priority = value as i32;
+                        crate::worker::local_update(&app.app, &repo, number, "priority", v);
+                        if let Some(p) = app.panel.as_mut() {
+                            p.priority = v as i32;
                         }
                     }
                 }
             });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let ci = if panel.ci.is_empty() {
-                tr(lang, "no_ci")
-            } else {
-                &panel.ci
-            };
-            ui.colored_label(ci_color(&panel.ci), ci);
-            if app.detail_pending {
-                ui.spinner();
-            }
-        });
+        let review_btn = match review_status.as_str() {
+            "running" => tr(&lang, "review_running"),
+            "failed" => tr(&lang, "review_retry"),
+            _ => tr(&lang, "btn_review_start"),
+        };
+        if ui
+            .add_enabled(review_status != "running", egui::Button::new(review_btn))
+            .on_hover_text(tr(&lang, "review_failed_hint"))
+            .clicked()
+        {
+            let _ = app.cmd_tx.send(Cmd::RunReview {
+                repo: repo.clone(),
+                number,
+            });
+        }
+        if ui
+            .button(RichText::new("⧉").size(12.0))
+            .on_hover_text(tr(&lang, "review_copy_tip"))
+            .clicked()
+        {
+            let _ = app.cmd_tx.send(Cmd::CopyReview);
+        }
     });
+    if review_status == "running" && !review_progress.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new());
+            ui.weak(&review_progress);
+        });
+    }
     ui.separator();
-}
 
-fn detail_tabs(app: &mut EguiApp, ui: &mut Ui, panel: &PanelData, lang: &str) {
-    let checks = localized_check_rows(&panel.checks_json, lang);
-    let files = panel_files(panel, &app.diff_files);
+    // ── tab 条 ──
     let tabs = [
-        (tr(lang, "tab_overview").to_string(), None),
-        (
-            tr(lang, "tab_review").to_string(),
-            Some(panel.review.comments.len()),
-        ),
-        (
-            tr(lang, "tab_conversation").to_string(),
-            Some(panel.convo.len()),
-        ),
-        (tr(lang, "tab_checks").to_string(), Some(checks.len())),
-        (tr(lang, "tab_files").to_string(), Some(files.len())),
-        (tr(lang, "tab_kimi").to_string(), None),
+        tr(&lang, "tab_importance"),
+        tr(&lang, "tab_quality"),
+        tr(&lang, "tab_conversation"),
+        tr(&lang, "tab_checks"),
+        // Files 与 Diff 合并：文件清单（路径+增删计数）可折叠展开看行内容
+        tr(&lang, "tab_files"),
+        tr(&lang, "tab_kimi_session"),
     ];
-    egui::ScrollArea::horizontal()
-        .id_salt("detail-tabs")
-        .max_height(36.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (index, (label, count)) in tabs.into_iter().enumerate() {
-                    let label = match count.filter(|count| *count > 0) {
-                        Some(count) => format!("{label}  {count}"),
-                        None => label,
-                    };
-                    if ui.selectable_label(app.panel_tab == index, label).clicked()
-                        && app.panel_tab != index
-                    {
-                        app.panel_tab = index;
-                        app.panel_tab_changed(index, ui.ctx());
-                    }
-                }
-            });
-        });
-    ui.separator();
-}
-
-fn detail_tab_body(app: &mut EguiApp, ui: &mut Ui, panel: &PanelData, lang: &str) {
-    match app.panel_tab {
-        0 => overview_tab(app, ui, panel, lang),
-        1 => quality_tab(app, ui, &panel.review, lang),
-        2 => convo_tab(app, ui, &panel.convo, lang),
-        3 => {
-            let checks = localized_check_rows(&panel.checks_json, lang);
-            checks_tab(ui, &checks, lang);
-        }
-        4 => files_browser(app, ui, panel, lang),
-        5 => kimi_session_tab(app, ui, lang),
-        _ => overview_tab(app, ui, panel, lang),
-    }
-}
-
-fn detail_footer(app: &EguiApp, ui: &mut Ui, panel: &PanelData, lang: &str) {
-    ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.weak(format!("{} ", tr(lang, "head_prefix")));
-        ui.monospace(if panel.head_sha.is_empty() {
-            "unknown"
-        } else {
-            &panel.head_sha
-        });
-        let raw_updated = selected_row(app, &panel.repo, panel.number)
-            .and_then(|row| row["updated_at"].as_str().map(str::to_string))
-            .unwrap_or_else(|| panel.updated.clone());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(format!(
-                "{} {}",
-                tr(lang, "updated_prefix"),
-                if raw_updated.is_empty() {
-                    "—".into()
-                } else {
-                    raw_updated
-                }
-            ));
-        });
-    });
-}
-
-fn overview_tab(app: &mut EguiApp, ui: &mut Ui, panel: &PanelData, lang: &str) {
-    importance_section(ui, &panel.importance, lang);
-    ui.add_space(10.0);
-    if panel.review.has {
-        section(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(tr(lang, "latest_review"));
-                if ui.button(tr(lang, "open_review")).clicked() {
-                    app.panel_tab = 1;
-                    app.panel_tab_changed(1, ui.ctx());
-                }
-            });
-            let summary = if panel.review.summary.is_empty() {
-                tr(lang, "review_completed_no_summary")
-            } else {
-                &panel.review.summary
-            };
-            ui.add(egui::Label::new(summary).wrap());
-        });
-    }
-}
-
-fn importance_section(ui: &mut Ui, importance: &ImportanceProps, lang: &str) {
-    let score = importance
-        .score
-        .filter(|score| score.is_finite())
-        .map(|score| score as f64);
-    let tone = score_tone(score);
-    section(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let color = score_tint(tone, ui.visuals().dark_mode);
-            ui.label(
-                RichText::new(metric_text(score))
-                    .size(26.0)
-                    .strong()
-                    .color(color),
-            );
-            ui.weak("/10");
-            ui.vertical(|ui| {
-                ui.weak(tr(lang, "importance_title"));
-                let headline = match score {
-                    None => tr(lang, "importance_pending"),
-                    Some(score) if score >= 8.0 => tr(lang, "importance_headline_high"),
-                    Some(score) if score >= 5.0 => tr(lang, "importance_headline_medium"),
-                    Some(_) => tr(lang, "importance_headline_low"),
-                };
-                ui.strong(headline);
-            });
-        });
-        ui.weak(tr(lang, "importance_subtitle"));
-        let method = if importance.method.starts_with("llm:") {
-            tr(lang, "importance_method_llm").to_string()
-        } else if importance.method.starts_with("llm_failed") {
-            tr(lang, "importance_method_failed").to_string()
-        } else if importance.method.is_empty() {
-            tr(lang, "importance_method_rules").to_string()
-        } else {
-            importance.method.clone()
-        };
-        let version = if importance.version.is_empty() {
-            tr(lang, "method_current")
-        } else {
-            &importance.version
-        };
-        ui.weak(format!("{method} · {version}"));
-    });
-    ui.add_space(10.0);
-    let groups = importance_group_views(importance, lang);
-    section(ui, |ui| {
-        section_heading(
-            ui,
-            tr(lang, "importance_why"),
-            Some(trf(
-                lang,
-                "importance_factor_count",
-                &[&importance.factors.len().to_string()],
-            )),
-        );
-        if groups.is_empty() {
-            ui.weak(tr(lang, "importance_no_factors"));
-            return;
-        }
-        importance_summary(ui, &groups, score, lang);
-        for group in &groups {
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&group.label);
-                ui.weak(format!(
-                    "{:+.1}/{:.1}",
-                    group.points as f32 / 10.0,
-                    group.max_points as f32 / 10.0
-                ));
-            });
-            progress_bar(
-                ui,
-                group.fraction,
-                importance_group_color(&group.group, ui.visuals().dark_mode),
-                5.0,
-            );
-            for factor in &group.factors {
-                let evidence = if factor.evidence.is_empty() {
-                    &factor.rule_evidence
-                } else {
-                    &factor.evidence
-                };
-                if !evidence.is_empty() {
-                    ui.weak(evidence);
-                }
-                if !factor.rule_evidence.is_empty()
-                    && factor.rule_evidence.as_str() != evidence.as_str()
-                {
-                    ui.small(&factor.rule_evidence);
-                }
+        for (i, t) in tabs.iter().enumerate() {
+            if ui.selectable_label(app.panel_tab == i, *t).clicked() && app.panel_tab != i {
+                app.panel_tab = i;
+                app.panel_tab_changed(i, ui.ctx());
             }
         }
-        let raw_points = groups.iter().map(|group| group.points).sum::<i32>();
-        if let Some(note) = importance_score_note(raw_points, lang) {
-            ui.weak(note);
-        }
     });
+    ui.separator();
+
+    match app.panel_tab {
+        0 => importance_tab(app, ui, &lang),
+        1 => quality_tab(app, ui, &review, &lang),
+        2 => convo_tab(app, ui, &convo, &lang),
+        3 => checks_tab(ui, &checks, &lang),
+        // 合并的 Files changed：有解析后 diff 用折叠 diff 视图；
+        // 没有（缓存缺失且实时 files 已到）退回纯文件清单
+        4 => {
+            if !app.diff_files.is_empty() {
+                diff_view(ui, &mut app.diff_files, &lang, "detail");
+            } else {
+                files_tab(ui, &files, &lang);
+            }
+        }
+        5 => kimi_session_tab(app, ui, &lang),
+        _ => importance_tab(app, ui, &lang),
+    }
 }
 
-fn importance_summary(ui: &mut Ui, groups: &[ImportanceGroupView], score: Option<f64>, lang: &str) {
+/// 作者头像小圆片：缓存命中画纹理，否则字母降级。
+pub fn avatar_chip(ui: &mut Ui, author: &str) {
+    let size = egui::vec2(20.0, 20.0);
+    if author.is_empty() {
+        return;
+    }
+    if let Some(tex) = avatars::get_avatar(ui.ctx(), author) {
+        ui.add(egui::Image::from_texture(&tex).fit_to_exact_size(size));
+    } else {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), 10.0, Color32::from_rgb(90, 90, 120));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            avatar_initial(author),
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+    }
+}
+
+const IMPORTANCE_GROUPS: &[&str] = &[
+    "how_bad",
+    "release",
+    "who_it_hits",
+    "evidence",
+    "community",
+    "pr_signals",
+    "penalty",
+];
+
+fn importance_group_color(group: &str, dark: bool) -> Color32 {
+    match (group, dark) {
+        ("how_bad", true) => Color32::from_rgb(248, 81, 73),
+        ("how_bad", false) => Color32::from_rgb(207, 34, 46),
+        ("release", true) => Color32::from_rgb(210, 153, 34),
+        ("release", false) => Color32::from_rgb(154, 103, 0),
+        ("who_it_hits", true) => Color32::from_rgb(88, 166, 255),
+        ("who_it_hits", false) => Color32::from_rgb(9, 105, 218),
+        ("evidence", true) => Color32::from_rgb(126, 200, 80),
+        ("evidence", false) => Color32::from_rgb(63, 140, 40),
+        ("community", true) => Color32::from_rgb(219, 131, 209),
+        ("community", false) => Color32::from_rgb(163, 63, 163),
+        ("pr_signals", true) => Color32::from_rgb(57, 197, 215),
+        ("pr_signals", false) => Color32::from_rgb(9, 130, 150),
+        _ if dark => Color32::from_gray(120),
+        _ => Color32::from_gray(150),
+    }
+}
+
+fn importance_rule_evidence_tooltip(ui: &mut Ui, importance: &ImportanceProps, group: &str) {
+    ui.set_max_width(420.0);
+    for factor in importance
+        .factors
+        .iter()
+        .filter(|factor| factor.group == group)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(&factor.rule_evidence);
+            ui.weak(format!("{:+.1}", factor.points as f32 / 10.0));
+        });
+    }
+}
+
+struct ImportanceGroupView {
+    group: &'static str,
+    label: String,
+    points: i32,
+    max_points: u32,
+    fraction: f32,
+}
+
+fn importance_group_label(group: &str, lang: &str) -> String {
+    let key = match group {
+        "how_bad" => "importance_group_how_bad",
+        "release" => "importance_group_release",
+        "who_it_hits" => "importance_group_who_it_hits",
+        "evidence" => "importance_group_evidence",
+        "community" => "importance_group_community",
+        "pr_signals" => "importance_group_pr_signals",
+        "penalty" => "importance_group_penalty",
+        _ => "importance_factor_unknown",
+    };
+    tr(lang, key).to_string()
+}
+
+fn importance_group_views(importance: &ImportanceProps, lang: &str) -> Vec<ImportanceGroupView> {
+    IMPORTANCE_GROUPS
+        .iter()
+        .map(|group| {
+            let label = importance
+                .factors
+                .iter()
+                .find(|factor| factor.group == *group && !factor.label_key.is_empty())
+                .map(|factor| tr(lang, &factor.label_key).to_string())
+                .unwrap_or_else(|| importance_group_label(group, lang));
+            let points = importance
+                .factors
+                .iter()
+                .filter(|factor| factor.group == *group)
+                .map(|factor| factor.points)
+                .sum::<i32>();
+            let max_points = importance
+                .factors
+                .iter()
+                .filter(|factor| factor.group == *group)
+                .map(|factor| factor.max_points)
+                .sum::<u32>();
+            let fraction = if max_points == 0 {
+                0.0
+            } else {
+                (points as f32).abs() / max_points as f32
+            }
+            .clamp(0.0, 1.0);
+            ImportanceGroupView {
+                group,
+                label,
+                points,
+                max_points,
+                fraction,
+            }
+        })
+        .collect()
+}
+
+fn importance_group_score_label(group: &ImportanceGroupView) -> String {
+    format!(
+        "{:+.1}/{:.1}",
+        group.points as f32 / 10.0,
+        group.max_points as f32 / 10.0
+    )
+}
+
+fn importance_summary_widths(groups: &[ImportanceGroupView], track_width: f32) -> (Vec<f32>, f32) {
+    let positive_points = groups.iter().map(|group| group.points.max(0)).sum::<i32>();
+    let penalty = groups
+        .iter()
+        .map(|group| (-group.points).max(0))
+        .sum::<i32>();
+    let units = positive_points.max(pr_desk_rs::importance::MAX_RAW_SCORE as i32) + penalty;
+    let widths = groups
+        .iter()
+        .map(|group| {
+            if group.points > 0 {
+                track_width * group.points as f32 / units as f32
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let penalty_width = track_width * penalty as f32 / units as f32;
+    (widths, penalty_width)
+}
+
+fn importance_score_note(raw_points: i32, lang: &str) -> Option<String> {
+    let key = if raw_points > pr_desk_rs::importance::MAX_RAW_SCORE as i32 {
+        "importance_score_capped"
+    } else if raw_points < 0 {
+        "importance_score_clamped"
+    } else {
+        return None;
+    };
+    let raw = format!("{:.1}", raw_points as f32 / 10.0);
+    Some(tr(lang, key).replacen("{0}", &raw, 1))
+}
+
+fn importance_summary_bar(
+    ui: &mut Ui,
+    importance: &ImportanceProps,
+    groups: &[ImportanceGroupView],
+    lang: &str,
+) {
+    let dark = ui.visuals().dark_mode;
     let (track, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
     ui.painter()
-        .rect_filled(track, 4.0, ui.visuals().extreme_bg_color);
-    let segments = importance_summary_segments(groups);
+        .rect_filled(track, 3.0, ui.visuals().extreme_bg_color);
+    let (group_widths, penalty_width) = importance_summary_widths(groups, track.width());
     let mut left = track.left();
-    for segment in segments {
-        let group = &groups[segment.group_index];
-        let width = track.width() * segment.fraction;
-        let rect = egui::Rect::from_min_size(
+    for (group, width) in groups.iter().zip(group_widths) {
+        if width <= 0.0 {
+            continue;
+        }
+        let segment = egui::Rect::from_min_size(
             egui::pos2(left, track.top()),
             egui::vec2(width, track.height()),
         );
-        ui.painter().rect_filled(
-            rect,
-            0.0,
-            importance_group_color(&group.group, ui.visuals().dark_mode),
-        );
+        ui.painter()
+            .rect_filled(segment, 0.0, importance_group_color(group.group, dark));
         ui.interact(
-            rect,
-            egui::Id::unique(("importance-segment", &group.group)),
+            segment,
+            egui::Id::unique(("importance-summary-group", group.group)),
             egui::Sense::hover(),
         )
-        .on_hover_text(format!(
-            "{} {:+.1}",
-            group.label,
-            group.points as f32 / 10.0
-        ));
+        .on_hover_ui_at_pointer(|ui| importance_rule_evidence_tooltip(ui, importance, group.group));
         left += width;
     }
+    if penalty_width > 0.0 {
+        let segment = egui::Rect::from_min_size(
+            egui::pos2(left, track.top()),
+            egui::vec2(penalty_width, track.height()),
+        );
+        let painter = ui.painter().with_clip_rect(segment);
+        painter.rect_filled(segment, 0.0, importance_group_color("penalty", dark));
+        let stroke = egui::Stroke::new(1.0, ui.visuals().extreme_bg_color);
+        let mut x = segment.left() - segment.height();
+        while x < segment.right() {
+            painter.line_segment(
+                [
+                    egui::pos2(x, segment.bottom()),
+                    egui::pos2(x + segment.height(), segment.top()),
+                ],
+                stroke,
+            );
+            x += 6.0;
+        }
+        ui.interact(
+            segment,
+            egui::Id::unique("importance-summary-penalty"),
+            egui::Sense::hover(),
+        )
+        .on_hover_ui_at_pointer(|ui| importance_rule_evidence_tooltip(ui, importance, "penalty"));
+    }
+    ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         for group in groups {
-            ui.colored_label(
-                importance_group_color(&group.group, ui.visuals().dark_mode),
-                "●",
+            ui.label(
+                RichText::new("●")
+                    .size(10.0)
+                    .color(importance_group_color(group.group, dark)),
             );
             ui.weak(format!(
                 "{} {:+.1}",
                 group.label,
                 group.points as f32 / 10.0
             ));
+            ui.add_space(8.0);
         }
-        if score.is_some() {
-            ui.strong(format!("= {}", metric_text(score)));
-        } else {
-            ui.weak(tr(lang, "importance_pending"));
+        if let Some(score) = importance.score {
+            ui.strong(format!("= {score:.1}"));
+        }
+        let raw_points = groups.iter().map(|group| group.points).sum::<i32>();
+        if let Some(note) = importance_score_note(raw_points, lang) {
+            ui.weak(note);
         }
     });
+    ui.add_space(4.0);
 }
 
-fn quality_tab(app: &mut EguiApp, ui: &mut Ui, review: &ReviewProps, lang: &str) {
-    let (status, progress) = app
+fn importance_section(ui: &mut Ui, importance: &ImportanceProps, lang: &str) {
+    ui.style_mut().interaction.tooltip_delay = 0.1;
+    ui.horizontal(|ui| {
+        if let Some(score) = importance.score {
+            ui.label(
+                RichText::new(format!("{score:.1}"))
+                    .size(22.0)
+                    .strong()
+                    .color(score_color(score as f64, ui.visuals().dark_mode)),
+            );
+        } else {
+            ui.label(RichText::new("—").size(22.0).strong());
+        }
+        ui.weak(format!("/10 · {}", tr(lang, "importance_title")));
+    });
+    ui.weak(format!(
+        "{} · {}",
+        tr(lang, "importance_subtitle"),
+        tr(lang, "importance_factor_count").replacen(
+            "{0}",
+            &importance.factors.len().to_string(),
+            1
+        )
+    ));
+    let Some(_) = importance.score else {
+        ui.weak(tr(lang, "importance_pending"));
+        return;
+    };
+    let groups = importance_group_views(importance, lang);
+    importance_summary_bar(ui, importance, &groups, lang);
+    for group in &groups {
+        let factors: Vec<&ImportanceFactorProps> = importance
+            .factors
+            .iter()
+            .filter(|factor| factor.group == group.group)
+            .collect();
+        if factors.is_empty() {
+            continue;
+        }
+        ui.add_space(6.0);
+        let row = ui.horizontal_wrapped(|ui| {
+            ui.monospace(&group.label);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(120.0, 8.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+            let mut fill = rect;
+            fill.set_width(rect.width() * group.fraction);
+            ui.painter().rect_filled(
+                fill,
+                4.0,
+                importance_group_color(group.group, ui.visuals().dark_mode),
+            );
+            ui.weak(importance_group_score_label(group));
+        });
+        ui.interact(
+            row.response.rect,
+            egui::Id::unique(("importance-group", group.group)),
+            egui::Sense::hover(),
+        )
+        .on_hover_ui_at_pointer(|ui| importance_rule_evidence_tooltip(ui, importance, group.group));
+        for factor in factors {
+            ui.weak(&factor.evidence);
+        }
+    }
+    let method = if importance.method.starts_with("llm:") {
+        tr(lang, "importance_method_llm").to_string()
+    } else if importance.method.starts_with("llm_failed") {
+        tr(lang, "importance_method_failed").to_string()
+    } else {
+        tr(lang, "importance_method_rules").to_string()
+    };
+    ui.weak(format!("{method} · scoring {}", importance.version));
+}
+
+fn importance_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
+    let importance = app
         .panel
         .as_ref()
-        .map(|panel| (panel.review_status.clone(), panel.review_progress.clone()))
+        .map(|panel| panel.importance.clone())
         .unwrap_or_default();
-    if !status.is_empty() || !progress.is_empty() {
-        let error = status == "failed";
-        let color = if error {
-            kind_color(LineKind::Del, ui.visuals().dark_mode)
-        } else {
-            Color32::from_rgb(56, 139, 253)
-        };
-        section(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if matches!(status.as_str(), "queued" | "running") {
-                    ui.spinner();
-                }
-                let status_label = match status.as_str() {
-                    "queued" => tr(lang, "review_status_queued"),
-                    "running" => tr(lang, "review_running"),
-                    "failed" => tr(lang, "status_failed"),
-                    other => other,
-                };
-                ui.colored_label(color, status_label);
-                if !progress.is_empty() {
-                    ui.weak(&progress);
-                }
-                if status == "running" {
-                    if let Some(started) = app.review_run_started {
-                        ui.weak(elapsed_text(started.elapsed().as_secs()));
-                    }
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_secs(1));
-                }
-            });
-        });
-        ui.add_space(8.0);
-    }
-    if !review.has {
-        empty_state(
-            ui,
-            tr(lang, "review_empty_title"),
-            tr(lang, "review_empty_hint"),
-        );
-        if status != "running"
-            && status != "queued"
-            && ui.button(tr(lang, "btn_review_start")).clicked()
-        {
-            app.start_standard_review();
-        }
-        return;
-    }
-
-    section(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(quality_score_text(review.score))
-                    .size(25.0)
-                    .strong()
-                    .color(score_tint(
-                        score_tone(review.score.map(|score| score as f64)),
-                        ui.visuals().dark_mode,
-                    )),
-            );
-            ui.vertical(|ui| {
-                ui.weak(tr(lang, "review_score_label"));
-                ui.strong(if review.size_line.is_empty() {
-                    tr(lang, "structured_review")
-                } else {
-                    &review.size_line
-                });
-                let reviewed = if review.reviewed_at.is_empty() {
-                    tr(lang, "not_recorded")
-                } else {
-                    &review.reviewed_at
-                };
-                let version = if review.scoring_version.is_empty() {
-                    tr(lang, "standard_scoring")
-                } else {
-                    &review.scoring_version
-                };
-                ui.weak(format!("{} · {}", reviewed, version));
-            });
-        });
-        let current_head = app
-            .panel
-            .as_ref()
-            .map(|panel| panel.head_sha.as_str())
-            .unwrap_or("");
-        let provenance = quality_provenance_labels(
-            &review.scoring_version,
-            &review.head_sha,
-            current_head,
-            lang,
-        );
-        if !provenance.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for label in provenance {
-                    ui.weak(format!("· {label}"));
-                }
-            });
-        }
-        ui.weak(format!(
-            "Head {}",
-            if review.head_sha.is_empty() {
-                "unknown"
-            } else {
-                &review.head_sha
-            }
-        ));
-    });
-    if !review.flagged.is_empty() {
-        ui.add_space(8.0);
-        section(ui, |ui| {
-            section_heading(ui, tr(lang, "review_flagged_title"), None);
-            for flag in &review.flagged {
-                ui.weak(format!("• {flag}"));
-            }
-        });
-    }
-    ui.add_space(8.0);
-    section(ui, |ui| {
-        section_heading(ui, tr(lang, "review_summary_title"), None);
-        if review.summary.is_empty() {
-            ui.weak(tr(lang, "no_summary"));
-        } else {
-            egui_commonmark::CommonMarkViewer::new().show(ui, &mut app.md_cache, &review.summary);
-        }
-    });
-    if !review.dimensions.is_empty() {
-        ui.add_space(8.0);
-        section(ui, |ui| {
-            section_heading(ui, &quality_dimensions_title(lang), None);
-            let columns = if ui.available_width() >= 520.0 { 2 } else { 1 };
-            ui.columns(columns, |columns| {
-                let column_count = columns.len();
-                for (index, (label, score)) in review.dimensions.iter().enumerate() {
-                    let ui = &mut columns[index % column_count];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(quality_dimension_label(label, lang));
-                        ui.weak(score.to_string());
-                    });
-                    progress_bar(
-                        ui,
-                        (*score / 10.0).clamp(0.0, 1.0),
-                        score_color(*score as f64, ui.visuals().dark_mode),
-                        6.0,
-                    );
-                    ui.add_space(6.0);
-                }
-            });
-        });
-    }
-    ui.add_space(8.0);
-    section(ui, |ui| {
-        section_heading(
-            ui,
-            tr(lang, "review_comments_title"),
-            Some(trf(
-                lang,
-                "comments_count",
-                &[&review.comments.len().to_string()],
-            )),
-        );
-        if review.comments.is_empty() {
-            ui.colored_label(
-                kind_color(LineKind::Add, ui.visuals().dark_mode),
-                tr(lang, "no_actionable_comments"),
-            );
-        }
-        for comment in &review.comments {
-            egui::Frame::new()
-                .stroke(egui::Stroke::new(
-                    1.0,
-                    severity_color(&comment.severity, ui.visuals().dark_mode),
-                ))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            severity_color(&comment.severity, ui.visuals().dark_mode),
-                            &comment.severity,
-                        );
-                        ui.weak(&comment.category);
-                    });
-                    if !comment.location.is_empty() {
-                        ui.monospace(&comment.location);
-                    }
-                    ui.add(egui::Label::new(&comment.content).wrap());
-                });
-            ui.add_space(5.0);
-        }
-    });
+    importance_section(ui, &importance, lang);
 }
 
-fn convo_tab(app: &mut EguiApp, ui: &mut Ui, convo: &[PlainConvoEntry], lang: &str) {
-    section(ui, |ui| {
-        section_heading(
-            ui,
-            tr(lang, "tab_conversation"),
-            Some(trf(lang, "entries_count", &[&convo.len().to_string()])),
-        );
-        if convo.is_empty() {
-            empty_state(
-                ui,
-                tr(lang, "convo_empty_title"),
-                tr(lang, "convo_empty_hint"),
-            );
-            return;
-        }
-        for entry in convo {
-            ui.horizontal_wrapped(|ui| {
-                ui_components::avatar(ui, &entry.author, 30.0, AvatarKind::User);
-                ui.strong(if entry.author.is_empty() {
-                    tr(lang, "unknown_author")
-                } else {
-                    &entry.author
-                });
-                badge(ui, &entry.kind, ui.visuals().weak_text_color());
-                let time = ui.weak(if entry.time.is_empty() {
-                    "—"
-                } else {
-                    &entry.time
-                });
-                if !entry.timestamp.is_empty() {
-                    time.on_hover_text(&entry.timestamp);
-                }
-            });
-            if entry.text.is_empty() {
-                ui.weak(tr(lang, "no_text_content"));
-            } else {
-                egui_commonmark::CommonMarkViewer::new().show(ui, &mut app.md_cache, &entry.text);
-            }
-            ui.separator();
-        }
-    });
-}
-
-fn check_label(state: pr_desk_rs::github::CheckState, lang: &str) -> &'static str {
-    tr(
-        lang,
-        match state {
-            pr_desk_rs::github::CheckState::Success => "check_success",
-            pr_desk_rs::github::CheckState::Failure => "check_failure",
-            pr_desk_rs::github::CheckState::Pending => "check_pending",
-        },
+fn quality_score_text(score: Option<f32>, lang: &str) -> String {
+    score.map_or_else(
+        || tr(lang, "review_score_unscored").to_string(),
+        |score| format!("{score:.1}"),
     )
 }
 
-fn checks_tab(ui: &mut Ui, checks: &[CheckRow], lang: &str) {
-    section(ui, |ui| {
-        section_heading(
-            ui,
-            tr(lang, "tab_checks"),
-            Some(trf(lang, "runs_count", &[&checks.len().to_string()])),
-        );
-        if checks.is_empty() {
-            empty_state(
-                ui,
-                tr(lang, "checks_empty_title"),
-                tr(lang, "checks_empty_hint"),
-            );
-            return;
-        }
-        for check in checks {
-            egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            ci_color(check.state.as_str()),
-                            check_label(check.state, lang),
-                        );
-                        ui.strong(&check.name);
-                        ui.weak(format!("{} · {}", check.status, check.conclusion));
-                        if !check.url.is_empty() && ui.small_button("↗").clicked() {
-                            if let Err(error) = open::that(&check.url) {
-                                worker::send_msg(Msg::Status(trf(
-                                    lang,
-                                    "open_browser_failed",
-                                    &[&error.to_string()],
-                                )));
-                            }
-                        }
-                    });
-                });
-            ui.add_space(4.0);
-        }
-    });
-}
-
-pub(crate) fn files_tab(ui: &mut Ui, files: &[(String, i64, i64)], lang: &str) {
-    section(ui, |ui| {
-        section_heading(
-            ui,
-            tr(lang, "changed_files"),
-            Some(trf(lang, "files_count", &[&files.len().to_string()])),
-        );
-        if files.is_empty() {
-            empty_state(
-                ui,
-                tr(lang, "files_empty_title"),
-                tr(lang, "files_empty_hint"),
-            );
-            return;
-        }
-        for (path, adds, dels) in files {
-            ui.horizontal_wrapped(|ui| {
-                ui.monospace(path);
-                ui.colored_label(
-                    kind_color(LineKind::Add, ui.visuals().dark_mode),
-                    format!("+{adds}"),
-                );
-                ui.colored_label(
-                    kind_color(LineKind::Del, ui.visuals().dark_mode),
-                    format!("−{dels}"),
-                );
-            });
-        }
-    });
-}
-
-fn panel_files(panel: &PanelData, diff_files: &[DiffFileData]) -> Vec<(String, i64, i64)> {
-    let mut files = parse_files_json(&panel.files_json);
-    if files.is_empty() {
-        files = diff_files
-            .iter()
-            .map(|file| {
-                let adds = file
-                    .lines
-                    .iter()
-                    .filter(|(kind, _, _)| *kind == LineKind::Add)
-                    .count() as i64;
-                let dels = file
-                    .lines
-                    .iter()
-                    .filter(|(kind, _, _)| *kind == LineKind::Del)
-                    .count() as i64;
-                (file.path.clone(), adds, dels)
-            })
-            .collect();
-    }
-    files
-}
-
-fn files_browser(app: &mut EguiApp, ui: &mut Ui, panel: &PanelData, lang: &str) {
-    let files = panel_files(panel, &app.diff_files);
-    section(ui, |ui| {
-        section_heading(
-            ui,
-            tr(lang, "changed_files"),
-            Some(trf(lang, "files_count", &[&files.len().to_string()])),
-        );
-        if files.is_empty() {
-            if app.diff_loading {
-                loading_state(ui, tr(lang, "diff_loading"));
-            } else {
-                empty_state(
-                    ui,
-                    tr(lang, "files_empty_title"),
-                    tr(lang, "files_empty_hint"),
-                );
-            }
-        } else {
-            for (index, (path, adds, dels)) in files.iter().enumerate() {
-                let selected = app.selected_file == Some(index);
-                let available = !app.diff_files.is_empty()
-                    || app.diff_loading
-                    || app.diff_error.is_empty() == false;
-                let response = ui.add_enabled(
-                    available,
-                    egui::Button::new(format!("{}  +{} −{}", path, adds, dels))
-                        .selected(selected)
-                        .wrap(),
-                );
-                if response.clicked() {
-                    app.selected_file = if selected { None } else { Some(index) };
-                    app.diff_offset = 0;
-                }
-            }
-        }
-    });
-    if let Some(index) = app.selected_file {
-        ui.add_space(8.0);
-        if !app.diff_error.is_empty() {
-            inline_error(ui, &app.diff_error.clone());
-            if ui.button(tr(&lang, "retry")).clicked() {
-                app.retry_diff();
-            }
-        } else if app.diff_loading && app.diff_files.is_empty() {
-            loading_state(ui, tr(lang, "diff_loading"));
-        } else if app.diff_files.get(index).is_some() {
-            diff_file_page(app, ui, index, lang);
-        } else if app.diff_loaded {
-            empty_state(
-                ui,
-                tr(lang, "diff_empty_title"),
-                tr(lang, "diff_unavailable"),
-            );
-        } else {
-            loading_state(ui, tr(lang, "diff_loading"));
-        }
-    } else if app.diff_loaded && app.diff_files.is_empty() {
-        ui.weak(tr(lang, "diff_unavailable"));
-    }
-}
-
-fn diff_file_page(app: &mut EguiApp, ui: &mut Ui, index: usize, lang: &str) {
-    let Some(file) = app.diff_files.get(index) else {
-        return;
-    };
-    let page = diff_page(file.lines.len(), app.diff_offset);
-    section(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(&file.path);
-            ui.weak(trf(
-                lang,
-                "diff_range",
-                &[
-                    &(if page.total == 0 { 0 } else { page.start + 1 }).to_string(),
-                    &page.end.to_string(),
-                    &page.total.to_string(),
-                ],
-            ));
-            if app.diff_loading {
-                ui.spinner();
-            }
-        });
-        render_diff_lines(
-            ui,
-            &file.lines[page.start..page.end],
-            &format!("detail-page-{index}"),
-        );
-        if page.previous.is_some() || page.next.is_some() {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        page.previous.is_some() && !app.diff_loading,
-                        egui::Button::new(format!("← {}", tr(lang, "previous"))),
-                    )
-                    .clicked()
-                {
-                    app.diff_offset = page.previous.unwrap_or(0);
-                }
-                ui.weak(trf(lang, "diff_page_size", &[&DIFF_PAGE_SIZE.to_string()]));
-                if ui
-                    .add_enabled(
-                        page.next.is_some() && !app.diff_loading,
-                        egui::Button::new(format!("{} →", tr(lang, "next"))),
-                    )
-                    .clicked()
-                {
-                    app.diff_offset = page.next.unwrap_or(app.diff_offset);
-                }
-            });
-        }
-    });
-}
-
-fn line_content<'a>(kind: LineKind, text: &'a str) -> &'a str {
-    if matches!(kind, LineKind::Add | LineKind::Del) && text.len() > 1 {
-        &text[1..]
-    } else {
-        text
-    }
-}
-
-fn render_diff_lines(ui: &mut Ui, lines: &[(LineKind, String, i32)], id_prefix: &str) {
-    let dark = ui.visuals().dark_mode;
-    let mono = FontId::monospace(12.0);
-    let char_w = ui.fonts_mut(|fonts| fonts.glyph_width(&mono, '8'));
-    let max_display = lines
+fn quality_dimensions_title(lang: &str) -> String {
+    let dimensions = pr_desk_rs::reviewer::QUALITY_DIMENSION_SPECS
         .iter()
-        .map(|(_, text, _)| {
-            text.chars()
-                .map(|character| if character.is_ascii() { 1 } else { 2 })
-                .sum::<usize>()
+        .map(|spec| {
+            let percent = spec.weight * 100.0;
+            let percent = if percent.fract() == 0.0 {
+                format!("{percent:.0}")
+            } else {
+                percent.to_string()
+            };
+            let label = dim_label(spec.key, lang);
+            trf(lang, "review_dimension_weight", &[&label, &percent])
         })
-        .max()
-        .unwrap_or(0);
-    let content_w = (max_display as f32 + 8.0) * char_w + 76.0;
-    egui::ScrollArea::horizontal()
-        .id_salt(format!("{id_prefix}-diff-h"))
-        .auto_shrink([false, true])
-        .max_height(480.0)
-        .show(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(
-                    content_w.max(ui.available_width()),
-                    lines.len() as f32 * DIFF_LINE_H,
-                ),
-                egui::Sense::hover(),
-            );
-            let clip = ui.clip_rect();
-            let first = ((clip.top() - rect.top()) / DIFF_LINE_H).floor().max(0.0) as usize;
-            let last =
-                (((clip.bottom() - rect.top()) / DIFF_LINE_H).ceil() as usize + 1).min(lines.len());
-            if first >= last {
-                return;
-            }
-            let painter = ui.painter();
-            for (index, (kind, text, number)) in lines[first..last].iter().enumerate() {
-                let y = rect.top() + (first + index) as f32 * DIFF_LINE_H;
-                if let Some(background) = ui_components::kind_bg(*kind, dark) {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(rect.left(), y),
-                            egui::vec2(rect.width(), DIFF_LINE_H),
-                        ),
-                        0.0,
-                        background,
-                    );
-                }
-                if *number > 0 {
-                    painter.text(
-                        egui::pos2(rect.left() + 4.0, y + 2.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{:>4}", number),
-                        FontId::monospace(11.0),
-                        ui.visuals().weak_text_color(),
-                    );
-                }
-                let sign = match kind {
-                    LineKind::Add => "+",
-                    LineKind::Del => "−",
-                    LineKind::Hunk => "···",
-                    _ => "",
-                };
-                painter.text(
-                    egui::pos2(rect.left() + 46.0, y + 2.0),
-                    egui::Align2::LEFT_TOP,
-                    sign,
-                    FontId::monospace(11.0),
-                    ui.visuals().weak_text_color(),
-                );
-                painter.text(
-                    egui::pos2(rect.left() + 72.0, y + 2.0),
-                    egui::Align2::LEFT_TOP,
-                    line_content(*kind, text),
-                    mono.clone(),
-                    kind_color(*kind, dark),
-                );
-            }
-        });
+        .collect::<Vec<_>>()
+        .join(" · ");
+    trf(lang, "review_dimensions", &[&dimensions])
 }
 
-pub fn diff_view(ui: &mut Ui, files: &mut [DiffFileData], lang: &str, id_prefix: &str) {
-    if files.is_empty() {
-        empty_state(
-            ui,
-            tr(lang, "diff_empty_title"),
-            tr(lang, "diff_empty_hint"),
-        );
+fn quality_dimension_label(label: &str, lang: &str) -> String {
+    pr_desk_rs::reviewer::QUALITY_DIMENSION_SPECS
+        .iter()
+        .find(|spec| {
+            spec.key == label
+                || dim_label(spec.key, "zh") == label
+                || dim_label(spec.key, "en") == label
+        })
+        .map(|spec| dim_label(spec.key, lang).into_owned())
+        .unwrap_or_else(|| label.to_string())
+}
+
+fn quality_provenance_labels(
+    scoring_version: &str,
+    review_head: &str,
+    current_head: &str,
+    lang: &str,
+) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    if scoring_version != pr_desk_rs::reviewer::QUALITY_SCORING_VERSION {
+        labels.push(tr(lang, "review_legacy_score"));
+    }
+    if !review_head.is_empty() && !current_head.is_empty() && review_head != current_head {
+        labels.push(tr(lang, "review_stale_head"));
+    }
+    labels
+}
+
+fn quality_tab(app: &mut EguiApp, ui: &mut Ui, rv: &ReviewProps, lang: &str) {
+    crate::ui_agent::agent_review_section(app, ui);
+    ui.separator();
+    let (running, progress) = app
+        .panel
+        .as_ref()
+        .map(|p| (p.review_status == "running", p.review_progress.clone()))
+        .unwrap_or_default();
+    if running {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.add(egui::Spinner::new());
+            ui.label(tr(lang, "review_running"));
+            if !progress.is_empty() {
+                ui.weak(progress);
+            }
+            if let Some(started) = app.review_run_started {
+                ui.weak(format_elapsed(started));
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        });
         return;
     }
-    for (index, file) in files.iter_mut().enumerate() {
-        let adds = file
-            .lines
-            .iter()
-            .filter(|(kind, _, _)| *kind == LineKind::Add)
-            .count();
-        let dels = file
-            .lines
-            .iter()
-            .filter(|(kind, _, _)| *kind == LineKind::Del)
-            .count();
-        let response = disclosure_header(
-            ui,
-            RichText::new(format!("{}  (+{adds}/-{dels})", file.path))
-                .monospace()
-                .strong(),
-            file.expanded,
-        );
-        if response.clicked() {
-            file.expanded = !file.expanded;
+    if !rv.has {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.weak(tr(lang, "review_empty_title"));
+            ui.weak(tr(lang, "review_empty_hint"));
+        });
+        return;
+    }
+    // 评分 + 体量行 + 评审时间
+    ui.horizontal(|ui| {
+        if let Some(score) = rv.score {
+            ui.label(
+                RichText::new(quality_score_text(rv.score, lang))
+                    .size(22.0)
+                    .strong()
+                    .color(score_color(score as f64, ui.visuals().dark_mode)),
+            );
+            ui.weak(format!("/10 · {}", tr(lang, "review_score_label")));
+        } else {
+            ui.label(
+                RichText::new(tr(lang, "review_score_unscored"))
+                    .size(22.0)
+                    .strong(),
+            );
+            ui.weak(format!("· {}", tr(lang, "review_score_label")));
         }
-        if file.expanded {
-            render_diff_lines(ui, &file.lines, &format!("{id_prefix}-{index}"));
+    });
+    let current_head = app
+        .panel
+        .as_ref()
+        .map(|panel| panel.head_sha.as_str())
+        .unwrap_or("");
+    let provenance =
+        quality_provenance_labels(&rv.scoring_version, &rv.head_sha, current_head, lang);
+    if !provenance.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for label in provenance {
+                ui.weak(format!("· {label}"));
+            }
+        });
+    }
+    if !rv.size_line.is_empty() {
+        ui.weak(format!(
+            "{}{}",
+            tr(lang, "review_size_prefix"),
+            rv.size_line
+        ));
+    }
+    if !rv.reviewed_at.is_empty() {
+        ui.weak(format!(
+            "{}{}",
+            tr(lang, "review_time_prefix"),
+            rv.reviewed_at
+        ));
+    }
+    // 维度分
+    if !rv.dimensions.is_empty() {
+        ui.add_space(4.0);
+        ui.label(quality_dimensions_title(lang));
+        for (label, score) in &rv.dimensions {
+            // 维度名来自 LLM 输出、长度不可控——行内换行防溢出
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(quality_dimension_label(label, lang));
+                let frac = (*score / 10.0).clamp(0.0, 1.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(120.0, 8.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+                let mut fill = rect;
+                fill.set_width(rect.width() * frac);
+                ui.painter().rect_filled(
+                    fill,
+                    4.0,
+                    score_color(*score as f64, ui.visuals().dark_mode),
+                );
+                ui.weak(format!("{score}"));
+            });
         }
     }
+    // 摘要（markdown）
+    if !rv.summary.is_empty() {
+        ui.add_space(4.0);
+        ui.label(tr(lang, "review_summary_title"));
+        egui_commonmark::CommonMarkViewer::new().show(ui, &mut app.md_cache, &rv.summary);
+    }
+    // 风险文件
+    if !rv.flagged.is_empty() {
+        ui.add_space(4.0);
+        ui.label(tr(lang, "review_flagged_title"));
+        for f in &rv.flagged {
+            ui.weak(format!("• {f}"));
+        }
+    }
+    // 行级评论
+    if !rv.comments.is_empty() {
+        ui.add_space(4.0);
+        ui.label(tr(lang, "review_comments_title"));
+        for c in &rv.comments {
+            ui.horizontal_wrapped(|ui| {
+                let sev_label = tr(
+                    lang,
+                    match c.severity.as_str() {
+                        "critical" => "severity_critical",
+                        "high" => "severity_high",
+                        "medium" => "severity_medium",
+                        "low" => "severity_low",
+                        _ => "severity_other",
+                    },
+                );
+                ui.colored_label(
+                    severity_color(&c.severity, ui.visuals().dark_mode),
+                    sev_label,
+                );
+                ui.monospace(&c.location);
+            });
+            ui.label(&c.content);
+        }
+    }
+}
+
+fn elapsed_text(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+fn format_elapsed(started: std::time::Instant) -> String {
+    elapsed_text(started.elapsed().as_secs())
 }
 
 fn kimi_session_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
@@ -1248,5 +1053,381 @@ fn kimi_session_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
             ui.add(egui::Spinner::new());
             ui.weak(tr(lang, "kimi_cli_starting"));
         });
+    }
+}
+
+fn convo_tab(app: &mut EguiApp, ui: &mut Ui, convo: &[PlainConvoEntry], lang: &str) {
+    if convo.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.weak(tr(lang, "convo_empty_title"));
+            ui.weak(tr(lang, "convo_empty_hint"));
+        });
+        return;
+    }
+    for e in convo {
+        ui.horizontal_wrapped(|ui| {
+            avatar_chip(ui, &e.author);
+            ui.strong(&e.author);
+            ui.weak(&e.time);
+            let kind_label = match e.kind.as_str() {
+                "commit" => "commit",
+                "review" => "review",
+                _ => "",
+            };
+            if !kind_label.is_empty() {
+                ui.weak(format!("· {kind_label}"));
+            }
+        });
+        if !e.text.is_empty() {
+            egui_commonmark::CommonMarkViewer::new().show(ui, &mut app.md_cache, &e.text);
+        }
+        ui.separator();
+    }
+}
+
+fn check_label(state: CheckState, lang: &str) -> &'static str {
+    tr(
+        lang,
+        match state {
+            CheckState::Success => "check_success",
+            CheckState::Failure => "check_failure",
+            CheckState::Pending => "check_pending",
+        },
+    )
+}
+
+fn checks_tab(ui: &mut Ui, checks: &[(String, CheckState)], lang: &str) {
+    if checks.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.weak(tr(lang, "checks_empty_title"));
+            ui.weak(tr(lang, "checks_empty_hint"));
+        });
+        return;
+    }
+    for (name, state) in checks {
+        // CI 检查名可非常长（如 "ci/circleci: build_linux_wheel_..."）——行内换行防溢出
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(ci_color(state.as_str()), check_label(*state, lang));
+            ui.label(name);
+        });
+    }
+}
+
+pub(crate) fn files_tab(ui: &mut Ui, files: &[(String, i64, i64)], lang: &str) {
+    if files.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.weak(tr(lang, "files_empty_title"));
+            ui.weak(tr(lang, "files_empty_hint"));
+        });
+        return;
+    }
+    for (path, adds, dels) in files {
+        // 文件路径可非常长——行内换行防溢出
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(path);
+            ui.weak(format!("+{adds}/-{dels}"));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> (egui::Rect, bool) {
+        let mut rect = egui::Rect::NOTHING;
+        let mut clicked = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let resp = disclosure_header(ui, RichText::new("To Review (11)"), false);
+                rect = resp.rect;
+                clicked = resp.clicked();
+            },
+        );
+        output.drop_without_applying_deltas();
+        (rect, clicked)
+    }
+
+    #[test]
+    fn score_colors_have_five_distinct_tiers() {
+        let high = pr_desk_rs::reviewer::HIGH_QUALITY_THRESHOLD;
+        for dark in [false, true] {
+            let colors = [5.9, 6.0, 7.0, high, 9.0].map(|score| score_color(score, dark));
+            for pair in colors.windows(2) {
+                assert_ne!(pair[0], pair[1], "相邻评分档位必须有不同颜色");
+            }
+            for score in [0.0, 5.0, 5.9] {
+                assert_eq!(score_color(score, dark), kind_color(LineKind::Del, dark));
+            }
+            assert_eq!(score_color(6.9, dark), score_color(6.0, dark));
+            assert_eq!(score_color(7.9, dark), score_color(7.0, dark));
+            assert_eq!(score_color(high + 0.9, dark), score_color(high, dark));
+            assert_ne!(score_color(high - 0.1, dark), score_color(high, dark));
+        }
+    }
+
+    #[test]
+    fn checks_use_normalized_state_for_new_and_legacy_json() {
+        let checks = parse_checks_json(
+            &serde_json::json!([
+                {"name": "new-success", "conclusion": "success"},
+                {"name": "new-failure", "conclusion": "failure"},
+                {"name": "new-pending", "conclusion": "pending"},
+                {"name": "old-neutral", "conclusion": "neutral"},
+                {"name": "old-running", "status": "in_progress", "conclusion": null}
+            ])
+            .to_string(),
+        );
+        let states: Vec<CheckState> = checks.into_iter().map(|(_, state)| state).collect();
+        assert_eq!(
+            states,
+            vec![
+                CheckState::Success,
+                CheckState::Failure,
+                CheckState::Pending,
+                CheckState::Success,
+                CheckState::Pending,
+            ]
+        );
+        assert_eq!(check_label(CheckState::Success, "en"), "Passed");
+        assert_eq!(check_label(CheckState::Pending, "en"), "Running");
+        assert_eq!(check_label(CheckState::Failure, "en"), "Failed");
+    }
+
+    #[test]
+    fn quality_score_distinguishes_unscored_from_zero() {
+        assert_eq!(quality_score_text(None, "zh"), "未评分");
+        assert_eq!(quality_score_text(None, "en"), "Not scored");
+        assert_eq!(quality_score_text(Some(0.0), "zh"), "0.0");
+        assert_eq!(quality_score_text(Some(0.0), "en"), "0.0");
+    }
+
+    #[test]
+    fn quality_weights_and_labels_follow_specs_and_current_language() {
+        for lang in ["zh", "en"] {
+            let title = quality_dimensions_title(lang);
+            for spec in pr_desk_rs::reviewer::QUALITY_DIMENSION_SPECS {
+                let label = dim_label(spec.key, lang);
+                assert!(title.contains(label.as_ref()), "{title}");
+                let percent = spec.weight * 100.0;
+                assert!(title.contains(&format!("{percent:.0}%")), "{title}");
+                assert_eq!(quality_dimension_label(spec.key, lang), label);
+                assert_eq!(
+                    quality_dimension_label(dim_label(spec.key, "zh").as_ref(), lang),
+                    label
+                );
+                assert_eq!(
+                    quality_dimension_label(dim_label(spec.key, "en").as_ref(), lang),
+                    label
+                );
+            }
+        }
+        assert_eq!(
+            quality_dimension_label("custom_dimension", "en"),
+            "custom_dimension"
+        );
+    }
+
+    #[test]
+    fn quality_provenance_marks_legacy_scores_and_old_heads() {
+        let current = pr_desk_rs::reviewer::QUALITY_SCORING_VERSION;
+        assert!(quality_provenance_labels(current, "head-a", "head-a", "zh").is_empty());
+        assert!(quality_provenance_labels(current, "head-a", "", "zh").is_empty());
+        assert_eq!(
+            quality_provenance_labels("legacy", "head-a", "head-a", "en"),
+            vec!["Legacy score"]
+        );
+        assert_eq!(
+            quality_provenance_labels(current, "head-a", "head-b", "zh"),
+            vec!["旧 head 评审"]
+        );
+        assert_eq!(
+            quality_provenance_labels("legacy", "head-a", "head-b", "en"),
+            vec!["Legacy score", "Review of an older head"]
+        );
+    }
+
+    #[test]
+    fn importance_group_labels_ignore_language_snapshots() {
+        let importance = ImportanceProps {
+            factors: vec![ImportanceFactorProps {
+                group: "how_bad".into(),
+                label: "缺陷严重度".into(),
+                label_key: "importance_group_how_bad".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            importance_group_views(&importance, "en")[0].label,
+            "How bad"
+        );
+        assert_eq!(
+            importance_group_views(&importance, "zh")[0].label,
+            "缺陷严重度"
+        );
+    }
+
+    #[test]
+    fn importance_groups_have_distinct_colors() {
+        for dark in [false, true] {
+            let colors: Vec<Color32> = IMPORTANCE_GROUPS
+                .iter()
+                .map(|group| importance_group_color(group, dark))
+                .collect();
+            for (index, color) in colors.iter().enumerate() {
+                assert!(colors[..index].iter().all(|other| other != color));
+            }
+        }
+    }
+
+    fn importance_factor(group: &str, points: i32, max_points: u32) -> ImportanceFactorProps {
+        ImportanceFactorProps {
+            group: group.to_string(),
+            label: group.to_string(),
+            points,
+            max_points,
+            ..Default::default()
+        }
+    }
+
+    fn importance_views(factors: Vec<ImportanceFactorProps>) -> Vec<ImportanceGroupView> {
+        importance_group_views(
+            &ImportanceProps {
+                factors,
+                ..Default::default()
+            },
+            "zh",
+        )
+    }
+
+    fn group_view<'a>(groups: &'a [ImportanceGroupView], name: &str) -> &'a ImportanceGroupView {
+        groups.iter().find(|group| group.group == name).unwrap()
+    }
+
+    #[test]
+    fn importance_group_views_sum_snapshot_points_and_limits() {
+        let groups = importance_views(vec![
+            importance_factor("how_bad", 50, 50),
+            importance_factor("who_it_hits", 10, 20),
+            importance_factor("who_it_hits", 6, 6),
+        ]);
+        let severity = group_view(&groups, "how_bad");
+        assert_eq!(severity.points, 50);
+        assert_eq!(severity.max_points, 50);
+        assert_eq!(severity.fraction, 1.0);
+        assert_eq!(importance_group_score_label(severity), "+5.0/5.0");
+
+        let reach = group_view(&groups, "who_it_hits");
+        assert_eq!(reach.points, 16);
+        assert_eq!(reach.max_points, 26);
+        assert!((reach.fraction - 16.0 / 26.0).abs() < f32::EPSILON);
+        assert_eq!(importance_group_score_label(reach), "+1.6/2.6");
+    }
+
+    #[test]
+    fn importance_group_views_keep_legacy_limits_and_handle_zero() {
+        let legacy = importance_views(vec![importance_factor("how_bad", 30, 30)]);
+        assert_eq!(
+            importance_group_score_label(group_view(&legacy, "how_bad")),
+            "+3.0/3.0"
+        );
+
+        let zero = importance_views(vec![importance_factor("evidence", 5, 0)]);
+        assert_eq!(group_view(&zero, "evidence").fraction, 0.0);
+        assert_eq!(
+            importance_group_score_label(group_view(&zero, "evidence")),
+            "+0.5/0.0"
+        );
+    }
+
+    #[test]
+    fn importance_summary_never_overflows_and_uses_real_penalty_width() {
+        let high = importance_views(vec![
+            importance_factor("how_bad", 50, 50),
+            importance_factor("release", 10, 10),
+            importance_factor("who_it_hits", 26, 26),
+            importance_factor("evidence", 10, 10),
+            importance_factor("community", 10, 10),
+            importance_factor("pr_signals", 25, 25),
+            importance_factor("penalty", -15, 15),
+        ]);
+        let (widths, penalty_width) = importance_summary_widths(&high, 600.0);
+        assert!((widths.iter().sum::<f32>() - 600.0 * 131.0 / 146.0).abs() < 0.001);
+        assert!((penalty_width - 600.0 * 15.0 / 146.0).abs() < 0.001);
+        assert!(widths.iter().all(|width| *width >= 0.0));
+        assert!(widths.iter().sum::<f32>() + penalty_width <= 600.001);
+
+        let below_cap = importance_views(vec![
+            importance_factor("pr_signals", 80, 80),
+            importance_factor("penalty", -20, 20),
+        ]);
+        let (widths, penalty_width) = importance_summary_widths(&below_cap, 600.0);
+        assert!((widths.iter().sum::<f32>() - 400.0).abs() < 0.001);
+        assert!((penalty_width - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn importance_score_notes_explain_both_clamped_ends() {
+        assert_eq!(
+            importance_score_note(131, "zh").as_deref(),
+            Some("原始 13.1 · 已封顶")
+        );
+        assert_eq!(
+            importance_score_note(131, "en").as_deref(),
+            Some("Raw 13.1 · capped at 10.0")
+        );
+        assert_eq!(
+            importance_score_note(-5, "zh").as_deref(),
+            Some("原始 -0.5 · 已截断至 0")
+        );
+        assert_eq!(
+            importance_score_note(-5, "en").as_deref(),
+            Some("Raw -0.5 · clamped to 0.0")
+        );
+        assert_eq!(importance_score_note(100, "zh"), None);
+        assert_eq!(importance_score_note(0, "zh"), None);
+    }
+
+    #[test]
+    fn disclosure_header_clickable_on_icon_and_text() {
+        for click_icon in [true, false] {
+            let ctx = egui::Context::default();
+            let (rect, _) = header_frame(&ctx, Vec::new());
+            let pos = if click_icon {
+                rect.left_center() + egui::vec2(6.0, 0.0)
+            } else {
+                rect.right_center() - egui::vec2(4.0, 0.0)
+            };
+            let _ = header_frame(&ctx, vec![egui::Event::PointerMoved(pos)]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (_, pressed) = header_frame(&ctx, vec![button(true)]);
+            let (_, released) = header_frame(&ctx, vec![button(false)]);
+            assert!(pressed || released, "click_icon={click_icon}");
+        }
+    }
+
+    #[test]
+    fn elapsed_text_uses_compact_clock_format() {
+        assert_eq!(elapsed_text(0), "00:00");
+        assert_eq!(elapsed_text(65), "01:05");
+        assert_eq!(elapsed_text(3599), "59:59");
+        assert_eq!(elapsed_text(3661), "01:01:01");
     }
 }
