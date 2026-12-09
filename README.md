@@ -130,6 +130,11 @@ beside the active configuration file.
 `GITHUB_TOKEN` and `LLM_API_KEY` override their corresponding config values.
 Other tokens are stored in plaintext, so do not commit or share the file.
 
+`glass_wallpaper_path` selects an optional PNG/JPEG background for Glass themes,
+and `glass_wallpaper_opacity` controls its opacity from 0 to 1. Paths can be
+absolute or relative to the data directory. The wallpaper keeps its aspect ratio
+and is center-cropped to cover the window. Regular light/dark themes are unchanged.
+
 `kimi_workspace_root` defaults to `data/kimi-workspaces` and can be absolute or
 relative to the data directory. Each PR has a lightweight context containing
 only metadata and a `.git` pointer to one shared bare mirror per remote

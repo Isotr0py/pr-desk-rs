@@ -45,6 +45,9 @@ repos = ["owner/repo"]
 poll_interval_min = 5
 # 界面主题：light / dark / glass-light / glass-dark
 theme = "light"
+# Glass 背景壁纸（空 = 不启用；相对路径锚定 data 目录）与不透明度（0.0-1.0）
+glass_wallpaper_path = ""
+glass_wallpaper_opacity = 1.0
 # 界面语言：zh 或 en
 language = "zh"
 # 界面字号档位：0.9（小）/ 1.0（标准）/ 1.15（大）
@@ -124,6 +127,10 @@ pub struct Config {
     pub poll_interval_min: u64,
     /// 界面主题："light" | "dark" | "glass-light" | "glass-dark"
     pub theme: String,
+    /// Glass 背景壁纸路径（空 = 不启用，相对路径锚定 data_dir）
+    pub glass_wallpaper_path: String,
+    /// Glass 背景壁纸不透明度（0.0-1.0）
+    pub glass_wallpaper_opacity: f32,
     /// 界面语言："zh" | "en"
     pub language: String,
     /// 字号档位系数：0.9 小 / 1.0 标准 / 1.15 大（解析时取最近档）
@@ -179,6 +186,8 @@ impl Default for Config {
             repos: Vec::new(),
             poll_interval_min: DEFAULT_POLL_INTERVAL_MIN,
             theme: "light".into(),
+            glass_wallpaper_path: String::new(),
+            glass_wallpaper_opacity: 1.0,
             language: "zh".into(),
             font_scale: 1.0,
             renderer: String::new(),
@@ -335,6 +344,19 @@ impl Config {
         }
     }
 
+    pub fn glass_wallpaper_path(&self) -> Option<PathBuf> {
+        let configured = self.glass_wallpaper_path.trim();
+        if configured.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(configured);
+        Some(if path.is_absolute() {
+            path
+        } else {
+            crate::data_dir().join(path)
+        })
+    }
+
     /// GitHub token：环境变量 GITHUB_TOKEN 优先于 config.toml。
     pub fn token(&self) -> Option<String> {
         std::env::var("GITHUB_TOKEN")
@@ -451,6 +473,16 @@ impl Config {
                     "dark" | "glass-light" | "glass-dark" => v,
                     _ => "light".into(),
                 };
+            } else if let Some(v) = parse_value(line, "glass_wallpaper_path") {
+                cfg.glass_wallpaper_path = unquote(v);
+            } else if let Some(v) = parse_value(line, "glass_wallpaper_opacity") {
+                cfg.glass_wallpaper_opacity = v
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
             } else if let Some(v) = parse_value(line, "language") {
                 // 只认 zh/en，其它值（老配置、手写错误）回退默认
                 let v = unquote(v);
@@ -578,6 +610,11 @@ impl Config {
                 normalize_poll_interval_min(self.poll_interval_min).to_string(),
             ),
             ("theme", quote(&self.theme)),
+            ("glass_wallpaper_path", quote(&self.glass_wallpaper_path)),
+            (
+                "glass_wallpaper_opacity",
+                self.glass_wallpaper_opacity.to_string(),
+            ),
             ("language", quote(&self.language)),
             ("font_scale", self.font_scale.to_string()),
             (
@@ -818,6 +855,35 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_path_and_opacity_are_normalized() {
+        let dir = std::env::temp_dir().join(format!("prdesk-cfg-wallpaper-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let default = Config::load(&path).unwrap();
+        assert_eq!(default.glass_wallpaper_path(), None);
+        assert_eq!(default.glass_wallpaper_opacity, 1.0);
+
+        std::fs::write(&path, "glass_wallpaper_path = \"wallpapers/bg.png\"\n").unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().glass_wallpaper_path(),
+            Some(crate::data_dir().join("wallpapers/bg.png"))
+        );
+        for (input, want) in [
+            ("-0.5", 0.0),
+            ("1.5", 1.0),
+            ("0.35", 0.35),
+            ("NaN", 1.0),
+            ("inf", 1.0),
+            ("invalid", 1.0),
+        ] {
+            std::fs::write(&path, format!("glass_wallpaper_opacity = {input}\n")).unwrap();
+            assert_eq!(Config::load(&path).unwrap().glass_wallpaper_opacity, want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn renderer_parse_validates_and_preserves_on_save() {
         let dir = std::env::temp_dir().join(format!("prdesk-cfg-renderer-{}", std::process::id()));
         let path = dir.join("config.toml");
@@ -861,6 +927,8 @@ mod tests {
             repos: vec!["a/b".into(), "c/d".into()],
             poll_interval_min: 15,
             theme: "dark".into(),
+            glass_wallpaper_path: r#"D:\壁纸\Glass 背景.jpg"#.into(),
+            glass_wallpaper_opacity: 0.42,
             language: "en".into(),
             font_scale: 1.15,
             renderer: String::new(),
@@ -898,6 +966,8 @@ mod tests {
         assert_eq!(loaded.repos, vec!["a/b".to_string(), "c/d".to_string()]);
         assert_eq!(loaded.poll_interval_min, 15);
         assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.glass_wallpaper_path, r#"D:\壁纸\Glass 背景.jpg"#);
+        assert_eq!(loaded.glass_wallpaper_opacity, 0.42);
         assert_eq!(loaded.language, "en");
         assert_eq!(loaded.font_scale, 1.15);
         assert_eq!(loaded.llm_base_url, "http://nas:11434/v1");
