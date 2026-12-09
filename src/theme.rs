@@ -1,4 +1,9 @@
-use egui::{Color32, Context, CornerRadius, Mesh, Shadow, Shape, Stroke, Theme, Visuals};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use egui::{
+    Color32, ColorImage, Context, CornerRadius, Mesh, Shadow, Shape, Stroke, Theme, Visuals,
+};
 
 pub const THEMES: [&str; 4] = ["light", "dark", "glass-light", "glass-dark"];
 
@@ -103,6 +108,184 @@ fn paint_glow(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: C
             Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
         );
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WallpaperKey {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    target: [usize; 2],
+}
+
+struct CachedWallpaper {
+    key: WallpaperKey,
+    texture: egui::TextureHandle,
+}
+
+struct WallpaperResult {
+    key: WallpaperKey,
+    image: Result<ColorImage, String>,
+}
+
+#[derive(Default)]
+struct WallpaperState {
+    ready: Option<CachedWallpaper>,
+    loading: Option<WallpaperKey>,
+    failed: Option<WallpaperKey>,
+    completed: Option<WallpaperResult>,
+}
+
+fn wallpaper_state() -> &'static Mutex<WallpaperState> {
+    static STATE: OnceLock<Mutex<WallpaperState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(WallpaperState::default()))
+}
+
+fn quantized_target(ctx: &Context) -> [usize; 2] {
+    let rect = ctx.content_rect();
+    let scale = ctx.pixels_per_point();
+    [rect.width() * scale, rect.height() * scale].map(|value| {
+        let pixels = value.ceil().max(0.0) as usize;
+        pixels
+            .saturating_add(255)
+            .saturating_div(256)
+            .saturating_mul(256)
+            .clamp(256, 4096)
+    })
+}
+
+fn wallpaper_key(path: &Path, target: [usize; 2]) -> WallpaperKey {
+    let metadata = std::fs::metadata(path).ok();
+    WallpaperKey {
+        path: path.to_path_buf(),
+        modified: metadata.as_ref().and_then(|meta| meta.modified().ok()),
+        len: metadata.map_or(0, |meta| meta.len()),
+        target,
+    }
+}
+
+fn fit_dimensions(width: u32, height: u32, target: [usize; 2]) -> [u32; 2] {
+    if width == 0 || height == 0 {
+        return [0, 0];
+    }
+    let scale = (target[0] as f32 / width as f32)
+        .min(target[1] as f32 / height as f32)
+        .min(1.0);
+    [
+        (width as f32 * scale).round().max(1.0) as u32,
+        (height as f32 * scale).round().max(1.0) as u32,
+    ]
+}
+
+fn decode_wallpaper(path: &Path, target: [usize; 2]) -> anyhow::Result<ColorImage> {
+    let bytes = std::fs::read(path)?;
+    let image = image::load_from_memory(&bytes)?.to_rgba8();
+    let (width, height) = image.dimensions();
+    anyhow::ensure!(width > 0 && height > 0, "壁纸尺寸为空");
+    let target = fit_dimensions(width, height, target);
+    let resized;
+    let image = if [width, height] == target {
+        image
+    } else {
+        resized = image::imageops::resize(
+            &image,
+            target[0],
+            target[1],
+            image::imageops::FilterType::Triangle,
+        );
+        resized
+    };
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [target[0] as usize, target[1] as usize],
+        &image,
+    ))
+}
+
+fn wallpaper_texture(ctx: &Context, key: WallpaperKey) -> Option<egui::TextureHandle> {
+    let mut state = wallpaper_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(result) = state.completed.take() {
+        if state.loading.as_ref() == Some(&result.key) {
+            state.loading = None;
+            match result.image {
+                Ok(image) => {
+                    let texture =
+                        ctx.load_texture("glass-wallpaper", image, egui::TextureOptions::LINEAR);
+                    state.ready = Some(CachedWallpaper {
+                        key: result.key,
+                        texture,
+                    });
+                    state.failed = None;
+                }
+                Err(error) => {
+                    tracing::warn!(path = %result.key.path.display(), %error, "加载 Glass 壁纸失败");
+                    state.ready = None;
+                    state.failed = Some(result.key);
+                }
+            }
+        }
+    }
+    if let Some(ready) = &state.ready
+        && ready.key == key
+    {
+        return Some(ready.texture.clone());
+    }
+    if state.failed.as_ref() == Some(&key) {
+        return None;
+    }
+    if state.loading.as_ref() != Some(&key) {
+        let worker_key = key.clone();
+        state.loading = Some(key.clone());
+        std::thread::spawn(move || {
+            let image = decode_wallpaper(&worker_key.path, worker_key.target)
+                .map_err(|error| error.to_string());
+            wallpaper_state()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .completed = Some(WallpaperResult {
+                key: worker_key,
+                image,
+            });
+        });
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    state.ready.as_ref().map(|ready| ready.texture.clone())
+}
+
+fn cover_uv(image_size: [usize; 2], target_size: [f32; 2]) -> egui::Rect {
+    if image_size[0] == 0 || image_size[1] == 0 || target_size[0] <= 0.0 || target_size[1] <= 0.0 {
+        return egui::Rect::ZERO;
+    }
+    let image_aspect = image_size[0] as f32 / image_size[1] as f32;
+    let target_aspect = target_size[0] / target_size[1];
+    if image_aspect > target_aspect {
+        let visible_x = target_aspect / image_aspect;
+        let left = (1.0 - visible_x) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(left, 0.0), egui::pos2(left + visible_x, 1.0))
+    } else {
+        let visible_y = image_aspect / target_aspect;
+        let top = (1.0 - visible_y) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(1.0, top + visible_y))
+    }
+}
+
+pub fn paint_wallpaper(ctx: &Context, path: &Path, opacity: f32) {
+    let rect = ctx.content_rect();
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let key = wallpaper_key(path, quantized_target(ctx));
+    let Some(texture) = wallpaper_texture(ctx, key) else {
+        return;
+    };
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    ctx.layer_painter(egui::LayerId::background()).image(
+        texture.id(),
+        rect,
+        cover_uv(texture.size(), [rect.width(), rect.height()]),
+        Color32::from_white_alpha(alpha),
+    );
 }
 
 fn visuals_for(name: &str) -> Visuals {
@@ -271,5 +454,70 @@ mod tests {
         assert_eq!(normalize("glass-light"), "glass-light");
         assert_eq!(normalize("glass-dark"), "glass-dark");
         assert_eq!(normalize("unknown"), "light");
+    }
+
+    #[test]
+    fn wallpaper_cover_uv_crops_without_distortion() {
+        let wide = cover_uv([2000, 1000], [1000.0, 1000.0]);
+        assert!((wide.left() - 0.25).abs() < 0.001);
+        assert!((wide.right() - 0.75).abs() < 0.001);
+        assert_eq!(wide.top(), 0.0);
+        assert_eq!(wide.bottom(), 1.0);
+
+        let tall = cover_uv([1000, 2000], [1000.0, 1000.0]);
+        assert!((tall.top() - 0.25).abs() < 0.001);
+        assert!((tall.bottom() - 0.75).abs() < 0.001);
+        assert_eq!(tall.left(), 0.0);
+        assert_eq!(tall.right(), 1.0);
+
+        let same = cover_uv([1000, 1000], [1000.0, 1000.0]);
+        assert_eq!(
+            same,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+        );
+        assert_eq!(cover_uv([0, 1000], [1000.0, 1000.0]), egui::Rect::ZERO);
+        assert_eq!(cover_uv([1000, 1000], [0.0, 1000.0]), egui::Rect::ZERO);
+    }
+
+    #[test]
+    fn wallpaper_fit_dimensions_downsamples_without_upscaling() {
+        assert_eq!(fit_dimensions(2000, 1000, [1000, 1000]), [1000, 500]);
+        assert_eq!(fit_dimensions(1000, 2000, [500, 500]), [250, 500]);
+        assert_eq!(fit_dimensions(640, 480, [1920, 1080]), [640, 480]);
+        assert_eq!(fit_dimensions(0, 100, [1000, 1000]), [0, 0]);
+    }
+
+    #[test]
+    fn wallpaper_decodes_png_jpeg_and_preserves_bad_files() {
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-wallpaper-decode-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let png = root.join("wide.png");
+        let jpeg = root.join("tall.jpg");
+        image::ImageBuffer::<image::Rgb<u8>, _>::from_pixel(4, 2, image::Rgb([20, 40, 60]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        image::ImageBuffer::<image::Rgb<u8>, _>::from_pixel(2, 4, image::Rgb([60, 40, 20]))
+            .save_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let png_image = decode_wallpaper(&png, [256, 256]).unwrap();
+        assert_eq!(png_image.size, [4, 2]);
+        let jpeg_image = decode_wallpaper(&jpeg, [256, 256]).unwrap();
+        assert_eq!(jpeg_image.size, [2, 4]);
+
+        let large = root.join("large.png");
+        image::ImageBuffer::<image::Rgb<u8>, _>::from_pixel(2000, 1000, image::Rgb([20, 40, 60]))
+            .save_with_format(&large, image::ImageFormat::Png)
+            .unwrap();
+        let resized = decode_wallpaper(&large, [500, 500]).unwrap();
+        assert_eq!(resized.size, [500, 250]);
+
+        let bad = root.join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        assert!(decode_wallpaper(&bad, [256, 256]).is_err());
+        assert!(bad.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

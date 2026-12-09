@@ -240,6 +240,8 @@ pub struct EguiApp {
     pub s_agent_review_conc: i64,
     pub s_kimi_cli_path: String,
     pub s_kimi_workspace_root: String,
+    pub s_glass_wallpaper_path: String,
+    pub s_glass_wallpaper_opacity: f32,
     pub s_web_bind: String,
     pub s_web_port: u16,
     pub s_web_token: String,
@@ -2013,9 +2015,21 @@ impl eframe::App for EguiApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let current_theme = self.app.lock_recover().cfg.theme.clone();
+        let (current_theme, wallpaper, wallpaper_opacity) = {
+            let cfg = &self.app.lock_recover().cfg;
+            (
+                cfg.theme.clone(),
+                cfg.glass_wallpaper_path(),
+                cfg.glass_wallpaper_opacity,
+            )
+        };
         if self.backdrop.mode() == native_backdrop::BackdropMode::Gradient {
             theme::paint_background(&ctx, &current_theme);
+        }
+        if theme::is_glass(&current_theme)
+            && let Some(path) = wallpaper
+        {
+            theme::paint_wallpaper(&ctx, &path, wallpaper_opacity);
         }
 
         // ── 布局：顶栏 / 状态栏 /（选中条）/ 中央视图 ──
@@ -2356,6 +2370,8 @@ fn main() -> anyhow::Result<()> {
                 s_agent_review_conc: 2,
                 s_kimi_cli_path: String::new(),
                 s_kimi_workspace_root: String::new(),
+                s_glass_wallpaper_path: String::new(),
+                s_glass_wallpaper_opacity: 1.0,
                 s_web_bind: cfg.web_bind.clone(),
                 s_web_port: cfg.web_port,
                 s_web_token: cfg.web_token.clone(),

@@ -42,6 +42,8 @@ pub fn open_settings(app: &mut EguiApp) {
     app.s_agent_review_conc = cfg.agent_review_concurrency as i64;
     app.s_kimi_cli_path = cfg.kimi_cli_path.clone();
     app.s_kimi_workspace_root = cfg.kimi_workspace_root.clone();
+    app.s_glass_wallpaper_path = cfg.glass_wallpaper_path.clone();
+    app.s_glass_wallpaper_opacity = cfg.glass_wallpaper_opacity;
     app.s_web_bind = cfg.web_bind.clone();
     app.s_web_port = cfg.web_port;
     app.s_web_token = cfg.web_token.clone();
@@ -168,6 +170,8 @@ fn save_settings(app: &mut EguiApp) -> bool {
         repos,
         poll_interval_min: poll,
         theme,
+        glass_wallpaper_path: app.s_glass_wallpaper_path.trim().to_string(),
+        glass_wallpaper_opacity: app.s_glass_wallpaper_opacity.clamp(0.0, 1.0),
         language,
         font_scale,
         renderer,
@@ -736,6 +740,40 @@ fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
             }
         });
     });
+    field(ui, tr(lang, "settings_glass_wallpaper"), |ui| {
+        let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(
+            row_size,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui.button(tr(lang, "settings_wallpaper_clear")).clicked() {
+                    app.s_glass_wallpaper_path.clear();
+                }
+                if ui.button(tr(lang, "settings_browse")).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            tr(lang, "settings_wallpaper_filter"),
+                            &["png", "jpg", "jpeg"],
+                        )
+                        .pick_file()
+                {
+                    app.s_glass_wallpaper_path = path.to_string_lossy().into_owned();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.s_glass_wallpaper_path)
+                        .hint_text("wallpapers/background.png")
+                        .desired_width(f32::INFINITY),
+                );
+            },
+        );
+    });
+    field(ui, tr(lang, "settings_wallpaper_opacity"), |ui| {
+        ui.add(egui::Slider::new(
+            &mut app.s_glass_wallpaper_opacity,
+            0.0..=1.0,
+        ));
+    });
+    ui.weak(tr(lang, "settings_wallpaper_hint"));
     // 语言：分段控件；切换即时生效并持久化
     field(ui, tr(lang, "settings_language"), |ui| {
         ui.horizontal(|ui| {
