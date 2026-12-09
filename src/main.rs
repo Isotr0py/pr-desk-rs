@@ -80,23 +80,27 @@ fn top_modal(
 #[derive(Debug)]
 struct KimiWorkspaceGeneration {
     root: PathBuf,
+    code_home: PathBuf,
     generation: u64,
 }
 
 impl KimiWorkspaceGeneration {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, code_home: PathBuf) -> Self {
         Self {
             root: workspace_root_identity(&root),
+            code_home: workspace_root_identity(&code_home),
             generation: 0,
         }
     }
 
-    fn set_root(&mut self, root: &std::path::Path) -> bool {
+    fn set_paths(&mut self, root: &std::path::Path, code_home: &std::path::Path) -> bool {
         let root = workspace_root_identity(root);
-        if self.root == root {
+        let code_home = workspace_root_identity(code_home);
+        if self.root == root && self.code_home == code_home {
             return false;
         }
         self.root = root;
+        self.code_home = code_home;
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -242,6 +246,7 @@ pub struct EguiApp {
     pub s_agent_review_conc: i64,
     pub s_kimi_cli_path: String,
     pub s_kimi_workspace_root: String,
+    pub s_kimi_code_home: String,
     pub s_web_bind: String,
     pub s_web_port: u16,
     pub s_web_token: String,
@@ -535,8 +540,11 @@ impl EguiApp {
     }
 
     fn sync_kimi_workspace_root(&mut self) {
-        let root = self.app.lock_recover().cfg.kimi_workspace_root_path();
-        if !self.kimi_workspace.set_root(&root) {
+        let (root, code_home) = {
+            let cfg = &self.app.lock_recover().cfg;
+            (cfg.kimi_workspace_root_path(), cfg.kimi_code_home_path())
+        };
+        if !self.kimi_workspace.set_paths(&root, &code_home) {
             return;
         }
         self.kimi_terminal = None;
@@ -2039,7 +2047,10 @@ fn main() -> anyhow::Result<()> {
                 kimi_context: None,
                 kimi_key: None,
                 kimi_terminal_cache: HashMap::new(),
-                kimi_workspace: KimiWorkspaceGeneration::new(cfg.kimi_workspace_root_path()),
+                kimi_workspace: KimiWorkspaceGeneration::new(
+                    cfg.kimi_workspace_root_path(),
+                    cfg.kimi_code_home_path(),
+                ),
                 scroll_to: None,
                 inbox_loading: false,
                 inbox_sel_id: None,
@@ -2081,6 +2092,7 @@ fn main() -> anyhow::Result<()> {
                 s_agent_review_conc: 2,
                 s_kimi_cli_path: String::new(),
                 s_kimi_workspace_root: String::new(),
+                s_kimi_code_home: String::new(),
                 s_web_bind: cfg.web_bind.clone(),
                 s_web_port: cfg.web_port,
                 s_web_token: cfg.web_token.clone(),
@@ -2138,16 +2150,20 @@ mod tests {
     }
 
     #[test]
-    fn workspace_generation_tracks_root_changes() {
+    fn workspace_generation_tracks_root_and_code_home_changes() {
         let first_root = std::env::temp_dir().join("pr-desk-main-workspace-a");
         let second_root = std::env::temp_dir().join("pr-desk-main-workspace-b");
-        let mut workspace = KimiWorkspaceGeneration::new(first_root.clone());
-        assert!(!workspace.set_root(&first_root));
+        let first_home = std::env::temp_dir().join("pr-desk-main-home-a");
+        let second_home = std::env::temp_dir().join("pr-desk-main-home-b");
+        let mut workspace = KimiWorkspaceGeneration::new(first_root.clone(), first_home.clone());
+        assert!(!workspace.set_paths(&first_root, &first_home));
         assert_eq!(workspace.generation, 0);
-        assert!(workspace.set_root(&second_root));
+        assert!(workspace.set_paths(&second_root, &first_home));
         assert_eq!(workspace.generation, 1);
-        assert!(!workspace.set_root(&second_root));
-        assert_eq!(workspace.generation, 1);
+        assert!(workspace.set_paths(&second_root, &second_home));
+        assert_eq!(workspace.generation, 2);
+        assert!(!workspace.set_paths(&second_root, &second_home));
+        assert_eq!(workspace.generation, 2);
     }
 
     #[test]

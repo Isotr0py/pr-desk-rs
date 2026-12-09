@@ -2757,6 +2757,7 @@ pub(crate) async fn prepare_kimi_context(
 ) -> anyhow::Result<crate::kimi_terminal::PrContext> {
     let identity = task_identity(app, &key.repo, key.number);
     let cfg = app.lock_recover().cfg.clone();
+    crate::kimi_terminal::bootstrap_kimi_code_home(&cfg.kimi_code_home_path())?;
     anyhow::ensure!(
         key.profile == identity.scope.profile,
         "Kimi profile is no longer active"
@@ -2775,7 +2776,8 @@ pub(crate) async fn prepare_kimi_context(
     );
     let agent_session_id = lock_for_task(app, &identity)
         .and_then(|a| a.db.load_agent_review(&key.repo, key.number).ok().flatten())
-        .and_then(|review| review["session_id"].as_str().map(str::to_string));
+        .and_then(|review| review["session_id"].as_str().map(str::to_string))
+        .filter(|session_id| crate::kimi_terminal::kimi_session_available(&cfg, session_id));
     let gh = github::GitHub::new(cfg.token(), &cfg.proxy)?;
     let cancel = register_cancel(app, &identity.scope);
     let stable =

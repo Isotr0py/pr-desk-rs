@@ -178,7 +178,7 @@ const ZH: &[(&str, &str)] = &[
     ("settings_kimi_cli_path", "Kimi CLI 路径（内嵌会话使用）"),
     (
         "settings_kimi_cli_hint",
-        "需要已安装并登录 Kimi CLI；会话在完整 PR Git 工作树中运行，支持插件、斜杠命令和会话恢复",
+        "需要已安装并登录 Kimi CLI；会话在轻量 PR Git 上下文中运行，支持插件、斜杠命令和会话恢复",
     ),
     ("settings_kimi_workspace_root", "Kimi 工作区根目录"),
     (
@@ -187,7 +187,16 @@ const ZH: &[(&str, &str)] = &[
     ),
     (
         "settings_kimi_workspace_hint",
-        "会话按 PR 和提交保存在此目录；修改后重启 CLI 生效",
+        "PR Git 上下文按 PR 和提交保存在此目录；修改后重启 CLI 生效",
+    ),
+    ("settings_kimi_code_home", "Kimi 独立数据目录"),
+    (
+        "settings_kimi_code_home_default",
+        "留空使用 data/kimi-code-home",
+    ),
+    (
+        "settings_kimi_code_home_hint",
+        "会话与主 Kimi Code 隔离；首次启动继承 API 配置、登录态和通用工具配置但不复制会话，修改后重启 CLI 生效",
     ),
     ("settings_browse", "浏览…"),
     ("settings_language", "语言 / Language"),
@@ -780,7 +789,7 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "settings_kimi_cli_hint",
-        "Requires an installed, signed-in Kimi CLI; sessions run in complete PR Git worktrees and support plugins, slash commands and resume",
+        "Requires an installed, signed-in Kimi CLI; sessions run in lightweight PR Git contexts and support plugins, slash commands and resume",
     ),
     ("settings_kimi_workspace_root", "Kimi workspace root"),
     (
@@ -789,7 +798,16 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "settings_kimi_workspace_hint",
-        "Sessions are saved per PR and commit; restart CLI after changing this directory",
+        "PR Git contexts are saved per PR and commit; restart CLI after changing this directory",
+    ),
+    ("settings_kimi_code_home", "Isolated Kimi data directory"),
+    (
+        "settings_kimi_code_home_default",
+        "Leave empty for data/kimi-code-home",
+    ),
+    (
+        "settings_kimi_code_home_hint",
+        "Isolates sessions from your main Kimi Code; first launch inherits API config, login and common tools but never sessions, restart CLI after changing",
     ),
     ("settings_browse", "Browse…"),
     ("settings_language", "语言 / Language"),

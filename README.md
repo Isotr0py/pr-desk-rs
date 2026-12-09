@@ -140,6 +140,17 @@ when the task finishes or is cancelled. Keep mirrors with the workspace when
 moving or backing it up, and only delete legacy `worktree/` directories after
 confirming they contain no uncommitted changes.
 
+`kimi_code_home` defaults to `data/kimi-code-home` and can also be absolute or
+relative to the data directory. PR Desk passes this directory to its embedded
+Kimi CLI as `KIMI_CODE_HOME`, keeping sessions out of your main Kimi Code
+workspace. On first launch in a new data directory without sessions, PR Desk
+inherits the main Kimi configuration, login credentials and common tools, with a
+backup of any existing configuration. It never copies sessions, project lists or
+search indexes, and later changes are not synchronized. Sessions from another
+data directory are not resumed. Changing either Kimi directory restarts desktop
+CLI sessions; restart a standalone Web server for configuration changes to take
+effect there.
+
 ## Agent deep reviews
 
 **Review with Kimi** creates a durable review session and run queue in the active

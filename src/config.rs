@@ -69,6 +69,8 @@ agent_review_concurrency = 2
 kimi_cli_path = "kimi"
 # Kimi CLI 工作区根目录（空 = data/kimi-workspaces；相对路径也锚定 data 目录）
 kimi_workspace_root = ""
+# Kimi CLI 独立数据目录（空 = data/kimi-code-home；会话、配置和登录与主 Kimi Code 隔离）
+kimi_code_home = ""
 # 桌面内嵌 Web UI（默认不自动启动；在 设置 > Web UI 中显式启动/停止）
 web_bind = "127.0.0.1"
 web_port = 8787
@@ -148,6 +150,8 @@ pub struct Config {
     pub kimi_cli_path: String,
     /// Kimi CLI 工作区根目录（空/相对路径均锚定 data_dir）
     pub kimi_workspace_root: String,
+    /// Kimi CLI 独立数据目录（空 = data/kimi-code-home，相对路径锚定 data_dir）
+    pub kimi_code_home: String,
     /// 桌面内嵌 Web UI 监听地址与端口；不存在自动启动开关
     pub web_bind: String,
     pub web_port: u16,
@@ -188,6 +192,7 @@ impl Default for Config {
             agent_review_concurrency: 2,
             kimi_cli_path: "kimi".into(),
             kimi_workspace_root: String::new(),
+            kimi_code_home: String::new(),
             web_bind: "127.0.0.1".into(),
             web_port: 8787,
             web_token: String::new(),
@@ -314,6 +319,19 @@ impl Config {
             root
         } else {
             crate::data_dir().join(root)
+        }
+    }
+
+    pub fn kimi_code_home_path(&self) -> PathBuf {
+        let configured = self.kimi_code_home.trim();
+        if configured.is_empty() {
+            return crate::data_dir().join("kimi-code-home");
+        }
+        let home = PathBuf::from(configured);
+        if home.is_absolute() {
+            home
+        } else {
+            crate::data_dir().join(home)
         }
     }
 
@@ -495,6 +513,8 @@ impl Config {
                 }
             } else if let Some(v) = parse_value(line, "kimi_workspace_root") {
                 cfg.kimi_workspace_root = unquote(v);
+            } else if let Some(v) = parse_value(line, "kimi_code_home") {
+                cfg.kimi_code_home = unquote(v);
             } else if let Some(v) = parse_value(line, "web_bind") {
                 cfg.web_bind = unquote(v);
             } else if let Some(v) = parse_value(line, "web_port") {
@@ -582,6 +602,7 @@ impl Config {
             ),
             ("kimi_cli_path", quote(&self.kimi_cli_path)),
             ("kimi_workspace_root", quote(&self.kimi_workspace_root)),
+            ("kimi_code_home", quote(&self.kimi_code_home)),
             ("web_bind", quote(&self.web_bind)),
             ("web_port", self.web_port.to_string()),
             ("web_token", quote(&self.web_token)),
@@ -754,6 +775,32 @@ mod tests {
     }
 
     #[test]
+    fn kimi_code_home_defaults_and_resolves_against_data_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-cfg-kimi-code-home-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let default = Config::load(&path).unwrap();
+        assert!(default.kimi_code_home_path().ends_with("kimi-code-home"));
+
+        std::fs::write(&path, "kimi_code_home = \"relative-home\"\n").unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().kimi_code_home_path(),
+            crate::data_dir().join("relative-home")
+        );
+
+        let absolute = dir.join("absolute-home");
+        std::fs::write(
+            &path,
+            format!("kimi_code_home = {}\n", quote(&absolute.to_string_lossy())),
+        )
+        .unwrap();
+        assert_eq!(Config::load(&path).unwrap().kimi_code_home_path(), absolute);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn glass_themes_parse_and_roundtrip() {
         let dir = std::env::temp_dir().join(format!("prdesk-cfg-glass-{}", std::process::id()));
         let path = dir.join("config.toml");
@@ -827,6 +874,7 @@ mod tests {
             agent_review_concurrency: 3,
             kimi_cli_path: "/opt/kimi/bin/kimi".into(),
             kimi_workspace_root: r#"D:\Kimi\工作 区"#.into(),
+            kimi_code_home: r#"D:\Kimi\独立 Home"#.into(),
             web_bind: "100.100.100.100".into(),
             web_port: 9876,
             web_token: "0123456789abcdef0123456789abcdef".into(),
@@ -862,6 +910,7 @@ mod tests {
         assert_eq!(loaded.agent_review_concurrency, 3);
         assert_eq!(loaded.kimi_cli_path, "/opt/kimi/bin/kimi");
         assert_eq!(loaded.kimi_workspace_root, r#"D:\Kimi\工作 区"#);
+        assert_eq!(loaded.kimi_code_home, r#"D:\Kimi\独立 Home"#);
         assert_eq!(loaded.web_bind, "100.100.100.100");
         assert_eq!(loaded.web_port, 9876);
         assert_eq!(loaded.web_token, "0123456789abcdef0123456789abcdef");

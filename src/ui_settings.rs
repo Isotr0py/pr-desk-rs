@@ -42,6 +42,7 @@ pub fn open_settings(app: &mut EguiApp) {
     app.s_agent_review_conc = cfg.agent_review_concurrency as i64;
     app.s_kimi_cli_path = cfg.kimi_cli_path.clone();
     app.s_kimi_workspace_root = cfg.kimi_workspace_root.clone();
+    app.s_kimi_code_home = cfg.kimi_code_home.clone();
     app.s_web_bind = cfg.web_bind.clone();
     app.s_web_port = cfg.web_port;
     app.s_web_token = cfg.web_token.clone();
@@ -192,6 +193,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
             }
         },
         kimi_workspace_root: app.s_kimi_workspace_root.trim().to_string(),
+        kimi_code_home: app.s_kimi_code_home.trim().to_string(),
         web_bind: app.s_web_bind.trim().to_string(),
         web_port: app.s_web_port,
         web_token: app.s_web_token.trim().to_string(),
@@ -209,6 +211,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
     let workspace_changed = {
         let a = app.app.lock_recover();
         a.cfg.kimi_workspace_root != new_cfg.kimi_workspace_root
+            || a.cfg.kimi_code_home != new_cfg.kimi_code_home
     };
     if workspace_changed {
         app.kimi_terminal = None;
@@ -885,6 +888,26 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
         );
     });
     ui.weak(tr(lang, "settings_kimi_workspace_hint"));
+    field(ui, tr(lang, "settings_kimi_code_home"), |ui| {
+        let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(
+            row_size,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui.button(tr(lang, "settings_browse")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                {
+                    app.s_kimi_code_home = path.to_string_lossy().into_owned();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.s_kimi_code_home)
+                        .hint_text(tr(lang, "settings_kimi_code_home_default"))
+                        .desired_width(f32::INFINITY),
+                );
+            },
+        );
+    });
+    ui.weak(tr(lang, "settings_kimi_code_home_hint"));
     ui.add_space(6.0);
     field(ui, tr(lang, "settings_review_prompt"), |ui| {
         ui.add_enabled(

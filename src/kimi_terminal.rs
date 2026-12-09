@@ -166,7 +166,11 @@ fn kimi_launch_args(fresh: bool) -> Vec<String> {
     args
 }
 
-fn kimi_launch_args_for_context(context: &PrContext, fresh: bool) -> Vec<String> {
+fn kimi_launch_args_for_context(
+    context: &PrContext,
+    fresh: bool,
+    continue_available: bool,
+) -> Vec<String> {
     if !fresh
         && let Some(session_id) = context
             .agent_session_id
@@ -175,7 +179,138 @@ fn kimi_launch_args_for_context(context: &PrContext, fresh: bool) -> Vec<String>
     {
         return vec!["--yolo".into(), "--session".into(), session_id.to_string()];
     }
-    kimi_launch_args(fresh)
+    kimi_launch_args(fresh || !continue_available)
+}
+
+fn kimi_session_index(cfg: &Config) -> Vec<serde_json::Value> {
+    let Ok(index) = std::fs::read_to_string(cfg.kimi_code_home_path().join("session_index.jsonl"))
+    else {
+        return Vec::new();
+    };
+    index
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+pub(crate) fn kimi_session_available(cfg: &Config, session_id: &str) -> bool {
+    !session_id.trim().is_empty()
+        && kimi_session_index(cfg)
+            .iter()
+            .any(|record| record["sessionId"].as_str() == Some(session_id))
+}
+
+fn workdir_identity(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = absolute.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = text.trim_end_matches('/');
+    #[cfg(windows)]
+    return text.to_lowercase();
+    #[cfg(not(windows))]
+    text.into()
+}
+
+fn kimi_continue_available(cfg: &Config, cwd: &Path) -> bool {
+    let cwd = workdir_identity(cwd);
+    kimi_session_index(cfg).iter().any(|record| {
+        record["workDir"]
+            .as_str()
+            .is_some_and(|workdir| workdir_identity(Path::new(workdir)) == cwd)
+    })
+}
+
+const KIMI_BOOTSTRAP_MARKER: &str = ".pr-desk-bootstrap-v1";
+
+fn copy_bootstrap_file(source: &Path, destination: &Path) -> Result<()> {
+    if !source.is_file() {
+        return Ok(());
+    }
+    if destination.exists()
+        && std::fs::read(source)
+            .is_ok_and(|source| std::fs::read(destination).is_ok_and(|current| source == current))
+    {
+        return Ok(());
+    }
+    let parent = destination.parent().context("Kimi 配置文件缺少父目录")?;
+    std::fs::create_dir_all(parent)?;
+    if destination.exists() {
+        let mut backup_name = destination
+            .file_name()
+            .context("Kimi 配置文件缺少文件名")?
+            .to_os_string();
+        backup_name.push(".pr-desk-backup");
+        std::fs::copy(destination, destination.with_file_name(backup_name))?;
+    }
+    std::fs::copy(source, destination)?;
+    Ok(())
+}
+
+fn copy_missing_directory(source: &Path, destination: &Path) -> Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_missing_directory(&entry.path(), &target)?;
+        } else if file_type.is_file() && !target.exists() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_kimi_session_data(home: &Path) -> bool {
+    home.join("session_index.jsonl").exists()
+        || home
+            .join("sessions")
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some())
+}
+
+fn bootstrap_kimi_code_home_from(source: &Path, destination: &Path) -> Result<()> {
+    if workdir_identity(source) == workdir_identity(destination)
+        || destination.join(KIMI_BOOTSTRAP_MARKER).exists()
+        || has_kimi_session_data(destination)
+        || !source.join("config.toml").is_file()
+    {
+        return Ok(());
+    }
+    std::fs::create_dir_all(destination)?;
+    for name in ["config.toml", "tui.toml", "mcp.json", "AGENTS.md"] {
+        copy_bootstrap_file(&source.join(name), &destination.join(name))?;
+    }
+    for name in ["credentials", "skills", "plugins"] {
+        copy_missing_directory(&source.join(name), &destination.join(name))?;
+    }
+    std::fs::write(destination.join(KIMI_BOOTSTRAP_MARKER), b"")
+        .context("写入 Kimi 配置继承标记失败")?;
+    Ok(())
+}
+
+#[cfg(not(test))]
+pub(crate) fn bootstrap_kimi_code_home(destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    let Some(home) = home.filter(|home| !home.is_empty()) else {
+        return Ok(());
+    };
+    let source = PathBuf::from(home).join(".kimi-code");
+    bootstrap_kimi_code_home_from(&source, destination)
+}
+
+#[cfg(test)]
+pub(crate) fn bootstrap_kimi_code_home(_destination: &Path) -> Result<()> {
+    Ok(())
 }
 
 pub(crate) fn kimi_pty_config(
@@ -189,11 +324,23 @@ pub(crate) fn kimi_pty_config(
     let shell = pr_desk_rs::ocr::resolve_cli_path_in(&cfg.kimi_cli_path, &launch_cwd)
         .to_string_lossy()
         .into_owned();
+    let code_home = cfg.kimi_code_home_path();
+    std::fs::create_dir_all(&code_home)
+        .with_context(|| format!("创建独立 Kimi 数据目录失败：{}", code_home.display()))?;
+    #[cfg(not(test))]
+    bootstrap_kimi_code_home(&code_home).context("继承主 Kimi Code 配置失败")?;
+    let cwd = prepare_context_dir(context, workspace_root)?;
+    let args = kimi_launch_args_for_context(context, fresh, kimi_continue_available(cfg, &cwd));
+    let mut env = pr_desk_rs::ocr::git_network_env(cfg);
+    env.push((
+        "KIMI_CODE_HOME".into(),
+        code_home.to_string_lossy().into_owned(),
+    ));
     Ok(PtyConfig {
         shell: Some(shell),
-        args: kimi_launch_args_for_context(context, fresh),
-        cwd: Some(prepare_context_dir(context, workspace_root)?),
-        env: pr_desk_rs::ocr::git_network_env(cfg),
+        args,
+        cwd: Some(cwd),
+        env,
         initial_size,
     })
 }
@@ -292,15 +439,116 @@ mod tests {
     fn agent_session_controls_resume_arguments() {
         let mut context = PrContext::default();
         assert_eq!(
-            kimi_launch_args_for_context(&context, false),
+            kimi_launch_args_for_context(&context, false, true),
             vec!["--yolo", "--continue"]
+        );
+        assert_eq!(
+            kimi_launch_args_for_context(&context, false, false),
+            vec!["--yolo"]
         );
         context.agent_session_id = Some("session-42".into());
         assert_eq!(
-            kimi_launch_args_for_context(&context, false),
+            kimi_launch_args_for_context(&context, false, false),
             vec!["--yolo", "--session", "session-42"]
         );
-        assert_eq!(kimi_launch_args_for_context(&context, true), vec!["--yolo"]);
+        assert_eq!(
+            kimi_launch_args_for_context(&context, true, true),
+            vec!["--yolo"]
+        );
+    }
+
+    #[test]
+    fn saved_session_must_exist_in_the_isolated_code_home() {
+        let home = std::env::temp_dir().join(format!(
+            "pr-desk-kimi-session-index-test-{}",
+            std::process::id()
+        ));
+        let workdir = home.join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let cfg = Config {
+            kimi_code_home: home.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert!(!kimi_session_available(&cfg, "session-old-home"));
+        assert!(!kimi_continue_available(&cfg, &workdir));
+        let record = serde_json::json!({
+            "sessionId": "session-current-home",
+            "workDir": workdir,
+        });
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            format!("{record}\nnot-json\n"),
+        )
+        .unwrap();
+        assert!(kimi_session_available(&cfg, "session-current-home"));
+        assert!(!kimi_session_available(&cfg, "session-old-home"));
+        assert!(!kimi_session_available(&cfg, ""));
+        assert!(kimi_continue_available(&cfg, &workdir));
+        assert!(!kimi_continue_available(&cfg, &home));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn bootstrap_copies_config_and_credentials_but_never_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-kimi-bootstrap-test-{}",
+            std::process::id()
+        ));
+        let source = root.join("source");
+        let destination = root.join("destination");
+        std::fs::create_dir_all(source.join("credentials")).unwrap();
+        std::fs::create_dir_all(source.join("plugins/managed/demo")).unwrap();
+        std::fs::create_dir_all(source.join("skills/demo")).unwrap();
+        std::fs::create_dir_all(source.join("sessions/old")).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(source.join("config.toml"), "default_model = \"main\"\n").unwrap();
+        std::fs::write(source.join("tui.toml"), "theme = \"dark\"\n").unwrap();
+        std::fs::write(source.join("mcp.json"), "{}\n").unwrap();
+        std::fs::write(source.join("AGENTS.md"), "main instructions\n").unwrap();
+        std::fs::write(source.join("credentials/managed.json"), "credential\n").unwrap();
+        std::fs::write(source.join("plugins/managed/demo/plugin.json"), "{}\n").unwrap();
+        std::fs::write(source.join("skills/demo/SKILL.md"), "skill\n").unwrap();
+        std::fs::write(source.join("sessions/old/state.json"), "{}\n").unwrap();
+        std::fs::write(source.join("projects.json"), "{}\n").unwrap();
+        std::fs::write(destination.join("config.toml"), "old config\n").unwrap();
+
+        bootstrap_kimi_code_home_from(&source, &destination).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.join("config.toml")).unwrap(),
+            "default_model = \"main\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("config.toml.pr-desk-backup")).unwrap(),
+            "old config\n"
+        );
+        assert!(destination.join("credentials/managed.json").is_file());
+        assert!(
+            destination
+                .join("plugins/managed/demo/plugin.json")
+                .is_file()
+        );
+        assert!(destination.join("skills/demo/SKILL.md").is_file());
+        assert!(!destination.join("sessions").exists());
+        assert!(!destination.join("session_index.jsonl").exists());
+        assert!(!destination.join("projects.json").exists());
+        assert!(destination.join(KIMI_BOOTSTRAP_MARKER).is_file());
+
+        std::fs::write(source.join("config.toml"), "changed main\n").unwrap();
+        bootstrap_kimi_code_home_from(&source, &destination).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.join("config.toml")).unwrap(),
+            "default_model = \"main\"\n"
+        );
+
+        std::fs::remove_file(destination.join(KIMI_BOOTSTRAP_MARKER)).unwrap();
+        std::fs::write(destination.join("session_index.jsonl"), "").unwrap();
+        std::fs::write(source.join("config.toml"), "must not overwrite\n").unwrap();
+        bootstrap_kimi_code_home_from(&source, &destination).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.join("config.toml")).unwrap(),
+            "default_model = \"main\"\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn prepare_published_context(context: &PrContext, root: &Path) -> Result<PathBuf> {
@@ -444,6 +692,44 @@ mod tests {
             pr_desk_rs::ocr::resolve_cli_path_in("kimi", &cwd),
             PathBuf::from("kimi")
         );
+    }
+
+    #[test]
+    fn pty_config_injects_isolated_kimi_code_home() {
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-kimi-code-home-test-{}",
+            std::process::id()
+        ));
+        let code_home = root.join("code-home");
+        let context = PrContext {
+            repo: "owner/repo".into(),
+            number: 42,
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            ..Default::default()
+        };
+        prepare_published_context(&context, &root).unwrap();
+        let cfg = Config {
+            kimi_code_home: code_home.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let pty =
+            kimi_pty_config(&cfg, &context, &root, false, TerminalSize::new(100, 32)).unwrap();
+        assert_eq!(pty.args, vec!["--yolo"]);
+        let env = pty
+            .env
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            env.get("KIMI_CODE_HOME"),
+            Some(&code_home.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert!(code_home.is_dir());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
