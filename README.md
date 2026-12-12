@@ -47,10 +47,15 @@ cargo run --release
 bash scripts/build-release.sh --locked
 ```
 
+Prebuilt archives are available from the repository's Releases page. Download
+the `nightly` prerelease for Windows x86_64, Linux x86_64 or macOS ARM64, extract
+it and run the app; no Rust or Node.js toolchain is required. The fixed `nightly`
+tag is updated after a successful build of each new commit on `main`. Stable `v*`
+releases provide the same three platform packages.
+
 Windows is the primary desktop development target. CI tests Windows x86_64,
 Linux x86_64 and macOS ARM64 on pull requests, main and tags. Main/tag pushes
-and manual workflow runs also package all three platforms; a `v*` tag publishes
-the three packages in one GitHub Release.
+and manual workflow runs also package all three platforms.
 
 Optional runtime tools:
 
