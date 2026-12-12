@@ -206,13 +206,6 @@ fn save_settings(app: &mut EguiApp) -> bool {
         dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
         return false;
     }
-    let workspace_changed = {
-        let a = app.app.lock_recover();
-        a.cfg.kimi_workspace_root != new_cfg.kimi_workspace_root
-    };
-    if workspace_changed {
-        app.kimi_terminal = None;
-    }
     {
         let mut a = app.app.lock_recover();
         a.cfg = new_cfg.clone();
@@ -368,6 +361,7 @@ fn start_web(app: &mut EguiApp) {
     let server = match crate::web::start_embedded(
         app.app.clone(),
         app.cmd_tx.clone(),
+        app.kimi_manager.clone(),
         bind,
         port,
         token.clone(),

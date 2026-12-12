@@ -18,21 +18,19 @@ mod ui_settings;
 mod web;
 mod worker;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{broadcast, mpsc::UnboundedSender};
 
 use pr_desk_rs::config::{Config, normalize_poll_interval_min};
 use pr_desk_rs::db::Db;
 use pr_desk_rs::i18n::{tr, trf};
+use pr_desk_rs::kimi_acp::{KimiEvent, KimiSession, KimiSessionStatus, KimiSnapshot};
 
 use state::*;
-
-const MAX_PARKED_KIMI_TERMINALS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -162,18 +160,13 @@ fn notification_preview(
     })
 }
 
-struct ParkedKimiTerminal {
-    terminal: kimi_terminal::KimiTerminal,
-    context: kimi_terminal::PrContext,
-    last_used: Instant,
-}
-
 /// UI 侧即时状态（App 是业务状态；这里是面板/弹窗/表单等展示态）。
 pub struct EguiApp {
     pub app: Arc<Mutex<App>>,
     pub cmd_tx: UnboundedSender<Cmd>,
     pub msg_rx: mpsc::Receiver<Msg>,
     pub worker_handle: Option<std::thread::JoinHandle<()>>,
+    pub kimi_manager: pr_desk_rs::kimi_acp::KimiManager,
     pub md_cache: egui_commonmark::CommonMarkCache,
     pub last_poll: Instant,
     pub cfg_path: PathBuf,
@@ -196,12 +189,16 @@ pub struct EguiApp {
     pub review_run_started: Option<Instant>,
     pub agent_confirm: Option<(i64, String)>,
     pub next_kimi_request_id: u64,
-    pub kimi_terminal: Option<kimi_terminal::KimiTerminal>,
-    pub kimi_terminal_error: String,
-    pub kimi_terminal_preparing: bool,
-    pub kimi_context: Option<kimi_terminal::PrContext>,
+    pub kimi_prepare_request_id: Option<u64>,
+    pub kimi_session: Option<Arc<KimiSession>>,
+    pub kimi_snapshot: Option<KimiSnapshot>,
+    pub kimi_events: Option<broadcast::Receiver<KimiEvent>>,
+    pub kimi_error: String,
+    pub kimi_preparing: bool,
     pub kimi_key: Option<kimi_terminal::KimiKey>,
-    kimi_terminal_cache: HashMap<kimi_terminal::KimiKey, ParkedKimiTerminal>,
+    pub kimi_composer: String,
+    pub kimi_new_confirm: Option<Instant>,
+    pub kimi_manually_closed: bool,
     kimi_workspace: KimiWorkspaceGeneration,
     // ── Inbox ──
     pub inbox_loading: bool,
@@ -466,13 +463,10 @@ impl EguiApp {
 
     /// 详情面板 tab 切换 → 惰性拉取对应数据（会话/Checks/Files；各自 120s 节流）。
     /// Files（合并 diff 视图）tab：diff 缓存缺失时补发 FetchDiff（每 PR 一次去重）。
-    pub fn panel_tab_changed(&mut self, t: usize, ctx: &egui::Context) {
+    pub fn panel_tab_changed(&mut self, t: usize, _ctx: &egui::Context) {
         if t == 5 {
-            self.ensure_kimi_terminal(ctx);
+            self.ensure_kimi_session();
             return;
-        }
-        if let Some(terminal) = self.kimi_terminal.as_ref() {
-            terminal.surrender_focus();
         }
         let parts = match t {
             2 => PART_CONVO,
@@ -502,49 +496,28 @@ impl EguiApp {
         self.next_kimi_request_id
     }
 
-    fn park_kimi_terminal(&mut self) {
-        let Some(key) = self.kimi_key.clone() else {
-            return;
-        };
-        let Some(terminal) = self.kimi_terminal.take() else {
-            return;
-        };
-        let Some(context) = self.kimi_context.clone() else {
-            self.kimi_terminal = Some(terminal);
-            return;
-        };
-        self.kimi_terminal_cache.insert(
-            key,
-            ParkedKimiTerminal {
-                terminal,
-                context,
-                last_used: Instant::now(),
-            },
-        );
-        while self.kimi_terminal_cache.len() > MAX_PARKED_KIMI_TERMINALS {
-            let oldest = self
-                .kimi_terminal_cache
-                .iter()
-                .min_by_key(|(_, parked)| parked.last_used)
-                .map(|(key, _)| key.clone());
-            let Some(oldest) = oldest else {
-                break;
-            };
-            self.kimi_terminal_cache.remove(&oldest);
-        }
+    fn detach_kimi_session(&mut self) {
+        self.kimi_events = None;
+        self.kimi_snapshot = None;
+        self.kimi_session = None;
+    }
+
+    fn reset_kimi_view(&mut self) {
+        self.detach_kimi_session();
+        self.kimi_key = None;
+        self.kimi_prepare_request_id = None;
+        self.kimi_preparing = false;
+        self.kimi_error.clear();
+        self.kimi_composer.clear();
+        self.kimi_new_confirm = None;
+        self.kimi_manually_closed = false;
     }
 
     fn sync_kimi_workspace_root(&mut self) {
         let root = self.app.lock_recover().cfg.kimi_workspace_root_path();
-        if !self.kimi_workspace.set_root(&root) {
-            return;
+        if self.kimi_workspace.set_root(&root) {
+            self.reset_kimi_view();
         }
-        self.kimi_terminal = None;
-        self.kimi_terminal_cache.clear();
-        self.kimi_terminal_preparing = false;
-        self.kimi_terminal_error.clear();
-        self.kimi_context = None;
-        self.kimi_key = None;
     }
 
     fn current_kimi_key(&mut self) -> Option<kimi_terminal::KimiKey> {
@@ -567,52 +540,228 @@ impl EguiApp {
         {
             return Some(key.clone());
         }
-        if let Some(key) = self
-            .kimi_terminal_cache
-            .keys()
-            .find(|key| key.matches_workspace(&profile, &repo, number, &root))
-        {
-            let key = key.clone();
-            self.kimi_key = Some(key.clone());
-            return Some(key);
-        }
-        let key =
-            kimi_terminal::KimiKey::new(profile, repo, number, self.next_kimi_request(), &root);
+        self.detach_kimi_session();
+        self.kimi_prepare_request_id = None;
+        self.kimi_preparing = false;
+        self.kimi_error.clear();
+        self.kimi_composer.clear();
+        self.kimi_new_confirm = None;
+        self.kimi_manually_closed = false;
+        let key = kimi_terminal::KimiKey::new(profile, repo, number, &root);
         self.kimi_key = Some(key.clone());
         Some(key)
     }
 
-    pub fn ensure_kimi_terminal(&mut self, ctx: &egui::Context) {
+    fn attach_kimi_session(&mut self, key: kimi_terminal::KimiKey, session: Arc<KimiSession>) {
+        let subscription = session.subscribe();
+        self.kimi_key = Some(key);
+        self.kimi_snapshot = Some(subscription.snapshot);
+        self.kimi_events = Some(subscription.events);
+        self.kimi_session = Some(session);
+        self.kimi_prepare_request_id = None;
+        self.kimi_preparing = false;
+        self.kimi_error.clear();
+        self.kimi_manually_closed = false;
+    }
+
+    fn begin_kimi_prepare(&mut self, fresh: bool) {
         let Some(key) = self.current_kimi_key() else {
-            self.kimi_terminal = None;
             return;
         };
-        if self
-            .kimi_terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.key() == &key)
-            || self.kimi_terminal_preparing
-            || !self.kimi_terminal_error.is_empty()
+        self.detach_kimi_session();
+        self.kimi_error.clear();
+        self.kimi_manually_closed = false;
+        self.kimi_new_confirm = None;
+        let request_id = self.next_kimi_request();
+        self.kimi_prepare_request_id = Some(request_id);
+        self.kimi_preparing = true;
+        if let Err(error) = self.cmd_tx.send(Cmd::PrepareKimiContext {
+            key,
+            request_id,
+            fresh,
+        }) {
+            self.kimi_prepare_request_id = None;
+            self.kimi_preparing = false;
+            self.kimi_error = error.to_string();
+        }
+    }
+
+    pub fn ensure_kimi_session(&mut self) {
+        let Some(key) = self.current_kimi_key() else {
+            self.detach_kimi_session();
+            return;
+        };
+        if self.kimi_session.is_some()
+            || self.kimi_preparing
+            || self.kimi_manually_closed
+            || !self.kimi_error.is_empty()
         {
             return;
         }
-        if let Some(parked) = self.kimi_terminal_cache.remove(&key) {
-            self.kimi_context = Some(parked.context);
-            if !parked.terminal.is_closed() {
-                self.kimi_terminal = Some(parked.terminal);
-                return;
+        if let Some(session) = self.kimi_manager.lookup_session(&key) {
+            self.attach_kimi_session(key, session);
+            return;
+        }
+        self.begin_kimi_prepare(false);
+    }
+
+    pub fn new_kimi_session(&mut self) {
+        self.begin_kimi_prepare(true);
+    }
+
+    pub fn reconnect_kimi_session(&mut self) {
+        self.begin_kimi_prepare(false);
+    }
+
+    pub fn send_kimi_prompt(&mut self) {
+        let text = self.kimi_composer.trim().to_string();
+        if text.is_empty() || self.kimi_session.is_none() || self.kimi_preparing {
+            return;
+        }
+        if self.kimi_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.turn.active || snapshot.status == KimiSessionStatus::Closed
+        }) {
+            return;
+        }
+        let (Some(key), Some(instance_id)) = (
+            self.kimi_key.clone(),
+            self.kimi_session
+                .as_ref()
+                .map(|session| session.instance_id()),
+        ) else {
+            return;
+        };
+        if self
+            .cmd_tx
+            .send(Cmd::KimiPrompt {
+                key,
+                instance_id,
+                text,
+            })
+            .is_ok()
+        {
+            self.kimi_composer.clear();
+            if let Some(snapshot) = self.kimi_snapshot.as_mut() {
+                snapshot.turn.active = true;
+                snapshot.turn.stop_reason = None;
+                snapshot.status = KimiSessionStatus::Running;
+                snapshot.error = None;
             }
         }
-        self.kimi_terminal = None;
-        if let Some(context) = self.kimi_context.clone() {
-            let cfg = self.app.lock_recover().cfg.clone();
-            match kimi_terminal::KimiTerminal::spawn(key, &cfg, &context, ctx, false) {
-                Ok(terminal) => self.kimi_terminal = Some(terminal),
-                Err(error) => self.kimi_terminal_error = error.to_string(),
+    }
+
+    pub fn cancel_kimi_turn(&mut self) {
+        if let (Some(key), Some(instance_id)) = (
+            self.kimi_key.clone(),
+            self.kimi_session
+                .as_ref()
+                .map(|session| session.instance_id()),
+        ) {
+            let _ = self.cmd_tx.send(Cmd::KimiCancel { key, instance_id });
+        }
+    }
+
+    pub fn close_kimi_session(&mut self) {
+        if let (Some(key), Some(instance_id)) = (
+            self.kimi_key.clone(),
+            self.kimi_session
+                .as_ref()
+                .map(|session| session.instance_id()),
+        ) {
+            let _ = self.cmd_tx.send(Cmd::KimiClose { key, instance_id });
+        }
+        self.detach_kimi_session();
+        self.kimi_prepare_request_id = None;
+        self.kimi_preparing = false;
+        self.kimi_error.clear();
+        self.kimi_new_confirm = None;
+        self.kimi_manually_closed = true;
+    }
+
+    fn apply_kimi_event(&mut self, event: KimiEvent) {
+        match event {
+            KimiEvent::Snapshot { snapshot } => self.kimi_snapshot = Some(snapshot),
+            KimiEvent::EntryUpdated { entry } => {
+                let Some(snapshot) = self.kimi_snapshot.as_mut() else {
+                    return;
+                };
+                if let Some(current) = snapshot
+                    .entries
+                    .iter_mut()
+                    .find(|current| current.id == entry.id)
+                {
+                    *current = entry;
+                } else {
+                    snapshot.entries.push(entry);
+                    if snapshot.entries.len() > 256 {
+                        let remove = snapshot.entries.len() - 256;
+                        snapshot.entries.drain(0..remove);
+                    }
+                }
             }
-        } else {
-            self.kimi_terminal_preparing = true;
-            let _ = self.cmd_tx.send(Cmd::PrepareKimiContext { key });
+            KimiEvent::PermissionAdded { permission } => {
+                if let Some(snapshot) = self.kimi_snapshot.as_mut()
+                    && !snapshot
+                        .pending_permissions
+                        .iter()
+                        .any(|current| current.request_id == permission.request_id)
+                {
+                    snapshot.pending_permissions.push(permission);
+                }
+            }
+            KimiEvent::PermissionRemoved { request_id } => {
+                if let Some(snapshot) = self.kimi_snapshot.as_mut() {
+                    snapshot
+                        .pending_permissions
+                        .retain(|permission| permission.request_id != request_id);
+                }
+            }
+        }
+    }
+
+    fn drain_kimi_events(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        let mut resubscribe = false;
+        let mut closed = false;
+        let mut receiver = self.kimi_events.take();
+        if let Some(events) = receiver.as_mut() {
+            loop {
+                match events.try_recv() {
+                    Ok(event) => {
+                        self.apply_kimi_event(event);
+                        changed = true;
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        resubscribe = true;
+                        break;
+                    }
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !resubscribe && !closed {
+            self.kimi_events = receiver;
+        }
+        if resubscribe {
+            if let Some(session) = self.kimi_session.clone() {
+                let subscription = session.subscribe();
+                self.kimi_snapshot = Some(subscription.snapshot);
+                self.kimi_events = Some(subscription.events);
+                changed = true;
+            }
+        } else if closed {
+            if let Some(session) = self.kimi_session.as_ref() {
+                self.kimi_snapshot = Some(session.snapshot());
+            }
+            self.kimi_events = None;
+            changed = true;
+        }
+        if changed {
+            ctx.request_repaint();
         }
     }
 
@@ -841,6 +990,7 @@ impl EguiApp {
         let keys: Vec<(String, i64)> = items.iter().map(|(r, n, _)| (r.clone(), *n)).collect();
         if let Some(pd) = &self.panel {
             if keys.iter().any(|(r, n)| *r == pd.repo && *n == pd.number) {
+                self.reset_kimi_view();
                 self.panel = None;
             }
         }
@@ -1145,12 +1295,8 @@ impl EguiApp {
                     .is_none_or(|old| old.repo != pd.repo || old.number != pd.number);
                 if reset {
                     self.diff_files.clear();
-                    self.park_kimi_terminal();
+                    self.reset_kimi_view();
                     self.review_run_started = None;
-                    self.kimi_terminal_error.clear();
-                    self.kimi_terminal_preparing = false;
-                    self.kimi_context = None;
-                    self.kimi_key = None;
                 }
                 self.panel = Some(*pd);
             }
@@ -1232,22 +1378,45 @@ impl EguiApp {
                 a.needs_you = rows;
                 a.needs_you_loading = false;
             }
-            Msg::KimiContextReady { key, context } => {
-                if self.kimi_key == Some(key.clone()) && self.kimi_terminal_preparing {
-                    self.kimi_terminal_preparing = false;
-                    self.kimi_context = Some(*context);
-                    let workspace = self.kimi_context.clone().unwrap();
-                    let cfg = self.app.lock_recover().cfg.clone();
-                    match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, false) {
-                        Ok(terminal) => self.kimi_terminal = Some(terminal),
-                        Err(error) => self.kimi_terminal_error = error.to_string(),
-                    }
+            Msg::KimiContextReady {
+                key,
+                request_id,
+                session,
+            } => {
+                if self.kimi_key == Some(key.clone())
+                    && self.kimi_preparing
+                    && self.kimi_prepare_request_id == Some(request_id)
+                {
+                    self.attach_kimi_session(key, session);
                 }
             }
-            Msg::KimiContextFailed { key, error } => {
-                if self.kimi_key == Some(key.clone()) && self.kimi_terminal_preparing {
-                    self.kimi_terminal_preparing = false;
-                    self.kimi_terminal_error = error;
+            Msg::KimiContextFailed {
+                key,
+                request_id,
+                instance_id,
+                error,
+            } => {
+                if self.kimi_key != Some(key) {
+                    return;
+                }
+                if request_id == 0 {
+                    if self
+                        .kimi_session
+                        .as_ref()
+                        .is_some_and(|session| Some(session.instance_id()) == instance_id)
+                        && !self.kimi_preparing
+                    {
+                        self.kimi_error = error.clone();
+                        if let Some(snapshot) = self.kimi_snapshot.as_mut() {
+                            snapshot.turn.active = false;
+                            snapshot.status = KimiSessionStatus::Error;
+                            snapshot.error = Some(error);
+                        }
+                    }
+                } else if self.kimi_preparing && self.kimi_prepare_request_id == Some(request_id) {
+                    self.kimi_prepare_request_id = None;
+                    self.kimi_preparing = false;
+                    self.kimi_error = error;
                 }
             }
             Msg::InboxRows(rows_json) => {
@@ -1422,9 +1591,7 @@ impl EguiApp {
     }
 
     pub(crate) fn close_pr_panel(&mut self) {
-        if let Some(terminal) = self.kimi_terminal.as_ref() {
-            terminal.surrender_focus();
-        }
+        self.reset_kimi_view();
         self.app.lock_recover().selected = None;
         self.panel = None;
         self.diff_files.clear();
@@ -1438,14 +1605,6 @@ impl EguiApp {
         }
         if self.view_mode == 1 && self.nd_open {
             self.close_inbox_preview();
-            return;
-        }
-        if self.panel_tab == 5
-            && self
-                .kimi_terminal
-                .as_ref()
-                .is_some_and(kimi_terminal::KimiTerminal::has_focus)
-        {
             return;
         }
         if self.panel.is_some() {
@@ -1718,6 +1877,13 @@ impl eframe::App for EguiApp {
             }
             self.apply_msg(ctx, msg);
         }
+        self.drain_kimi_events(ctx);
+        if self.panel.is_some() && self.panel_tab == 5 {
+            self.ensure_kimi_session();
+        }
+        if self.kimi_events.is_some() || self.kimi_preparing {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         // F12 = 视口截图存系统临时目录 prdesk-shot.png；GPU 回读不受窗口遮挡/多屏 DPI 影响。
         if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
             self.request_shot(&ctx);
@@ -1795,6 +1961,7 @@ impl eframe::App for EguiApp {
         if let Some(h) = self.worker_handle.take() {
             let _ = h.join();
         }
+        self.kimi_manager.shutdown();
     }
 }
 
@@ -1989,11 +2156,13 @@ fn main() -> anyhow::Result<()> {
             let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
             let app = Arc::new(Mutex::new(App::new(cfg.clone(), db)));
             app.lock_recover().status_msg = status_msg;
+            let kimi_manager = kimi_terminal::manager_from_config(&cfg)?;
             let (cmd_tx, worker_handle) = worker::spawn(
                 app.clone(),
                 msg_tx.clone(),
                 cc.egui_ctx.clone(),
                 cfg_path.clone(),
+                kimi_manager.clone(),
             );
             // Windows 托盘：左键还原 / 右键菜单「显示 / 退出」。
             #[cfg(windows)]
@@ -2016,6 +2185,7 @@ fn main() -> anyhow::Result<()> {
                 cmd_tx,
                 msg_rx,
                 worker_handle: Some(worker_handle),
+                kimi_manager,
                 md_cache: egui_commonmark::CommonMarkCache::default(),
                 last_poll: Instant::now(),
                 cfg_path,
@@ -2033,12 +2203,16 @@ fn main() -> anyhow::Result<()> {
                 review_run_started: None,
                 agent_confirm: None,
                 next_kimi_request_id: 0,
-                kimi_terminal: None,
-                kimi_terminal_error: String::new(),
-                kimi_terminal_preparing: false,
-                kimi_context: None,
+                kimi_prepare_request_id: None,
+                kimi_session: None,
+                kimi_snapshot: None,
+                kimi_events: None,
+                kimi_error: String::new(),
+                kimi_preparing: false,
                 kimi_key: None,
-                kimi_terminal_cache: HashMap::new(),
+                kimi_composer: String::new(),
+                kimi_new_confirm: None,
+                kimi_manually_closed: false,
                 kimi_workspace: KimiWorkspaceGeneration::new(cfg.kimi_workspace_root_path()),
                 scroll_to: None,
                 inbox_loading: false,

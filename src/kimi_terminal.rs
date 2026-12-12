@@ -1,93 +1,27 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use egui_xterm::{TerminalConfig, TerminalResponse, TerminalRuntime};
-use egui_xterm_pty::{PtyBackend, PtyConfig, TerminalInput, TerminalSize};
+
 use pr_desk_rs::config::Config;
+use pr_desk_rs::kimi_acp::KimiManager;
+pub use pr_desk_rs::kimi_acp::{KimiKey, PrContext};
 
-#[derive(Clone, Debug, Default)]
-pub struct PrContext {
-    pub repo: String,
-    pub number: i64,
-    pub base_repo: String,
-    pub base_sha: String,
-    pub head_sha: String,
-    pub title: String,
-    pub body: String,
-    pub diff: String,
-    pub agent_session_id: Option<String>,
+pub fn manager_from_config(cfg: &Config) -> Result<KimiManager> {
+    let launch_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cli = pr_desk_rs::ocr::resolve_cli_path_in(&cfg.kimi_cli_path, &launch_cwd);
+    KimiManager::new(
+        cli,
+        cfg.kimi_workspace_root_path(),
+        pr_desk_rs::ocr::git_network_env(cfg),
+    )
 }
 
-impl PrContext {
-    pub fn from_snapshot(
-        snapshot: &pr_desk_rs::ocr::OcrGitSnapshot,
-        meta: &serde_json::Value,
-        diff: String,
-    ) -> Self {
-        Self {
-            repo: snapshot.repo().to_string(),
-            number: snapshot.number(),
-            base_repo: snapshot.base_repo().to_string(),
-            base_sha: snapshot.base_sha().to_string(),
-            head_sha: snapshot.head_sha().to_string(),
-            title: meta["title"].as_str().unwrap_or("").to_string(),
-            body: meta["body"].as_str().unwrap_or("").to_string(),
-            diff,
-            agent_session_id: None,
-        }
+fn canonical_base_repo(context: &PrContext) -> &str {
+    if context.base_repo.is_empty() {
+        &context.repo
+    } else {
+        &context.base_repo
     }
-
-    fn canonical_base_repo(&self) -> &str {
-        if self.base_repo.is_empty() {
-            &self.repo
-        } else {
-            &self.base_repo
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KimiKey {
-    pub profile: String,
-    pub repo: String,
-    pub number: i64,
-    pub request_id: u64,
-    pub workspace_root: PathBuf,
-}
-
-impl KimiKey {
-    pub fn new(
-        profile: String,
-        repo: String,
-        number: i64,
-        request_id: u64,
-        workspace_root: &Path,
-    ) -> Self {
-        Self {
-            profile,
-            repo,
-            number,
-            request_id,
-            workspace_root: workspace_root_identity(workspace_root),
-        }
-    }
-
-    pub fn matches_workspace(
-        &self,
-        profile: &str,
-        repo: &str,
-        number: i64,
-        workspace_root: &Path,
-    ) -> bool {
-        self.profile == profile
-            && self.repo == repo
-            && self.number == number
-            && self.workspace_root == workspace_root_identity(workspace_root)
-    }
-}
-
-fn workspace_root_identity(root: &Path) -> PathBuf {
-    std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> {
@@ -99,7 +33,7 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
         root,
     );
     let repository = path.join("repository");
-    let base_repo = context.canonical_base_repo();
+    let base_repo = canonical_base_repo(context);
     let mirror = pr_desk_rs::ocr::repository_mirror_path(root, base_repo);
     pr_desk_rs::ocr::validate_repository_gitdir(&repository, &mirror)
         .context("PR 问答快照尚未发布或 Git 指针不匹配")?;
@@ -123,7 +57,6 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
             "title": context.title,
             "pull_ref": format!("refs/pull/{}/head", context.number),
             "remote": remote,
-            "agent_session_id": context.agent_session_id,
         }))?,
     )?;
     pr_desk_rs::ocr::write_context_file_atomic(
@@ -145,163 +78,10 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
     Ok(repository)
 }
 
-pub struct KimiTerminal {
-    key: KimiKey,
-    runtime: TerminalRuntime<PtyBackend>,
-    last_response: Option<TerminalResponse>,
-    swarm_startup_pending: bool,
-}
-
-pub(crate) const KIMI_SWARM_STARTUP_INPUT: &[u8] = b"\x1b[200~/swarm on\x1b[201~\r";
-
-pub(crate) fn kimi_cli_is_ready(text: &str) -> bool {
-    text.contains("Welcome to Kimi Code!") || text.contains("MCP server ")
-}
-
-fn kimi_launch_args(fresh: bool) -> Vec<String> {
-    let mut args = vec!["--yolo".into()];
-    if !fresh {
-        args.push("--continue".into());
-    }
-    args
-}
-
-fn kimi_launch_args_for_context(context: &PrContext, fresh: bool) -> Vec<String> {
-    if !fresh
-        && let Some(session_id) = context
-            .agent_session_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-    {
-        return vec!["--yolo".into(), "--session".into(), session_id.to_string()];
-    }
-    kimi_launch_args(fresh)
-}
-
-pub(crate) fn kimi_pty_config(
-    cfg: &Config,
-    context: &PrContext,
-    workspace_root: &Path,
-    fresh: bool,
-    initial_size: TerminalSize,
-) -> Result<PtyConfig> {
-    let launch_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let shell = pr_desk_rs::ocr::resolve_cli_path_in(&cfg.kimi_cli_path, &launch_cwd)
-        .to_string_lossy()
-        .into_owned();
-    Ok(PtyConfig {
-        shell: Some(shell),
-        args: kimi_launch_args_for_context(context, fresh),
-        cwd: Some(prepare_context_dir(context, workspace_root)?),
-        env: pr_desk_rs::ocr::git_network_env(cfg),
-        initial_size,
-    })
-}
-
-impl KimiTerminal {
-    pub fn spawn(
-        key: KimiKey,
-        cfg: &Config,
-        context: &PrContext,
-        ctx: &egui::Context,
-        fresh: bool,
-    ) -> Result<Self> {
-        let repaint = ctx.clone();
-        let backend = PtyBackend::spawn_with_repaint(
-            kimi_pty_config(
-                cfg,
-                context,
-                &key.workspace_root,
-                fresh,
-                TerminalSize::new(100, 32),
-            )?,
-            Box::new(move || repaint.request_repaint()),
-        )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let mut config = TerminalConfig::default();
-        config.theme = crate::theme::terminal_theme(&cfg.theme);
-        config.background_opacity = crate::theme::terminal_background_opacity(&cfg.theme);
-        Ok(Self {
-            key,
-            runtime: TerminalRuntime::with_config(backend, config),
-            last_response: None,
-            swarm_startup_pending: true,
-        })
-    }
-
-    pub fn key(&self) -> &KimiKey {
-        &self.key
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.runtime.input().is_closed()
-    }
-
-    pub fn show(&mut self, ui: &mut egui::Ui, theme: &str) {
-        let config = self.runtime.config_mut();
-        config.theme = crate::theme::terminal_theme(theme);
-        config.background_opacity = crate::theme::terminal_background_opacity(theme);
-        self.last_response = Some(self.runtime.show(ui));
-        if self.swarm_startup_pending && kimi_cli_is_ready(&self.runtime.terminal().full_text()) {
-            self.swarm_startup_pending = false;
-            if let Err(error) = self.send_bytes(KIMI_SWARM_STARTUP_INPUT) {
-                tracing::warn!("Kimi CLI swarm 初始化失败：{error}");
-            }
-        }
-    }
-
-    pub fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.runtime
-            .input_mut()
-            .write_bytes(bytes)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
-    }
-
-    pub fn dimensions(&self) -> Option<(u16, u16)> {
-        self.last_response
-            .as_ref()
-            .map(|response| (response.cols, response.rows))
-    }
-
-    pub fn has_focus(&self) -> bool {
-        self.last_response
-            .as_ref()
-            .is_some_and(|response| response.response.has_focus())
-    }
-
-    pub fn surrender_focus(&self) {
-        if let Some(response) = self.last_response.as_ref() {
-            response.response.surrender_focus();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn swarm_startup_waits_for_readiness_and_sends_bracketed_paste() {
-        assert_eq!(KIMI_SWARM_STARTUP_INPUT, b"\x1b[200~/swarm on\x1b[201~\r");
-        assert!(!kimi_cli_is_ready("Kimi is starting"));
-        assert!(kimi_cli_is_ready("Welcome to Kimi Code!"));
-        assert!(kimi_cli_is_ready("MCP server \"plugin\" connected"));
-    }
-
-    #[test]
-    fn agent_session_controls_resume_arguments() {
-        let mut context = PrContext::default();
-        assert_eq!(
-            kimi_launch_args_for_context(&context, false),
-            vec!["--yolo", "--continue"]
-        );
-        context.agent_session_id = Some("session-42".into());
-        assert_eq!(
-            kimi_launch_args_for_context(&context, false),
-            vec!["--yolo", "--session", "session-42"]
-        );
-        assert_eq!(kimi_launch_args_for_context(&context, true), vec!["--yolo"]);
-    }
+    use pr_desk_rs::config::Config;
 
     fn prepare_published_context(context: &PrContext, root: &Path) -> Result<PathBuf> {
         let path = pr_desk_rs::ocr::context_dir_for(
@@ -312,7 +92,7 @@ mod tests {
             root,
         );
         let repository = path.join("repository");
-        let mirror = pr_desk_rs::ocr::repository_mirror_path(root, context.canonical_base_repo());
+        let mirror = pr_desk_rs::ocr::repository_mirror_path(root, canonical_base_repo(context));
         pr_desk_rs::ocr::write_repository_gitdir(&repository, &mirror)?;
         prepare_context_dir(context, root)
     }
@@ -365,7 +145,7 @@ mod tests {
         assert_eq!(pr_json["base_repo"].as_str(), Some("canonical/base"));
         assert_eq!(pr_json["pull_ref"].as_str(), Some("refs/pull/42/head"));
         assert_eq!(pr_json["remote"].as_str(), Some("pr-desk-pr-42"));
-        assert!(pr_json["agent_session_id"].is_null());
+        assert!(pr_json.get("agent_session_id").is_none());
         let agents = std::fs::read_to_string(first.join("AGENTS.md")).unwrap();
         assert!(agents.contains("git show <sha>:path"));
         assert!(agents.contains("git grep <pattern> <sha>"));
@@ -424,10 +204,10 @@ mod tests {
     fn workspace_root_is_part_of_kimi_session_identity() {
         let first_root = std::env::temp_dir().join("pr-desk-root-a");
         let second_root = std::env::temp_dir().join("pr-desk-root-b");
-        let first = KimiKey::new("local".into(), "o/r".into(), 7, 1, &first_root);
+        let first = KimiKey::new("local".into(), "o/r".into(), 7, &first_root);
         assert!(first.matches_workspace("local", "o/r", 7, &first_root));
         assert!(!first.matches_workspace("local", "o/r", 7, &second_root));
-        let second = KimiKey::new("local".into(), "o/r".into(), 7, 1, &second_root);
+        let second = KimiKey::new("local".into(), "o/r".into(), 7, &second_root);
         assert_ne!(first, second);
     }
 

@@ -1,13 +1,12 @@
 import { deferred } from '../test/deferred';
 import { KimiClient } from './kimi';
-import type { KimiControl, KimiStatus } from './kimi';
+import type { KimiControl, KimiSnapshot, KimiStatus } from './kimi';
 
 class MockSocket {
   static readonly OPEN = 1;
   static instances: MockSocket[] = [];
   readonly sent: unknown[] = [];
   readonly url: string;
-  binaryType = 'blob';
   readyState = 0;
   onopen: ((event: Event) => void) | null = null;
   onclose: ((event: CloseEvent) => void) | null = null;
@@ -33,103 +32,141 @@ class MockSocket {
     this.onopen?.(new Event('open'));
   }
 
-  message(data: unknown) {
-    this.onmessage?.({ data } as MessageEvent);
+  message(control: unknown) {
+    this.onmessage?.({ data: JSON.stringify(control) } as MessageEvent);
   }
+}
+
+function snapshot(overrides: Partial<KimiSnapshot> = {}): KimiSnapshot {
+  return {
+    sessionId: 'session-1',
+    status: 'ready',
+    turnActive: false,
+    entries: [],
+    permissions: [],
+    ...overrides,
+  };
 }
 
 function setup(prepare?: { url: string; fresh: boolean }) {
   MockSocket.instances = [];
   vi.stubGlobal('WebSocket', MockSocket);
-  const onData = vi.fn<(data: Uint8Array) => void>();
   const onControl = vi.fn<(control: KimiControl) => void>();
   const onStatus = vi.fn<(status: KimiStatus) => void>();
-  const client = new KimiClient({ url: 'ws://localhost/kimi?fresh=0', prepare, onData, onControl, onStatus });
-  return { client, onData, onControl, onStatus };
+  const client = new KimiClient({ url: 'ws://localhost/kimi', prepare, onControl, onStatus });
+  return { client, onControl, onStatus };
 }
 
-describe('KimiClient', () => {
-  it('routes raw binary VT data to xterm and JSON controls to the controller', () => {
-    const { client, onData, onControl, onStatus } = setup();
+describe('KimiClient ACP protocol', () => {
+  it('accepts a snapshot as the initial handshake and forwards structured controls', () => {
+    vi.useFakeTimers();
+    const { client, onControl, onStatus } = setup();
     client.connect();
     const socket = MockSocket.instances[0]!;
     socket.open();
-    const bytes = Uint8Array.from([27, 91, 51, 49, 109]);
+    const initial = snapshot({ entries: [{ id: 1, kind: 'assistant', text: 'Hello' }] });
 
-    socket.message(bytes.buffer);
-    socket.message(JSON.stringify({ type: 'ready', cols: 80 }));
+    socket.message({ type: 'snapshot', snapshot: initial });
+    socket.message({ type: 'entry', entry: { id: 2, kind: 'thought', text: 'Checking' } });
+    vi.advanceTimersByTime(30_000);
 
-    expect(socket.binaryType).toBe('arraybuffer');
-    expect(onData).toHaveBeenCalledWith(bytes);
-    expect(onControl).toHaveBeenCalledWith({ type: 'ready', cols: 80 });
     expect(onStatus).toHaveBeenLastCalledWith('ready');
+    expect(onControl).toHaveBeenNthCalledWith(1, { type: 'snapshot', snapshot: initial });
+    expect(onControl).toHaveBeenNthCalledWith(2, { type: 'entry', entry: { id: 2, kind: 'thought', text: 'Checking' } });
+    expect(socket.readyState).toBe(MockSocket.OPEN);
   });
 
-  it('encodes xterm input as binary and sends resize as JSON text', () => {
+  it('keeps support for an explicit ready control', () => {
+    const { client, onControl, onStatus } = setup();
+    client.connect();
+    const socket = MockSocket.instances[0]!;
+    socket.open();
+
+    socket.message({ type: 'ready' });
+
+    expect(onStatus).toHaveBeenLastCalledWith('ready');
+    expect(onControl).toHaveBeenCalledWith({ type: 'ready' });
+  });
+
+  it('sends prompt, cancel, and permission responses as exact JSON text frames', () => {
     const { client } = setup();
     client.connect();
     const socket = MockSocket.instances[0]!;
     socket.open();
 
-    expect(client.send('ls\r')).toBe(true);
-    expect(client.resize(120, 40)).toBe(true);
+    expect(client.sendPrompt('  Review this PR  ')).toBe(true);
+    expect(client.cancel()).toBe(true);
+    expect(client.respondPermission('request-1', 'allow-once')).toBe(true);
 
-    expect(ArrayBuffer.isView(socket.sent[0])).toBe(true);
-    expect(new TextDecoder().decode(socket.sent[0] as Uint8Array)).toBe('ls\r');
-    expect(JSON.parse(socket.sent[1] as string)).toEqual({ type: 'resize', cols: 120, rows: 40 });
+    expect(socket.sent).toEqual([
+      JSON.stringify({ type: 'prompt', text: 'Review this PR' }),
+      JSON.stringify({ type: 'cancel' }),
+      JSON.stringify({ type: 'permission', requestId: 'request-1', optionId: 'allow-once' }),
+    ]);
+    expect(socket.sent.every((frame) => typeof frame === 'string')).toBe(true);
   });
 
-  it.each([
-    [19, 40],
-    [120, 1],
-    [Number.NaN, 40],
-    [120, Number.NaN],
-    [Number.POSITIVE_INFINITY, 40],
-    [120, Number.NEGATIVE_INFINITY],
-    [20.5, 40],
-    [120, 40.5],
-    [501, 40],
-    [120, 201],
-  ])('rejects invalid terminal dimensions %sx%s without sending', (cols, rows) => {
+  it.each(['', ' ', '\n\t'])('rejects an empty prompt %j without sending', (prompt) => {
     const { client } = setup();
     client.connect();
     const socket = MockSocket.instances[0]!;
     socket.open();
 
-    expect(client.resize(cols, rows)).toBe(false);
+    expect(client.sendPrompt(prompt)).toBe(false);
     expect(socket.sent).toEqual([]);
   });
 
-  it.each([
-    [20, 2],
-    [500, 200],
-    [20, 200],
-    [500, 2],
-  ])('accepts valid terminal dimension boundary %sx%s', (cols, rows) => {
+  it('does not send while disconnected', () => {
+    const { client } = setup();
+
+    expect(client.sendPrompt('hello')).toBe(false);
+    expect(client.cancel()).toBe(false);
+    expect(client.respondPermission('request-1', 'allow')).toBe(false);
+    expect(client.closeSession()).toBe(false);
+  });
+
+  it('closes only the socket on disconnect without sending a close control', () => {
+    const { client, onStatus } = setup();
+    client.connect();
+    const socket = MockSocket.instances[0]!;
+    socket.open();
+
+    client.close();
+
+    expect(socket.sent).toEqual([]);
+    expect(socket.readyState).toBe(3);
+    expect(client.sendPrompt('hello')).toBe(false);
+    expect(onStatus).toHaveBeenLastCalledWith('idle');
+  });
+
+  it('sends close only for Stop session and then disconnects locally', () => {
     const { client } = setup();
     client.connect();
     const socket = MockSocket.instances[0]!;
     socket.open();
 
-    expect(client.resize(cols, rows)).toBe(true);
-    expect(JSON.parse(socket.sent[0] as string)).toEqual({ type: 'resize', cols, rows });
+    expect(client.closeSession()).toBe(true);
+
+    expect(socket.sent).toEqual([JSON.stringify({ type: 'close' })]);
+    expect(socket.readyState).toBe(3);
+    expect(client.cancel()).toBe(false);
   });
 
-  it('handles exit/error controls and ignores output from a replaced connection', () => {
-    const { client, onData, onControl, onStatus } = setup();
+  it('ignores events and errors from a stale socket', () => {
+    const { client, onControl, onStatus } = setup();
     client.connect();
     const first = MockSocket.instances[0]!;
     client.connect();
     const second = MockSocket.instances[1]!;
+    second.open();
 
-    first.message(Uint8Array.from([65]).buffer);
-    second.message(JSON.stringify({ type: 'exit', code: 1 }));
-    second.message(JSON.stringify({ type: 'error', message: 'Session failed' }));
+    first.message({ type: 'entry', entry: { id: 1, kind: 'assistant', text: 'stale' } });
+    first.onerror?.(new Event('error'));
+    second.message({ type: 'snapshot', snapshot: snapshot() });
 
-    expect(onData).not.toHaveBeenCalled();
-    expect(onControl).toHaveBeenNthCalledWith(1, { type: 'exit', code: 1 });
-    expect(onControl).toHaveBeenNthCalledWith(2, { type: 'error', message: 'Session failed' });
-    expect(onStatus).toHaveBeenLastCalledWith('error');
+    expect(onControl).toHaveBeenCalledTimes(1);
+    expect(onControl).toHaveBeenCalledWith({ type: 'snapshot', snapshot: snapshot() });
+    expect(onStatus).toHaveBeenLastCalledWith('ready');
   });
 
   it('times out the current connection with a retryable visible error', () => {
@@ -143,17 +180,17 @@ describe('KimiClient', () => {
     vi.advanceTimersByTime(1);
 
     expect(socket.readyState).toBe(3);
-    expect(client.send('x')).toBe(false);
+    expect(client.cancel()).toBe(false);
     expect(onStatus).toHaveBeenLastCalledWith('error');
     expect(onControl).toHaveBeenCalledWith({
       type: 'error',
-      message: 'Terminal connection timed out. Reconnect to try again.',
+      message: 'Session connection timed out. Reconnect to try again.',
     });
   });
 
-  it('isolates replacement connection timeouts and clears the timer after a normal ready control', () => {
+  it('isolates replacement connection timeouts', () => {
     vi.useFakeTimers();
-    const { client, onControl, onStatus } = setup();
+    const { client, onControl } = setup();
     client.connect();
     vi.advanceTimersByTime(15_000);
     client.connect();
@@ -164,36 +201,35 @@ describe('KimiClient', () => {
     expect(onControl).not.toHaveBeenCalled();
 
     second.open();
-    second.message(JSON.stringify({ type: 'ready' }));
+    second.message({ type: 'ready' });
     vi.advanceTimersByTime(30_000);
-    expect(second.readyState).toBe(1);
-    expect(onStatus).toHaveBeenLastCalledWith('ready');
+    expect(second.readyState).toBe(MockSocket.OPEN);
     expect(onControl).toHaveBeenCalledTimes(1);
-    expect(onControl).toHaveBeenCalledWith({ type: 'ready' });
   });
 
-  it('reports WebSocket failures as visible connection errors', () => {
+  it('reports WebSocket and malformed JSON failures as visible errors', () => {
     vi.useFakeTimers();
     const { client, onControl, onStatus } = setup();
     client.connect();
     const socket = MockSocket.instances[0]!;
 
+    socket.onmessage?.({ data: '{bad json' } as MessageEvent);
     socket.onerror?.(new Event('error'));
     vi.advanceTimersByTime(30_000);
 
     expect(socket.readyState).toBe(3);
     expect(onStatus).toHaveBeenLastCalledWith('error');
-    expect(onControl).toHaveBeenCalledWith({
+    expect(onControl).toHaveBeenNthCalledWith(1, { type: 'error', message: 'Invalid session event' });
+    expect(onControl).toHaveBeenNthCalledWith(2, {
       type: 'error',
-      message: 'Terminal connection failed. Check the server and reconnect.',
+      message: 'Session connection failed. Check the server and reconnect.',
     });
-    expect(onControl).toHaveBeenCalledTimes(1);
   });
 
-  it('posts prepare with same-origin credentials before opening the WebSocket', async () => {
+  it.each([true, false])('posts fresh=%s with credentials before opening a query-free WebSocket', async (fresh) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal('fetch', fetchMock);
-    const { client, onStatus } = setup({ url: '/api/v1/prs/acme/orbit/42/kimi/prepare', fresh: true });
+    const { client, onStatus } = setup({ url: '/api/v1/prs/acme/orbit/42/kimi/prepare', fresh });
 
     client.connect();
 
@@ -203,29 +239,27 @@ describe('KimiClient', () => {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fresh: true }),
+      body: JSON.stringify({ fresh }),
       signal: expect.any(AbortSignal),
     }));
-    expect(MockSocket.instances[0]?.url).toBe('ws://localhost/kimi?fresh=0');
+    expect(MockSocket.instances[0]?.url).toBe('ws://localhost/kimi');
     expect(onStatus).toHaveBeenLastCalledWith('connecting');
   });
 
-  it.each([true, false])('falls back to the legacy WebSocket protocol on 404 with fresh=%s', async (fresh) => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
+  it('treats a prepare 404 as an error instead of using the legacy protocol', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('not found', { status: 404 }));
     vi.stubGlobal('fetch', fetchMock);
-    const { client, onControl } = setup({ url: '/kimi/prepare', fresh });
+    const { client, onControl } = setup({ url: '/kimi/prepare', fresh: false });
 
     client.connect();
 
-    await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1), { interval: 1 });
-    expect(MockSocket.instances[0]?.url).toBe(`ws://localhost/kimi?fresh=${fresh ? '1' : '0'}`);
-    expect(onControl).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(onControl).toHaveBeenCalledWith({ type: 'error', message: 'not found' }), { interval: 1 });
+    expect(MockSocket.instances).toHaveLength(0);
   });
 
-  it('shows the server prepare error without opening a WebSocket', async () => {
+  it('extracts nested server prepare errors without opening a WebSocket', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
-      error: 'fatal: shallow.lock exists',
-      code: 'kimi_context_failed',
+      detail: { message: 'fatal: shallow.lock exists' },
     }), { status: 502, headers: { 'Content-Type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
     const { client, onControl, onStatus } = setup({ url: '/kimi/prepare', fresh: false });
@@ -240,7 +274,7 @@ describe('KimiClient', () => {
     expect(onStatus).toHaveBeenLastCalledWith('error');
   });
 
-  it('aborts an in-flight prepare on close and ignores its late response', async () => {
+  it('aborts an in-flight prepare on disconnect and ignores its late response', async () => {
     const pending = deferred<Response>();
     let signal: AbortSignal | null | undefined;
     const fetchMock = vi.fn<typeof fetch>().mockImplementation((_input, init) => {
@@ -280,7 +314,7 @@ describe('KimiClient', () => {
     await vi.waitFor(() => expect(MockSocket.instances).toHaveLength(1), { interval: 1 });
     const socket = MockSocket.instances[0]!;
     socket.open();
-    socket.message(JSON.stringify({ type: 'ready' }));
+    socket.message({ type: 'ready' });
 
     first.resolve(new Response(JSON.stringify({ error: 'stale failure' }), { status: 502 }));
     await first.promise;
@@ -289,27 +323,5 @@ describe('KimiClient', () => {
     expect(onControl).toHaveBeenCalledTimes(1);
     expect(onControl).toHaveBeenCalledWith({ type: 'ready' });
     expect(onStatus).toHaveBeenLastCalledWith('ready');
-  });
-
-  it('does not send while disconnected and closes without destroying server state', () => {
-    const { client, onStatus } = setup();
-    expect(client.send('x')).toBe(false);
-    client.connect();
-    client.close();
-
-    expect(onStatus).toHaveBeenLastCalledWith('idle');
-    expect(client.send('x')).toBe(false);
-  });
-
-  it('sends an explicit close control only for a connected session', () => {
-    const { client } = setup();
-    expect(client.closeSession()).toBe(false);
-    client.connect();
-    const socket = MockSocket.instances[0]!;
-    socket.open();
-
-    expect(client.closeSession()).toBe(true);
-    expect(JSON.parse(socket.sent[0] as string)).toEqual({ type: 'close' });
-    expect(client.send('x')).toBe(false);
   });
 });

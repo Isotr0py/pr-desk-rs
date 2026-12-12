@@ -10,6 +10,7 @@ pub mod github;
 pub mod i18n;
 pub mod importance;
 pub mod importance_llm;
+pub mod kimi_acp;
 pub mod ocr;
 pub mod review_view;
 pub mod reviewer;
