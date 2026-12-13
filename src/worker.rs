@@ -2801,6 +2801,67 @@ pub(crate) async fn prepare_kimi_context(
     Ok(context)
 }
 
+// ── 应用更新 ──
+
+fn spawn_update_check(
+    app: &Arc<Mutex<App>>,
+    msg_tx: &mpsc::Sender<Msg>,
+    inflight: Arc<AtomicBool>,
+    automatic: bool,
+) {
+    let (proxy, token) = {
+        let a = app.lock_recover();
+        (a.cfg.proxy.clone(), a.cfg.token())
+    };
+    let tx = msg_tx.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let client = pr_desk_rs::update::UpdateClient::new(&proxy, token.as_deref())?;
+            if automatic {
+                client.check_automatic().await
+            } else {
+                client.check_manual().await.map(Some)
+            }
+        }
+        .await
+        .map_err(|error: anyhow::Error| error.to_string());
+        inflight.store(false, Ordering::Release);
+        send(&tx, Msg::UpdateCheckFinished { automatic, result });
+    });
+}
+
+fn spawn_update_preparation(
+    app: &Arc<Mutex<App>>,
+    msg_tx: &mpsc::Sender<Msg>,
+    inflight: Arc<AtomicBool>,
+    update: pr_desk_rs::update::AvailableUpdate,
+) {
+    let (proxy, token) = {
+        let a = app.lock_recover();
+        (a.cfg.proxy.clone(), a.cfg.token())
+    };
+    let tx = msg_tx.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let client = pr_desk_rs::update::UpdateClient::new(&proxy, token.as_deref())?;
+            let download_dir = tempfile::Builder::new()
+                .prefix("pr-desk-rs-update-download-")
+                .tempdir()?;
+            let archive_path = download_dir.path().join("update-archive");
+            client.download(&update, &archive_path).await?;
+            let prepared = tokio::task::spawn_blocking(move || {
+                crate::update_install::prepare_update(archive_path)
+            })
+            .await??;
+            Ok::<crate::update_install::PreparedUpdate, anyhow::Error>(prepared)
+        }
+        .await
+        .map_err(|error: anyhow::Error| error.to_string());
+        inflight.store(false, Ordering::Release);
+        send(&tx, Msg::UpdatePreparationFinished { result });
+    });
+}
+
 // ── worker 命令循环 ──
 
 async fn worker(
@@ -2844,6 +2905,8 @@ async fn worker(
     // 元数据补齐节流：profile + generation + 同一行 300s 内最多补一次
     let meta_healed: Arc<Mutex<HashMap<(String, u64, String, i64), std::time::Instant>>> =
         Default::default();
+    let update_check_inflight = Arc::new(AtomicBool::new(false));
+    let update_preparation_inflight = Arc::new(AtomicBool::new(false));
     let mut auto_reviews = AutoReviewQueue::default();
     let mut agent_running = AgentRunning::new();
     if let Err(error) = app.lock_recover().db.recover_agent_runs(&[]) {
@@ -2860,6 +2923,23 @@ async fn worker(
         let lang = lang_of(&app);
         match cmd {
             Cmd::Shutdown => break,
+            Cmd::CheckForUpdate { automatic } => {
+                if update_check_inflight.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                spawn_update_check(&app, &msg_tx, update_check_inflight.clone(), automatic);
+            }
+            Cmd::PrepareUpdate { update } => {
+                if update_preparation_inflight.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                spawn_update_preparation(
+                    &app,
+                    &msg_tx,
+                    update_preparation_inflight.clone(),
+                    update,
+                );
+            }
             Cmd::RefreshGithub => {
                 // 先把本地库现有内容装进列表（本地模式手动策展的 PR 启动/刷新时立刻可见，
                 // 不能等网络；sync 模式下这是 sync_pull 前的缓存快照）——本地操作，留在循环内

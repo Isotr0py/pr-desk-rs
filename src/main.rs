@@ -15,6 +15,7 @@ mod ui_detail;
 mod ui_inbox;
 mod ui_list;
 mod ui_settings;
+mod update_install;
 mod web;
 mod worker;
 
@@ -260,6 +261,13 @@ pub struct EguiApp {
     pub import_database_source: Option<PathBuf>,
     pub import_profile_name: String,
     pub gh_token_from_env: bool,
+    // ── 应用更新 ──
+    pub update_build: pr_desk_rs::update::BuildInfo,
+    pub update_checking: bool,
+    pub update_preparing: bool,
+    pub update_status: Option<pr_desk_rs::update::UpdateStatus>,
+    pub update_prepared: Option<update_install::PreparedUpdate>,
+    pub update_error: String,
     // ── 引导 ──
     pub onboarding_dismissed: bool,
     // ── URL 导入 ──
@@ -965,6 +973,58 @@ impl EguiApp {
         apply_font_scale(ctx, snapped);
     }
 
+    pub fn check_for_update(&mut self, automatic: bool) {
+        if self.update_checking || self.update_preparing || self.update_prepared.is_some() {
+            return;
+        }
+        self.update_checking = true;
+        if !automatic {
+            self.update_error.clear();
+        }
+        if let Err(error) = self.cmd_tx.send(Cmd::CheckForUpdate { automatic }) {
+            self.update_checking = false;
+            if automatic {
+                tracing::warn!("自动检查更新命令发送失败: {error}");
+            } else {
+                self.update_error = trf(&self.lang(), "update_check_failed", &[&error.to_string()]);
+            }
+        }
+    }
+
+    pub fn prepare_update(&mut self) {
+        if self.update_checking || self.update_preparing || self.update_prepared.is_some() {
+            return;
+        }
+        let Some(pr_desk_rs::update::UpdateStatus::Available(update)) = &self.update_status else {
+            return;
+        };
+        let update = update.clone();
+        self.update_preparing = true;
+        self.update_error.clear();
+        if let Err(error) = self.cmd_tx.send(Cmd::PrepareUpdate { update }) {
+            self.update_preparing = false;
+            self.update_error = trf(&self.lang(), "update_prepare_failed", &[&error.to_string()]);
+        }
+    }
+
+    pub fn restart_to_update(&mut self, ctx: &egui::Context) {
+        let Some(prepared) = self.update_prepared.as_ref() else {
+            return;
+        };
+        match update_install::launch_update_helper(prepared) {
+            Ok(()) => {
+                self.allow_close = true;
+                self.save_geometry(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                self.update_prepared = None;
+                self.update_error =
+                    trf(&self.lang(), "update_restart_failed", &[&error.to_string()]);
+            }
+        }
+    }
+
     /// 窗口/面板几何记忆：启动与保存都使用 inner size，避免重复计入标题栏。
     pub fn save_geometry(&self, ctx: &egui::Context) {
         let (w, h) = ctx.input(|i| {
@@ -1042,6 +1102,41 @@ impl EguiApp {
             }
             Msg::SyncFinished => {
                 // 同步结束（成败与否）：只负责停转圈；结果文案由 do_sync 自己的 Status 负责
+            }
+            Msg::UpdateCheckFinished { automatic, result } => {
+                self.update_checking = false;
+                match result {
+                    Ok(status) => {
+                        if automatic
+                            && let Some(pr_desk_rs::update::UpdateStatus::Available(update)) =
+                                &status
+                        {
+                            let commit = update.commit.chars().take(7).collect::<String>();
+                            let lang = self.lang();
+                            self.set_transient_status(trf(&lang, "update_available", &[&commit]));
+                        }
+                        self.update_status = status;
+                        self.update_error.clear();
+                    }
+                    Err(error) if automatic => {
+                        tracing::warn!("自动检查更新失败: {error}");
+                    }
+                    Err(error) => {
+                        self.update_error = trf(&self.lang(), "update_check_failed", &[&error]);
+                    }
+                }
+            }
+            Msg::UpdatePreparationFinished { result } => {
+                self.update_preparing = false;
+                match result {
+                    Ok(prepared) => {
+                        self.update_prepared = Some(prepared);
+                        self.update_error.clear();
+                    }
+                    Err(error) => {
+                        self.update_error = trf(&self.lang(), "update_prepare_failed", &[&error]);
+                    }
+                }
             }
             Msg::DialogMsg(s) => self.dialog_error = s,
             Msg::InboxLoading(v) => self.inbox_loading = v,
@@ -1927,6 +2022,10 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    if update_install::run_update_helper_from_env()? {
+        return Ok(());
+    }
+
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|arg| arg == "serve") {
         let options = parse_serve_options(&args[2..])?;
@@ -1976,6 +2075,7 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(false);
     let profile_names = cfg.profile_names();
     let status_msg = config_status(&cfg);
+    let update_build = pr_desk_rs::update::BuildInfo::current()?;
 
     eframe::run_native(
         "PR Desk",
@@ -2007,9 +2107,10 @@ fn main() -> anyhow::Result<()> {
                 )
             };
 
-            // 启动：初始刷新 + 同步
+            // 启动：初始刷新 + 同步 + 更新检查（开发构建在客户端直接跳过）
             let _ = cmd_tx.send(Cmd::RefreshGithub);
             let _ = cmd_tx.send(Cmd::Sync);
+            let _ = cmd_tx.send(Cmd::CheckForUpdate { automatic: true });
 
             let mut egui_app = EguiApp {
                 app,
@@ -2099,6 +2200,12 @@ fn main() -> anyhow::Result<()> {
                 import_database_source: None,
                 import_profile_name: String::new(),
                 gh_token_from_env,
+                update_build,
+                update_checking: false,
+                update_preparing: false,
+                update_status: None,
+                update_prepared: None,
+                update_error: String::new(),
                 onboarding_dismissed: false,
                 import_url_open: false,
                 import_url_buf: String::new(),
@@ -2110,6 +2217,7 @@ fn main() -> anyhow::Result<()> {
                 #[cfg(windows)]
                 tray_ctx: cc.egui_ctx.clone(),
             };
+            egui_app.check_for_update(true);
             if unconfigured {
                 crate::ui_settings::open_settings(&mut egui_app);
             }

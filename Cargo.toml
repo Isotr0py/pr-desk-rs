@@ -43,6 +43,14 @@ egui_xterm = { version = "0.2", features = ["pty", "native-clipboard"] }
 egui_xterm_pty = "0.2"
 # 数据库导入/导出的系统原生文件选择器
 rfd = "0.18"
+# 便携目录应用内更新：安全解包、同盘 staging 与临时 helper。
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1.1"
+tempfile = "3.27"
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
@@ -51,7 +59,7 @@ tower = { version = "0.5", features = ["util"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
-    "Win32_System_LibraryLoader",
+    "Win32_System_LibraryLoader", "Win32_System_Threading",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

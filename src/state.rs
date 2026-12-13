@@ -39,6 +39,12 @@ pub struct AutoReviewJob {
 }
 
 pub enum Cmd {
+    CheckForUpdate {
+        automatic: bool,
+    },
+    PrepareUpdate {
+        update: pr_desk_rs::update::AvailableUpdate,
+    },
     RefreshGithub,
     Sync,
     SyncAssigned,
@@ -179,6 +185,13 @@ pub fn lang_of(app: &Arc<Mutex<App>>) -> String {
 
 #[derive(Clone)]
 pub enum Msg {
+    UpdateCheckFinished {
+        automatic: bool,
+        result: Result<Option<pr_desk_rs::update::UpdateStatus>, String>,
+    },
+    UpdatePreparationFinished {
+        result: Result<crate::update_install::PreparedUpdate, String>,
+    },
     Status(String),
     Rows(Vec<Value>),
     FilterChanged(String),

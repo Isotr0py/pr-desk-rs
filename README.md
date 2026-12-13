@@ -53,6 +53,12 @@ it and run the app; no Rust or Node.js toolchain is required. The fixed `nightly
 tag is updated after a successful build of each new commit on `main`. Stable `v*`
 releases provide the same three platform packages.
 
+Nightly and stable builds check for updates automatically at startup, and you can
+also check manually under **Settings > General**. After you confirm the download
+and restart, the updater updates the main program, Web UI and OCR while preserving
+`config.toml`, `data/` and `review_prompt.md`. Older versions without the updater
+must first be upgraded manually by downloading a Release that includes it.
+
 Windows is the primary desktop development target. CI tests Windows x86_64,
 Linux x86_64 and macOS ARM64 on pull requests, main and tags. Main/tag pushes
 and manual workflow runs also package all three platforms.

@@ -15,6 +15,7 @@ pub mod review_view;
 pub mod reviewer;
 pub mod selection;
 pub mod sync;
+pub mod update;
 
 /// exe 所在目录（便携应用锚点）；取不到 exe 路径时回退当前目录。
 pub fn exe_dir() -> std::path::PathBuf {
