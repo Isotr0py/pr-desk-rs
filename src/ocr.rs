@@ -1215,6 +1215,7 @@ impl ReviewWorktree {
             "review-worktree-{}-{counter}-{nanos:x}",
             std::process::id()
         ));
+        let path = std::path::absolute(path).context("解析临时 OCR 工作树绝对路径失败")?;
         std::fs::create_dir(&path).context("创建临时 OCR 工作树失败")?;
         let review = Self {
             index_path: path.join(".review-index"),
@@ -2473,13 +2474,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_worktree_cleans_up_on_success_and_failure() {
+    async fn review_worktree_supports_relative_roots_and_cleans_up_on_success_and_failure() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "pr-desk-review-worktree-test-{}-{unique}",
+        let root = PathBuf::from(format!(
+            "target/pr-desk-review-worktree-test-{}-{unique}",
             std::process::id()
         ));
         let seed = root.join("seed");
@@ -2523,8 +2524,13 @@ mod tests {
             base_sha: head_sha.clone(),
             head_sha: head_sha.clone(),
         };
+        assert!(!snapshot.path().is_absolute());
+        assert!(!snapshot.context_root().is_absolute());
         let (temporary_path, first_result_path) = {
             let review = ReviewWorktree::create(&snapshot, None, "zh").await.unwrap();
+            assert!(review.path().is_absolute());
+            assert!(review.index_path.is_absolute());
+            assert!(review.result_path().is_absolute());
             assert_eq!(
                 std::fs::read_to_string(review.path().join("file.txt"))
                     .unwrap()

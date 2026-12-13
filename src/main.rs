@@ -1953,6 +1953,7 @@ fn load_runtime(config_override: Option<PathBuf>) -> anyhow::Result<LoadedRuntim
             exe_cfg
         }
     });
+    let cfg_path = std::path::absolute(cfg_path)?;
     let cfg = Config::load(&cfg_path)?;
     // 数据目录跟随配置目录（同上：防 cargo clean 误伤）
     let data_dir = cfg_path.parent().unwrap_or(&exe_dir).join("data");
@@ -2259,6 +2260,29 @@ mod tests {
             "url": format!("https://github.com/owner/repo/pull/{number}"),
             "state": "open"
         })
+    }
+
+    #[test]
+    fn load_runtime_absolutizes_relative_config_and_data_paths() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(format!(
+            "target/pr-desk-relative-config-{}-{unique}",
+            std::process::id()
+        ));
+        let cfg_path = root.join("config.toml");
+        let runtime = load_runtime(Some(cfg_path.clone())).unwrap();
+
+        assert!(runtime.cfg_path.is_absolute());
+        assert_eq!(runtime.cfg_path, std::path::absolute(&cfg_path).unwrap());
+        let data_dir = runtime.cfg_path.parent().unwrap().join("data");
+        assert_eq!(pr_desk_rs::data_dir(), data_dir);
+        assert!(data_dir.is_dir());
+
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

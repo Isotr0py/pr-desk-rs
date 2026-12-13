@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
 pub const REVIEW_SCORING_VERSION: &str = crate::reviewer::QUALITY_SCORING_VERSION;
 const LEGACY_SCORING_VERSION: &str = "legacy";
 const DEFAULT_SYNC_ENDPOINT: &str = "";
@@ -101,6 +101,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_review_runs_active ON agent_review_r
     WHERE status IN ('queued', 'running', 'preparing', 'validating', 'waiting_decision');
 CREATE INDEX IF NOT EXISTS idx_agent_findings_pr ON agent_findings(repo, number, status);
 CREATE INDEX IF NOT EXISTS idx_agent_decisions_pr ON agent_decisions(repo, number, status);
+"#;
+
+const MIGRATE_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS kimi_acp_sessions (
+    repo TEXT NOT NULL, number INTEGER NOT NULL,
+    session_id TEXT NOT NULL, cwd TEXT NOT NULL, workspace_root TEXT NOT NULL,
+    base_sha TEXT NOT NULL, head_sha TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -619,6 +629,9 @@ impl Db {
         migrate_timestamps(&conn)?;
         if version < 11 {
             conn.execute_batch(MIGRATE_V11)?;
+        }
+        if version < 12 {
+            conn.execute_batch(MIGRATE_V12)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Db { conn })
@@ -1775,6 +1788,7 @@ impl Db {
                 "agent_findings",
                 "agent_review_runs",
                 "agent_reviews",
+                "kimi_acp_sessions",
             ] {
                 self.conn.execute(
                     &format!("DELETE FROM {table} WHERE repo=?1 AND number=?2"),
@@ -4536,7 +4550,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(
             db.get_diff("o/r", 1).unwrap().as_deref(),
             Some("current diff")
@@ -4567,6 +4581,59 @@ mod tests {
         );
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_v12_creates_legacy_kimi_acp_sessions_and_delete_cleans_it() {
+        let db = Db::open_memory().unwrap();
+        db.conn.execute("DROP TABLE kimi_acp_sessions", []).unwrap();
+        db.conn.pragma_update(None, "user_version", 11).unwrap();
+        let db = Db::migrate(db.conn).unwrap();
+        assert_eq!(SCHEMA_VERSION, 12);
+        let version: i32 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 12);
+        let tables: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='table' AND name='kimi_acp_sessions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1);
+
+        db.upsert_pr(&pr_json("o/r", 1, "title")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO kimi_acp_sessions(
+                    repo, number, session_id, cwd, workspace_root,
+                    base_sha, head_sha, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    "o/r",
+                    1,
+                    "legacy-session",
+                    "cwd",
+                    "workspace",
+                    "base",
+                    "head",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z"
+                ],
+            )
+            .unwrap();
+        assert_eq!(db.delete_prs(&[("o/r".into(), 1)]).unwrap(), 1);
+        let remaining: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM kimi_acp_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 
     #[test]

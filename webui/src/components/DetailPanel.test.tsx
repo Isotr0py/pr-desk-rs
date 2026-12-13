@@ -65,6 +65,13 @@ describe('DetailPanel overlay sizing', () => {
     expect(smallViewportRule).toContain('width: min(calc(100vw - 16px), 860px);');
     expect(smallViewportRule).not.toContain('max-width');
   });
+
+  it('fills the full viewport height without vertical overlay padding', () => {
+    const overlayRule = detailCss.match(/\.detail-overlay\s*\{(?<body>[^}]*)\}/)?.groups?.body;
+
+    expect(overlayRule).toContain('inset: 0;');
+    expect(overlayRule).not.toMatch(/padding(?:-top|-bottom)?:/);
+  });
 });
 
 describe('DetailPanel compact Desktop alignment', () => {

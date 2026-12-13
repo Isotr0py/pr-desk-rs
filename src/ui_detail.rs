@@ -256,7 +256,6 @@ const DETAIL_MAX_WIDTH: f32 = 860.0;
 const DETAIL_WIDTH_FRACTION: f32 = 0.80;
 const DETAIL_WIDE_BREAKPOINT: f32 = 1200.0;
 const DETAIL_NARROW_GUTTER: f32 = 16.0;
-const DETAIL_VERTICAL_MARGIN: f32 = 16.0;
 const DETAIL_BACKDROP_ID: &str = "detail-overlay-backdrop";
 const DETAIL_PANEL_ID: &str = "detail-overlay-panel";
 
@@ -268,11 +267,9 @@ fn detail_overlay_rect(viewport: egui::Rect) -> egui::Rect {
     } else {
         viewport_width * DETAIL_WIDTH_FRACTION
     };
-    let vertical_margin = DETAIL_VERTICAL_MARGIN.min(viewport_height * 0.5);
-    let height = (viewport_height - 2.0 * vertical_margin).max(0.0);
     egui::Rect::from_min_size(
-        egui::pos2(viewport.right() - width, viewport.top() + vertical_margin),
-        egui::vec2(width, height),
+        egui::pos2(viewport.right() - width, viewport.top()),
+        egui::vec2(width, viewport_height),
     )
 }
 
@@ -1558,28 +1555,28 @@ mod tests {
                 egui::pos2(100.0, 50.0),
                 egui::vec2(1000.0, 700.0),
             )),
-            egui::Rect::from_min_size(egui::pos2(240.0, 66.0), egui::vec2(860.0, 668.0)),
+            egui::Rect::from_min_size(egui::pos2(240.0, 50.0), egui::vec2(860.0, 700.0)),
         );
         assert_rect_eq(
             detail_overlay_rect(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1200.0, 900.0),
             )),
-            egui::Rect::from_min_size(egui::pos2(340.0, 16.0), egui::vec2(860.0, 868.0)),
+            egui::Rect::from_min_size(egui::pos2(340.0, 0.0), egui::vec2(860.0, 900.0)),
         );
         assert_rect_eq(
             detail_overlay_rect(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1440.0, 900.0),
             )),
-            egui::Rect::from_min_size(egui::pos2(288.0, 16.0), egui::vec2(1152.0, 868.0)),
+            egui::Rect::from_min_size(egui::pos2(288.0, 0.0), egui::vec2(1152.0, 900.0)),
         );
         assert_rect_eq(
             detail_overlay_rect(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(2560.0, 1440.0),
             )),
-            egui::Rect::from_min_size(egui::pos2(512.0, 16.0), egui::vec2(2048.0, 1408.0)),
+            egui::Rect::from_min_size(egui::pos2(512.0, 0.0), egui::vec2(2048.0, 1440.0)),
         );
     }
 
@@ -1590,14 +1587,14 @@ mod tests {
                 egui::Pos2::ZERO,
                 egui::vec2(390.0, 844.0),
             )),
-            egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(374.0, 812.0)),
+            egui::Rect::from_min_size(egui::pos2(16.0, 0.0), egui::vec2(374.0, 844.0)),
         );
         assert_rect_eq(
             detail_overlay_rect(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(720.0, 600.0),
             )),
-            egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(704.0, 568.0)),
+            egui::Rect::from_min_size(egui::pos2(16.0, 0.0), egui::vec2(704.0, 600.0)),
         );
     }
 
@@ -1607,8 +1604,8 @@ mod tests {
             egui::Pos2::ZERO,
             egui::vec2(8.0, 20.0),
         ));
-        assert_eq!(rect.size(), egui::Vec2::ZERO);
-        assert_eq!(rect.min, egui::pos2(8.0, 10.0));
+        assert_eq!(rect.size(), egui::vec2(0.0, 20.0));
+        assert_eq!(rect.min, egui::pos2(8.0, 0.0));
     }
 
     fn pointer_click(pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -1939,11 +1936,11 @@ mod tests {
         for (size, expected) in [
             (
                 egui::vec2(390.0, 844.0),
-                egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(374.0, 812.0)),
+                egui::Rect::from_min_size(egui::pos2(16.0, 0.0), egui::vec2(374.0, 844.0)),
             ),
             (
                 egui::vec2(1440.0, 900.0),
-                egui::Rect::from_min_size(egui::pos2(288.0, 16.0), egui::vec2(1152.0, 868.0)),
+                egui::Rect::from_min_size(egui::pos2(288.0, 0.0), egui::vec2(1152.0, 900.0)),
             ),
         ] {
             let _ = real_overlay_frame_at(&ctx, &mut state, size, Vec::new());

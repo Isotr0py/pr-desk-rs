@@ -4,7 +4,6 @@
   inset: 0;
   display: flex;
   justify-content: flex-end;
-  padding: 16px 0;
   overflow: hidden;
   background: rgba(3, 6, 12, .58);
   backdrop-filter: blur(2px);
