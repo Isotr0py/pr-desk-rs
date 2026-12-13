@@ -765,12 +765,17 @@ mod tests {
 
     #[tokio::test]
     async fn manual_development_check_uses_nightly_and_token() {
+        let platform = Platform::current().unwrap();
+        let asset_file = manifest_value("nightly")["assets"][platform.manifest_key()]["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let (base, server) = serve_with(|base| {
             let mut release = release_value(base);
-            release["assets"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|asset| asset["name"] == MANIFEST_FILE || asset["name"] == "windows.zip");
+            release["assets"].as_array_mut().unwrap().retain(|asset| {
+                asset["name"] == MANIFEST_FILE
+                    || asset["name"].as_str() == Some(asset_file.as_str())
+            });
             vec![
                 MockResponse::json("/repos/o/r/releases/tags/nightly", release),
                 MockResponse::bytes(
@@ -786,7 +791,7 @@ mod tests {
             panic!("开发构建手动检查应返回 nightly 更新");
         };
         assert_eq!(update.commit, COMMIT);
-        assert_eq!(update.download_url, format!("{base}/windows.zip"));
+        assert_eq!(update.download_url, format!("{base}/{asset_file}"));
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2);
         for request in requests {
