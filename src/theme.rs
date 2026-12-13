@@ -141,6 +141,12 @@ fn wallpaper_state() -> &'static Mutex<WallpaperState> {
     STATE.get_or_init(|| Mutex::new(WallpaperState::default()))
 }
 
+fn finish_wallpaper_load(state: &mut WallpaperState, result: WallpaperResult) {
+    if state.loading.as_ref() == Some(&result.key) {
+        state.completed = Some(result);
+    }
+}
+
 fn quantized_target(ctx: &Context) -> [usize; 2] {
     let rect = ctx.content_rect();
     let scale = ctx.pixels_per_point();
@@ -240,13 +246,16 @@ fn wallpaper_texture(ctx: &Context, key: WallpaperKey) -> Option<egui::TextureHa
         std::thread::spawn(move || {
             let image = decode_wallpaper(&worker_key.path, worker_key.target)
                 .map_err(|error| error.to_string());
-            wallpaper_state()
+            let mut state = wallpaper_state()
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .completed = Some(WallpaperResult {
-                key: worker_key,
-                image,
-            });
+                .unwrap_or_else(|error| error.into_inner());
+            finish_wallpaper_load(
+                &mut state,
+                WallpaperResult {
+                    key: worker_key,
+                    image,
+                },
+            );
         });
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -485,6 +494,47 @@ mod tests {
         assert_eq!(fit_dimensions(1000, 2000, [500, 500]), [250, 500]);
         assert_eq!(fit_dimensions(640, 480, [1920, 1080]), [640, 480]);
         assert_eq!(fit_dimensions(0, 100, [1000, 1000]), [0, 0]);
+    }
+
+    #[test]
+    fn wallpaper_completion_ignores_stale_worker_results() {
+        let old_key = WallpaperKey {
+            path: PathBuf::from("old.png"),
+            modified: None,
+            len: 1,
+            target: [256, 256],
+        };
+        let current_key = WallpaperKey {
+            path: PathBuf::from("current.png"),
+            modified: None,
+            len: 2,
+            target: [512, 512],
+        };
+        let result = |key| WallpaperResult {
+            key,
+            image: Err("done".into()),
+        };
+        let mut state = WallpaperState {
+            loading: Some(current_key.clone()),
+            ..WallpaperState::default()
+        };
+
+        finish_wallpaper_load(&mut state, result(old_key.clone()));
+        assert!(state.completed.is_none());
+        finish_wallpaper_load(&mut state, result(current_key.clone()));
+        assert!(
+            state
+                .completed
+                .as_ref()
+                .is_some_and(|result| result.key == current_key)
+        );
+        finish_wallpaper_load(&mut state, result(old_key));
+        assert!(
+            state
+                .completed
+                .as_ref()
+                .is_some_and(|result| result.key == current_key)
+        );
     }
 
     #[test]

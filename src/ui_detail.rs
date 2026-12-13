@@ -284,6 +284,7 @@ struct DetailOverlayResponse {
 
 fn detail_overlay_fill(visuals: &egui::Visuals) -> Color32 {
     let fill = visuals.window_fill;
+    let [red, green, blue, _] = fill.to_srgba_unmultiplied();
     let alpha = if fill.a() == 255 {
         255
     } else if visuals.dark_mode {
@@ -291,7 +292,7 @@ fn detail_overlay_fill(visuals: &egui::Visuals) -> Color32 {
     } else {
         210
     };
-    Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), alpha)
+    Color32::from_rgba_unmultiplied(red, green, blue, alpha)
 }
 
 fn show_detail_overlay(
@@ -1772,13 +1773,15 @@ mod tests {
         assert_eq!(detail_overlay_fill(&regular).a(), 255);
 
         let mut glass = egui::Visuals::dark();
-        glass.window_fill = Color32::from_rgb(20, 27, 44);
-        let fill = detail_overlay_fill(&glass);
-        assert_eq!(fill.a(), 190);
-        assert_eq!([fill.r(), fill.g(), fill.b()], [20, 27, 44]);
-
-        glass.dark_mode = false;
-        assert_eq!(detail_overlay_fill(&glass).a(), 210);
+        glass.window_fill = Color32::from_rgba_unmultiplied(20, 27, 44, 238);
+        for (dark, alpha) in [(true, 190), (false, 210)] {
+            glass.dark_mode = dark;
+            let rgba = detail_overlay_fill(&glass).to_srgba_unmultiplied();
+            assert_eq!(rgba[3], alpha);
+            for (actual, expected) in rgba[..3].iter().zip([20, 27, 44]) {
+                assert!((*actual).abs_diff(expected) <= 1, "{rgba:?}");
+            }
+        }
     }
 
     #[test]
