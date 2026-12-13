@@ -1,51 +1,18 @@
 export type KimiStatus = 'idle' | 'connecting' | 'ready' | 'disconnected' | 'error' | 'exited';
-export type KimiSessionStatus = 'preparing' | 'ready' | 'running' | 'recovering' | 'closed' | 'error';
-export type KimiEntryKind = 'user' | 'assistant' | 'thought' | 'tool' | 'plan' | 'status';
 
-export interface KimiEntry {
-  id: number | string;
-  kind: KimiEntryKind;
-  text: string;
+export interface KimiControl {
+  type: string;
+  text?: string;
+  message?: string;
   status?: string;
-  toolCallId?: string;
-  detail?: unknown;
+  code?: number;
+  [key: string]: unknown;
 }
-
-export interface KimiPermissionOption {
-  id: string;
-  label: string;
-  kind?: string;
-}
-
-export interface KimiPermission {
-  id: string;
-  toolCall: unknown;
-  options: KimiPermissionOption[];
-}
-
-export interface KimiSnapshot {
-  sessionId?: string;
-  status: KimiSessionStatus;
-  turnActive: boolean;
-  stopReason?: string;
-  entries: KimiEntry[];
-  permissions: KimiPermission[];
-  error?: string;
-}
-
-export type KimiControl =
-  | { type: 'snapshot'; snapshot: KimiSnapshot }
-  | { type: 'entry'; entry: KimiEntry }
-  | { type: 'status'; status: KimiSessionStatus; error?: string }
-  | { type: 'turn'; active: boolean; stopReason?: string }
-  | { type: 'permission'; permission: KimiPermission }
-  | { type: 'permission_resolved'; id: string }
-  | { type: 'ready' }
-  | { type: 'error'; message: string };
 
 interface KimiClientOptions {
   url: string;
   prepare?: { url: string; fresh: boolean };
+  onData: (data: Uint8Array) => void;
   onControl: (control: KimiControl) => void;
   onStatus: (status: KimiStatus) => void;
 }
@@ -75,7 +42,19 @@ async function prepareErrorMessage(response: Response): Promise<string> {
       return text.trim();
     }
   }
-  return `Session preparation failed with status ${response.status}.`;
+  return `Terminal preparation failed with status ${response.status}.`;
+}
+
+function legacySocketUrl(url: string, fresh: boolean): string {
+  const legacyUrl = new URL(url);
+  legacyUrl.searchParams.set('fresh', fresh ? '1' : '0');
+  return legacyUrl.toString();
+}
+
+export function isValidTerminalSize(cols: number, rows: number): boolean {
+  return Number.isFinite(cols) && Number.isFinite(rows)
+    && Number.isInteger(cols) && Number.isInteger(rows)
+    && cols >= 20 && cols <= 500 && rows >= 2 && rows <= 200;
 }
 
 export class KimiClient {
@@ -83,6 +62,7 @@ export class KimiClient {
   private generation = 0;
   private connectionTimeout: ReturnType<typeof setTimeout> | null = null;
   private prepareController: AbortController | null = null;
+  private readonly encoder = new TextEncoder();
 
   constructor(private readonly options: KimiClientOptions) {}
 
@@ -94,7 +74,7 @@ export class KimiClient {
       if (this.generation !== generation) return;
       this.closeSocket();
       this.options.onStatus('error');
-      this.options.onControl({ type: 'error', message: 'Session connection timed out. Reconnect to try again.' });
+      this.options.onControl({ type: 'error', message: 'Terminal connection timed out. Reconnect to try again.' });
     }, 30_000);
 
     if (this.options.prepare) {
@@ -118,20 +98,23 @@ export class KimiClient {
         signal: controller.signal,
       });
       if (!this.isCurrentPreflight(controller, generation)) return;
-      if (!response.ok) {
+      if (response.status !== 404 && !response.ok) {
         const message = await prepareErrorMessage(response);
         if (!this.isCurrentPreflight(controller, generation)) return;
         this.failPreflight(message);
         return;
       }
       this.prepareController = null;
-      this.openSocket(generation);
+      this.openSocket(
+        generation,
+        response.status === 404 ? legacySocketUrl(this.options.url, prepare.fresh) : this.options.url,
+      );
     } catch (error) {
       if (!this.isCurrentPreflight(controller, generation)) return;
       const detail = error instanceof Error ? error.message.trim() : '';
       this.failPreflight(detail
-        ? `Session preparation failed: ${detail}`
-        : 'Session preparation failed. Check the server and reconnect.');
+        ? `Terminal preparation failed: ${detail}`
+        : 'Terminal preparation failed. Check the server and reconnect.');
     }
   }
 
@@ -141,30 +124,40 @@ export class KimiClient {
     this.options.onControl({ type: 'error', message });
   }
 
-  private openSocket(generation: number): void {
+  private openSocket(generation: number, url = this.options.url): void {
     if (this.generation !== generation) return;
-    const socket = new WebSocket(this.options.url);
+    const socket = new WebSocket(url);
+    socket.binaryType = 'arraybuffer';
     this.socket = socket;
 
     socket.onopen = () => {
       if (this.isCurrent(socket, generation)) this.options.onStatus('connecting');
     };
     socket.onmessage = (event) => {
-      if (!this.isCurrent(socket, generation) || typeof event.data !== 'string') return;
-      try {
-        const control = JSON.parse(event.data) as KimiControl;
-        if (!control || typeof control.type !== 'string') return;
-        if (control.type === 'ready' || control.type === 'snapshot') {
-          this.clearConnectionTimeout();
-          this.options.onStatus('ready');
+      if (!this.isCurrent(socket, generation)) return;
+      if (typeof event.data === 'string') {
+        try {
+          const control = JSON.parse(event.data) as KimiControl;
+          if (control && typeof control.type === 'string') {
+            if (control.type === 'ready' || control.type === 'exit' || control.type === 'error') {
+              this.clearConnectionTimeout();
+            }
+            if (control.type === 'ready') this.options.onStatus('ready');
+            if (control.type === 'exit') this.options.onStatus('exited');
+            if (control.type === 'error') this.options.onStatus('error');
+            this.options.onControl(control);
+          }
+        } catch {
+          this.options.onControl({ type: 'error', message: 'Invalid terminal control message' });
         }
-        if (control.type === 'error') {
-          this.clearConnectionTimeout();
-          this.options.onStatus('error');
-        }
-        this.options.onControl(control);
-      } catch {
-        this.options.onControl({ type: 'error', message: 'Invalid session event' });
+        return;
+      }
+      if (event.data instanceof ArrayBuffer) {
+        this.options.onData(new Uint8Array(event.data));
+      } else if (event.data instanceof Blob) {
+        void event.data.arrayBuffer().then((buffer) => {
+          if (this.isCurrent(socket, generation)) this.options.onData(new Uint8Array(buffer));
+        });
       }
     };
     socket.onclose = () => {
@@ -177,22 +170,20 @@ export class KimiClient {
       if (!this.isCurrent(socket, generation)) return;
       this.closeSocket();
       this.options.onStatus('error');
-      this.options.onControl({ type: 'error', message: 'Session connection failed. Check the server and reconnect.' });
+      this.options.onControl({ type: 'error', message: 'Terminal connection failed. Check the server and reconnect.' });
     };
   }
 
-  sendPrompt(text: string): boolean {
-    const prompt = text.trim();
-    if (!prompt) return false;
-    return this.sendJson({ type: 'prompt', text: prompt });
+  send(data: string | Uint8Array): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(typeof data === 'string' ? this.encoder.encode(data) : data);
+    return true;
   }
 
-  cancel(): boolean {
-    return this.sendJson({ type: 'cancel' });
-  }
-
-  respondPermission(requestId: string, optionId: string): boolean {
-    return this.sendJson({ type: 'permission', requestId, optionId });
+  resize(cols: number, rows: number): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN || !isValidTerminalSize(cols, rows)) return false;
+    this.socket.send(JSON.stringify({ type: 'resize', cols, rows }));
+    return true;
   }
 
   closeSession(): boolean {
@@ -206,12 +197,6 @@ export class KimiClient {
     this.generation += 1;
     this.closeSocket();
     this.options.onStatus('idle');
-  }
-
-  private sendJson(payload: unknown): boolean {
-    if (this.socket?.readyState !== WebSocket.OPEN) return false;
-    this.socket.send(JSON.stringify(payload));
-    return true;
   }
 
   private closeSocket(): void {

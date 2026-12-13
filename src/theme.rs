@@ -414,6 +414,39 @@ fn glass_visuals(dark: bool) -> Visuals {
     visuals
 }
 
+pub fn terminal_theme(name: &str) -> egui_xterm::Theme {
+    let dark = is_dark(name);
+    let glass = is_glass(name);
+    let mut theme = if dark {
+        egui_xterm::Theme::dark()
+    } else {
+        egui_xterm::Theme::light()
+    };
+    theme.scheme.background = if dark {
+        if glass { [20, 27, 44] } else { [15, 23, 42] }
+    } else {
+        [250, 252, 255]
+    };
+    theme.scheme.foreground = if dark { [230, 230, 230] } else { [32, 32, 32] };
+    theme.scheme.cursor = if dark { [157, 178, 255] } else { [66, 94, 190] };
+    theme.scheme.cursor_text = if dark { [8, 14, 26] } else { [255, 255, 255] };
+    theme.scheme.selection_bg = if dark {
+        [111, 143, 250]
+    } else {
+        [91, 124, 250]
+    };
+    theme.scheme.selection_fg = Some(if dark { [8, 14, 26] } else { [255, 255, 255] });
+    theme
+}
+
+pub fn terminal_background_opacity(name: &str) -> f32 {
+    match name {
+        "glass-dark" => 0.72,
+        "glass-light" => 0.65,
+        _ => 1.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +489,30 @@ mod tests {
                 assert_eq!(actual.visuals.window_fill.a(), 255);
             }
         }
+    }
+
+    #[test]
+    fn terminal_themes_cover_regular_and_glass_palettes() {
+        assert_eq!(terminal_background_opacity("dark"), 1.0);
+        assert_eq!(terminal_background_opacity("light"), 1.0);
+        assert!(terminal_background_opacity("glass-dark") < 1.0);
+        assert!(terminal_background_opacity("glass-light") < 1.0);
+
+        let light = terminal_theme("light");
+        let dark = terminal_theme("dark");
+        let glass_light = terminal_theme("glass-light");
+        let glass_dark = terminal_theme("glass-dark");
+        for (regular, glass) in [(&light, &glass_light), (&dark, &glass_dark)] {
+            assert_eq!(regular.scheme.foreground, glass.scheme.foreground);
+            assert_eq!(
+                regular.scheme.selection_fg,
+                Some(regular.scheme.cursor_text)
+            );
+            assert_eq!(glass.scheme.selection_fg, Some(glass.scheme.cursor_text));
+        }
+        assert_eq!(light.scheme.background, glass_light.scheme.background);
+        assert_ne!(dark.scheme.background, glass_dark.scheme.background);
+        assert_ne!(light.scheme.foreground, dark.scheme.foreground);
     }
 
     #[test]

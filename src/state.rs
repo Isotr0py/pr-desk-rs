@@ -141,27 +141,6 @@ pub enum Cmd {
     ReviewSlotReleased,
     PrepareKimiContext {
         key: crate::kimi_terminal::KimiKey,
-        request_id: u64,
-        fresh: bool,
-    },
-    KimiPrompt {
-        key: crate::kimi_terminal::KimiKey,
-        instance_id: u64,
-        text: String,
-    },
-    KimiCancel {
-        key: crate::kimi_terminal::KimiKey,
-        instance_id: u64,
-    },
-    KimiClose {
-        key: crate::kimi_terminal::KimiKey,
-        instance_id: u64,
-    },
-    KimiPermission {
-        key: crate::kimi_terminal::KimiKey,
-        instance_id: u64,
-        request_id: String,
-        option_id: String,
     },
     FetchModels {
         base: String,
@@ -243,13 +222,10 @@ pub enum Msg {
     NeedsYouLoaded(Vec<NeedsYouRow>),
     KimiContextReady {
         key: crate::kimi_terminal::KimiKey,
-        request_id: u64,
-        session: std::sync::Arc<pr_desk_rs::kimi_acp::KimiSession>,
+        context: Box<crate::kimi_terminal::PrContext>,
     },
     KimiContextFailed {
         key: crate::kimi_terminal::KimiKey,
-        request_id: u64,
-        instance_id: Option<u64>,
         error: String,
     },
     // diff 的结构化解析结果（worker 解析完成，大 PR 几万行不占 UI 线程）。

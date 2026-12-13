@@ -363,7 +363,7 @@ export function DetailPanel(props: DetailPanelProps) {
             {!detail.has_diff && <p className="field-help">Diff content is not available on the server.</p>}
           </section>
         )}
-        {activeTab === 'kimi' && <Suspense fallback={<div className="centered-state"><RefreshCw className="spin" size={22} /><p>Loading Kimi session…</p></div>}><KimiTerminal pr={detail} enabled={props.kimiEnabled} theme={props.theme} /></Suspense>}
+        {activeTab === 'kimi' && <Suspense fallback={<div className="centered-state"><RefreshCw className="spin" size={22} /><p>Loading terminal…</p></div>}><KimiTerminal pr={detail} enabled={props.kimiEnabled} theme={props.theme} /></Suspense>}
       </div>
     </aside>
   );

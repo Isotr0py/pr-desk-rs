@@ -18,11 +18,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
+use egui_xterm_pty::{PtyBackend, PtyConfig, TerminalInput, TerminalSize};
 use pr_desk_rs::config::{Config, normalize_poll_interval_min};
 use pr_desk_rs::db::Db;
-use pr_desk_rs::kimi_acp::{
-    KimiEntry, KimiEvent, KimiManager, KimiPermission, KimiSession, KimiSnapshot,
-};
 use pr_desk_rs::{diffview, github};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,7 +43,9 @@ const MAX_DIFF_LIMIT: usize = 1000;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_MAX_FAILURES: usize = 5;
+const MAX_KIMI_SESSIONS: usize = 4;
 const MAX_KIMI_INPUT: usize = 16 * 1024;
+const KIMI_REPLAY_BYTES: usize = 1024 * 1024;
 const LOCAL_SYNC_GENERATION: i64 = 0;
 
 #[derive(Debug)]
@@ -252,7 +252,7 @@ struct WebState {
     events: EventHub,
     login: Arc<Mutex<LoginThrottle>>,
     reviews: Arc<Mutex<HashMap<(String, String, i64), ReviewView>>>,
-    kimi: KimiManager,
+    kimi: Arc<KimiRegistry>,
     kimi_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -263,7 +263,6 @@ impl WebState {
         cmd_tx: UnboundedSender<Cmd>,
         token: String,
         kimi_enabled: bool,
-        kimi: KimiManager,
     ) -> Self {
         let cookie_value = hex::encode(Sha256::digest(
             format!("pr-desk-web-session-v1\0{token}").as_bytes(),
@@ -277,7 +276,7 @@ impl WebState {
             events: EventHub::new(EVENT_CHANNEL_CAPACITY),
             login: Arc::new(Mutex::new(LoginThrottle::default())),
             reviews: Arc::new(Mutex::new(HashMap::new())),
-            kimi,
+            kimi: Arc::new(KimiRegistry::default()),
             kimi_enabled,
             shutdown_tx,
         }
@@ -1378,6 +1377,344 @@ async fn stream_events(state: WebState, mut socket: WebSocket) {
     }
 }
 
+#[derive(Clone, Debug)]
+enum PtyEvent {
+    Output(Vec<u8>),
+    Ready,
+    Exit(Option<u32>),
+    Error(String),
+}
+
+#[derive(Debug, Default)]
+struct ReplayBuffer {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+impl ReplayBuffer {
+    fn push(&mut self, mut bytes: Vec<u8>) {
+        if bytes.len() >= KIMI_REPLAY_BYTES {
+            bytes = bytes.split_off(bytes.len() - KIMI_REPLAY_BYTES);
+            self.chunks.clear();
+            self.bytes = 0;
+        }
+        self.bytes += bytes.len();
+        self.chunks.push_back(bytes);
+        while self.bytes > KIMI_REPLAY_BYTES {
+            let overflow = self.bytes - KIMI_REPLAY_BYTES;
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            if front.len() <= overflow {
+                self.bytes -= front.len();
+                self.chunks.pop_front();
+            } else {
+                front.drain(..overflow);
+                self.bytes -= overflow;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Vec<u8>> {
+        self.chunks.iter().cloned().collect()
+    }
+}
+
+#[derive(Debug)]
+struct SessionHub {
+    replay: ReplayBuffer,
+    tx: broadcast::Sender<PtyEvent>,
+    ready: bool,
+    exited: Option<Option<u32>>,
+    error: Option<String>,
+}
+
+impl SessionHub {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            replay: ReplayBuffer::default(),
+            tx,
+            ready: false,
+            exited: None,
+            error: None,
+        }
+    }
+
+    fn output(&mut self, bytes: Vec<u8>) {
+        self.replay.push(bytes.clone());
+        let _ = self.tx.send(PtyEvent::Output(bytes));
+    }
+
+    fn ready(&mut self) {
+        self.ready = true;
+        let _ = self.tx.send(PtyEvent::Ready);
+    }
+
+    fn exit(&mut self, code: Option<u32>) {
+        self.exited = Some(code);
+        let _ = self.tx.send(PtyEvent::Exit(code));
+    }
+
+    fn error(&mut self, error: String) {
+        self.error = Some(error.clone());
+        let _ = self.tx.send(PtyEvent::Error(error));
+    }
+}
+
+enum PtyCommand {
+    Input(Vec<u8>),
+    Resize(TerminalSize),
+    Close,
+}
+
+struct KimiSession {
+    commands: std_mpsc::SyncSender<PtyCommand>,
+    hub: Arc<Mutex<SessionHub>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl KimiSession {
+    fn start(config: PtyConfig) -> anyhow::Result<Arc<Self>> {
+        let (commands, receiver) = std_mpsc::sync_channel(128);
+        let hub = Arc::new(Mutex::new(SessionHub::new()));
+        let thread_hub = hub.clone();
+        let thread = std::thread::Builder::new()
+            .name("pr-desk-web-kimi".into())
+            .spawn(move || run_pty(config, receiver, thread_hub))?;
+        Ok(Arc::new(Self {
+            commands,
+            hub,
+            thread: Mutex::new(Some(thread)),
+        }))
+    }
+
+    fn attach(&self) -> (broadcast::Receiver<PtyEvent>, Vec<Vec<u8>>, Vec<PtyEvent>) {
+        let hub = self.hub.lock_recover();
+        let receiver = hub.tx.subscribe();
+        let replay = hub.replay.snapshot();
+        let mut status = Vec::new();
+        if let Some(error) = &hub.error {
+            status.push(PtyEvent::Error(error.clone()));
+        }
+        if hub.ready {
+            status.push(PtyEvent::Ready);
+        }
+        if let Some(code) = hub.exited {
+            status.push(PtyEvent::Exit(code));
+        }
+        (receiver, replay, status)
+    }
+
+    fn input(&self, bytes: Vec<u8>) -> Result<(), String> {
+        self.commands
+            .try_send(PtyCommand::Input(bytes))
+            .map_err(|error| error.to_string())
+    }
+
+    fn resize(&self, size: TerminalSize) -> Result<(), String> {
+        self.commands
+            .try_send(PtyCommand::Resize(size))
+            .map_err(|error| error.to_string())
+    }
+
+    fn is_exited(&self) -> bool {
+        self.hub.lock_recover().exited.is_some()
+    }
+
+    fn close(&self) {
+        let _ = self.commands.send(PtyCommand::Close);
+        if let Some(thread) = self.thread.lock_recover().take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for KimiSession {
+    fn drop(&mut self) {
+        let _ = self.commands.try_send(PtyCommand::Close);
+    }
+}
+
+fn run_pty(
+    config: PtyConfig,
+    commands: std_mpsc::Receiver<PtyCommand>,
+    hub: Arc<Mutex<SessionHub>>,
+) {
+    let mut backend = match PtyBackend::spawn(config) {
+        Ok(backend) => backend,
+        Err(error) => {
+            hub.lock_recover().error(error.to_string());
+            hub.lock_recover().exit(None);
+            return;
+        }
+    };
+    hub.lock_recover().ready();
+    let mut swarm_startup_sent = false;
+    let mut recent_text = String::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let exit_code = 'session: loop {
+        for _ in 0..64 {
+            match commands.try_recv() {
+                Ok(PtyCommand::Input(bytes)) => {
+                    if let Err(error) = backend.write_bytes(&bytes) {
+                        hub.lock_recover().error(error.to_string());
+                    }
+                }
+                Ok(PtyCommand::Resize(size)) => {
+                    if let Err(error) = backend.resize(size) {
+                        hub.lock_recover().error(error.to_string());
+                    }
+                }
+                Ok(PtyCommand::Close) => break 'session None,
+                Err(std_mpsc::TryRecvError::Empty) => break,
+                Err(std_mpsc::TryRecvError::Disconnected) => break 'session None,
+            }
+        }
+        match backend.poll_read(&mut buffer) {
+            Ok(0) => {}
+            Ok(count) => {
+                let bytes = buffer[..count].to_vec();
+                recent_text.push_str(&String::from_utf8_lossy(&bytes));
+                if recent_text.len() > 64 * 1024 {
+                    let boundary = recent_text.len() - 64 * 1024;
+                    let boundary = recent_text
+                        .char_indices()
+                        .find_map(|(index, _)| (index >= boundary).then_some(index))
+                        .unwrap_or(recent_text.len());
+                    recent_text.drain(..boundary);
+                }
+                hub.lock_recover().output(bytes);
+                if !swarm_startup_sent && kimi_terminal::kimi_cli_is_ready(&recent_text) {
+                    swarm_startup_sent = true;
+                    if let Err(error) = backend.write_bytes(kimi_terminal::KIMI_SWARM_STARTUP_INPUT)
+                    {
+                        hub.lock_recover().error(error.to_string());
+                    }
+                }
+            }
+            Err(error) if error.is_closed() => break backend.try_wait().ok().flatten(),
+            Err(error) => {
+                hub.lock_recover().error(error.to_string());
+                break backend.try_wait().ok().flatten();
+            }
+        }
+        if backend.is_closed() {
+            break backend.try_wait().ok().flatten();
+        }
+        if let Ok(Some(code)) = backend.try_wait() {
+            break Some(code);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(backend);
+    hub.lock_recover().exit(exit_code);
+}
+
+struct KimiRegistry {
+    sessions: Mutex<HashMap<KimiKey, Arc<KimiSession>>>,
+    creation: tokio::sync::Mutex<()>,
+}
+
+impl Default for KimiRegistry {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            creation: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl KimiRegistry {
+    fn lookup_live(&self, key: &KimiKey) -> Option<Arc<KimiSession>> {
+        self.sessions
+            .lock_recover()
+            .get(key)
+            .cloned()
+            .filter(|session| !session.is_exited())
+    }
+
+    fn has_capacity(&self, key: &KimiKey) -> bool {
+        let mut sessions = self.sessions.lock_recover();
+        sessions.retain(|_, session| !session.is_exited());
+        sessions.contains_key(key) || sessions.len() < MAX_KIMI_SESSIONS
+    }
+
+    fn take(&self, key: &KimiKey) -> Option<Arc<KimiSession>> {
+        self.sessions.lock_recover().remove(key)
+    }
+
+    async fn session_with_factory<F>(
+        &self,
+        key: KimiKey,
+        fresh: bool,
+        factory: F,
+    ) -> ApiResult<Arc<KimiSession>>
+    where
+        F: std::future::Future<Output = ApiResult<Arc<KimiSession>>>,
+    {
+        let _creation = self.creation.lock().await;
+        if !fresh && let Some(session) = self.lookup_live(&key) {
+            return Ok(session);
+        }
+        if !self.has_capacity(&key) {
+            return Err(ApiError::too_many("at most four Kimi sessions are allowed"));
+        }
+        if fresh && let Some(session) = self.take(&key) {
+            session.close();
+        }
+        let session = factory.await?;
+        self.sessions.lock_recover().insert(key, session.clone());
+        Ok(session)
+    }
+
+    async fn session(
+        &self,
+        app: &Arc<Mutex<App>>,
+        key: KimiKey,
+        fresh: bool,
+    ) -> ApiResult<Arc<KimiSession>> {
+        let context_key = key.clone();
+        self.session_with_factory(key.clone(), fresh, async move {
+            let context = worker::prepare_kimi_context(app, context_key.clone())
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "kimi_context_failed",
+                        error.to_string(),
+                    )
+                })?;
+            let config = {
+                let app = app.lock_recover();
+                kimi_terminal::kimi_pty_config(
+                    &app.cfg,
+                    &context,
+                    &key.workspace_root,
+                    fresh,
+                    TerminalSize::new(100, 32),
+                )
+                .map_err(ApiError::internal)?
+            };
+            KimiSession::start(config).map_err(ApiError::internal)
+        })
+        .await
+    }
+
+    fn close(&self, key: &KimiKey) {
+        if let Some(session) = self.take(key) {
+            session.close();
+        }
+    }
+
+    fn shutdown(&self) {
+        let sessions = std::mem::take(&mut *self.sessions.lock_recover());
+        for (_, session) in sessions {
+            session.close();
+        }
+    }
+}
+
 async fn prepare_kimi_session(
     state: &WebState,
     owner: &str,
@@ -1390,26 +1727,17 @@ async fn prepare_kimi_session(
     }
     let repo = repo_name(owner, repo)?;
     ensure_pr_exists(&state.app, &repo, number)?;
-    let identity = worker::task_identity(&state.app, &repo, number);
     let key = {
         let app = state.app.lock_recover();
-        let workspace_root = app.cfg.kimi_workspace_root_path();
-        KimiKey {
-            profile: app.cfg.active_profile.clone(),
+        KimiKey::new(
+            app.cfg.active_profile.clone(),
             repo,
             number,
-            workspace_root: std::path::absolute(&workspace_root).unwrap_or(workspace_root),
-        }
+            0,
+            &app.cfg.kimi_workspace_root_path(),
+        )
     };
-    let session = worker::open_kimi_session(&state.app, &state.kimi, key.clone(), fresh, &identity)
-        .await
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "kimi_context_failed",
-                error.to_string(),
-            )
-        })?;
+    let session = state.kimi.session(&state.app, key.clone(), fresh).await?;
     Ok((key, session))
 }
 
@@ -1458,161 +1786,42 @@ async fn kimi_ws(
     let (key, session) = prepare_kimi_session(&state, &owner, &repo, number, fresh).await?;
     Ok(upgrade
         .max_message_size(MAX_BODY_BYTES)
-        .max_frame_size(MAX_BODY_BYTES)
+        .max_frame_size(MAX_KIMI_INPUT)
         .on_upgrade(move |socket| async move {
             stream_kimi(state, key, session, socket).await;
         }))
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-enum KimiClientMessage {
-    Prompt {
-        text: String,
-    },
-    Cancel,
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum KimiClientControl {
+    Resize { cols: u16, rows: u16 },
     Close,
-    Permission {
-        #[serde(rename = "requestId")]
-        request_id: String,
-        #[serde(rename = "optionId")]
-        option_id: String,
-    },
 }
 
-fn parse_kimi_client_message(text: &str) -> Result<KimiClientMessage, String> {
-    let value =
-        serde_json::from_str::<Value>(text).map_err(|_| "invalid Kimi JSON command".to_string())?;
-    if matches!(value["type"].as_str(), Some("cancel" | "close"))
-        && value.as_object().is_none_or(|object| object.len() != 1)
-    {
-        return Err("invalid Kimi JSON command".to_string());
+fn valid_terminal_size(cols: u16, rows: u16) -> bool {
+    (20..=500).contains(&cols) && (2..=200).contains(&rows)
+}
+
+fn control_json(kind: &str, text: Option<String>, code: Option<u32>) -> String {
+    let mut value = json!({"type": kind});
+    if let Some(text) = text {
+        value["text"] = Value::String(text);
     }
-    let message = serde_json::from_value::<KimiClientMessage>(value)
-        .map_err(|_| "invalid Kimi JSON command".to_string())?;
-    match &message {
-        KimiClientMessage::Prompt { text } if text.len() > MAX_KIMI_INPUT => {
-            Err("Kimi prompt exceeds the 16 KiB limit".to_string())
-        }
-        KimiClientMessage::Prompt { text } if text.trim().is_empty() => {
-            Err("Kimi prompt must not be empty".to_string())
-        }
-        KimiClientMessage::Permission {
-            request_id,
-            option_id,
-        } if request_id.trim().is_empty() || option_id.trim().is_empty() => {
-            Err("Kimi permission response requires requestId and optionId".to_string())
-        }
-        _ => Ok(message),
+    if let Some(code) = code {
+        value["code"] = json!(code);
     }
+    value.to_string()
 }
 
-#[derive(Default)]
-struct KimiJsonAdapter {
-    entry_ids: HashMap<String, u64>,
-    next_entry_id: u64,
-}
-
-impl KimiJsonAdapter {
-    fn entry_id(&mut self, id: &str) -> u64 {
-        if let Some(id) = self.entry_ids.get(id) {
-            return *id;
-        }
-        self.next_entry_id += 1;
-        let mapped = self.next_entry_id;
-        self.entry_ids.insert(id.to_string(), mapped);
-        mapped
-    }
-
-    fn entry_json(&mut self, entry: &KimiEntry) -> Value {
-        let id = self.entry_id(&entry.id);
-        let tool_call_id = entry
-            .tool_call
-            .as_ref()
-            .and_then(|detail| detail["toolCallId"].as_str());
-        json!({
-            "id": id,
-            "kind": entry.kind,
-            "text": entry.text,
-            "status": entry.status,
-            "toolCallId": tool_call_id,
-            "detail": entry.tool_call,
-        })
-    }
-
-    fn snapshot_json(&mut self, snapshot: &KimiSnapshot) -> Value {
-        json!({
-            "sessionId": snapshot.session_id,
-            "status": snapshot.status,
-            "turnActive": snapshot.turn.active,
-            "stopReason": snapshot.turn.stop_reason,
-            "entries": snapshot.entries.iter().map(|entry| self.entry_json(entry)).collect::<Vec<_>>(),
-            "permissions": snapshot.pending_permissions.iter().map(kimi_permission_json).collect::<Vec<_>>(),
-            "error": snapshot.error,
-        })
-    }
-
-    fn event_json(&mut self, event: KimiEvent) -> Vec<Value> {
-        match event {
-            KimiEvent::Snapshot { snapshot } => vec![
-                json!({
-                    "type": "status",
-                    "status": snapshot.status,
-                    "error": snapshot.error,
-                }),
-                json!({
-                    "type": "turn",
-                    "active": snapshot.turn.active,
-                    "stopReason": snapshot.turn.stop_reason,
-                }),
-            ],
-            KimiEvent::EntryUpdated { entry } => {
-                let entry = self.entry_json(&entry);
-                vec![json!({"type": "entry", "entry": entry})]
-            }
-            KimiEvent::PermissionAdded { permission } => vec![json!({
-                "type": "permission",
-                "permission": kimi_permission_json(&permission),
-            })],
-            KimiEvent::PermissionRemoved { request_id } => vec![json!({
-                "type": "permission_resolved",
-                "id": request_id,
-            })],
-        }
-    }
-}
-
-fn kimi_permission_json(permission: &KimiPermission) -> Value {
-    json!({
-        "id": permission.request_id,
-        "toolCall": permission.tool_call,
-        "options": permission.options.iter().map(|option| json!({
-            "id": option.option_id,
-            "label": option.name,
-            "kind": option.kind,
-        })).collect::<Vec<_>>(),
-    })
-}
-
-async fn send_kimi_json(socket: &mut WebSocket, value: Value) -> bool {
-    socket
-        .send(Message::Text(value.to_string().into()))
-        .await
-        .is_ok()
-}
-
-async fn send_kimi_error(socket: &mut WebSocket, message: impl Into<String>) -> bool {
-    send_kimi_json(socket, json!({"type": "error", "message": message.into()})).await
-}
-
-async fn send_kimi_snapshot(
-    socket: &mut WebSocket,
-    snapshot: &KimiSnapshot,
-    adapter: &mut KimiJsonAdapter,
-) -> bool {
-    let snapshot = adapter.snapshot_json(snapshot);
-    send_kimi_json(socket, json!({"type": "snapshot", "snapshot": snapshot})).await
-        && send_kimi_json(socket, json!({"type": "ready"})).await
+async fn send_pty_event(socket: &mut WebSocket, event: PtyEvent) -> bool {
+    let message = match event {
+        PtyEvent::Output(bytes) => Message::Binary(bytes.into()),
+        PtyEvent::Ready => Message::Text(control_json("ready", None, None).into()),
+        PtyEvent::Exit(code) => Message::Text(control_json("exit", None, code).into()),
+        PtyEvent::Error(error) => Message::Text(control_json("error", Some(error), None).into()),
+    };
+    socket.send(message).await.is_ok()
 }
 
 async fn stream_kimi(
@@ -1621,12 +1830,17 @@ async fn stream_kimi(
     session: Arc<KimiSession>,
     mut socket: WebSocket,
 ) {
-    let instance_id = session.instance_id();
-    let mut adapter = KimiJsonAdapter::default();
-    let subscription = session.subscribe();
-    let mut events = subscription.events;
-    if !send_kimi_snapshot(&mut socket, &subscription.snapshot, &mut adapter).await {
-        return;
+    let (mut events, replay, status) = session.attach();
+    for chunk in replay {
+        if !send_pty_event(&mut socket, PtyEvent::Output(chunk)).await {
+            return;
+        }
+    }
+    for event in status {
+        let is_exit = matches!(event, PtyEvent::Exit(_));
+        if !send_pty_event(&mut socket, event).await || is_exit {
+            return;
+        }
     }
     let mut shutdown = state.shutdown_tx.subscribe();
     loop {
@@ -1638,51 +1852,33 @@ async fn stream_kimi(
             }
             incoming = socket.recv() => {
                 match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        let command = match parse_kimi_client_message(&text) {
-                            Ok(command) => command,
-                            Err(error) => {
-                                if !send_kimi_error(&mut socket, error).await {
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
-                        match command {
-                            KimiClientMessage::Prompt { text } => {
-                                if let Err(error) = state.kimi.prompt(&key, instance_id, text).await
-                                    && !send_kimi_error(&mut socket, error.to_string()).await
-                                {
-                                    break;
-                                }
-                            }
-                            KimiClientMessage::Cancel => {
-                                if let Err(error) = state.kimi.cancel(&key, instance_id).await
-                                    && !send_kimi_error(&mut socket, error.to_string()).await
-                                {
-                                    break;
-                                }
-                            }
-                            KimiClientMessage::Permission { request_id, option_id } => {
-                                if let Err(error) = state.kimi
-                                    .respond_permission(&key, instance_id, &request_id, &option_id)
-                                    .await
-                                    && !send_kimi_error(&mut socket, error.to_string()).await
-                                {
-                                    break;
-                                }
-                            }
-                            KimiClientMessage::Close => {
-                                if let Err(error) = state.kimi.close(&key, instance_id).await {
-                                    let _ = send_kimi_error(&mut socket, error.to_string()).await;
-                                }
-                                break;
-                            }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if bytes.len() > MAX_KIMI_INPUT {
+                            let _ = send_pty_event(&mut socket, PtyEvent::Error("terminal input frame is too large".into())).await;
+                            break;
+                        }
+                        if let Err(error) = session.input(bytes.to_vec()) {
+                            let _ = send_pty_event(&mut socket, PtyEvent::Error(error)).await;
+                            break;
                         }
                     }
-                    Some(Ok(Message::Binary(_))) => {
-                        if !send_kimi_error(&mut socket, "Kimi WebSocket accepts JSON text messages only").await {
-                            break;
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<KimiClientControl>(&text) {
+                            Ok(KimiClientControl::Resize { cols, rows }) if valid_terminal_size(cols, rows) => {
+                                if let Err(error) = session.resize(TerminalSize::new(cols, rows)) {
+                                    let _ = send_pty_event(&mut socket, PtyEvent::Error(error)).await;
+                                }
+                            }
+                            Ok(KimiClientControl::Resize { .. }) => {
+                                let _ = send_pty_event(&mut socket, PtyEvent::Error("invalid terminal dimensions".into())).await;
+                            }
+                            Ok(KimiClientControl::Close) => {
+                                state.kimi.close(&key);
+                                break;
+                            }
+                            Err(_) => {
+                                let _ = send_pty_event(&mut socket, PtyEvent::Error("invalid terminal control message".into())).await;
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -1693,18 +1889,14 @@ async fn stream_kimi(
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        for message in adapter.event_json(event) {
-                            if !send_kimi_json(&mut socket, message).await {
-                                return;
-                            }
+                        let is_exit = matches!(event, PtyEvent::Exit(_));
+                        if !send_pty_event(&mut socket, event).await || is_exit {
+                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let subscription = session.subscribe();
-                        events = subscription.events;
-                        if !send_kimi_snapshot(&mut socket, &subscription.snapshot, &mut adapter).await {
-                            break;
-                        }
+                        let _ = send_pty_event(&mut socket, PtyEvent::Error("terminal output overflow; reconnect to replay recent output".into())).await;
+                        break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1820,6 +2012,7 @@ where
         }
     };
     let _ = state.shutdown_tx.send(true);
+    state.kimi.shutdown();
     result
 }
 
@@ -1855,6 +2048,7 @@ impl EmbeddedServer {
 
     fn stop_inner(&mut self) -> anyhow::Result<()> {
         let _ = self.state.shutdown_tx.send(true);
+        self.state.kimi.shutdown();
         if let Some(thread) = self.thread.take() {
             match thread.join() {
                 Ok(result) => result?,
@@ -1874,23 +2068,13 @@ impl Drop for EmbeddedServer {
 pub(crate) fn start_embedded(
     app: Arc<Mutex<App>>,
     cmd_tx: UnboundedSender<Cmd>,
-    kimi: KimiManager,
     bind: IpAddr,
     port: u16,
     token: String,
     enable_kimi: bool,
 ) -> anyhow::Result<EmbeddedServer> {
     let dist = webui_dist()?;
-    start_embedded_with_dist(
-        app,
-        cmd_tx,
-        bind,
-        port,
-        token,
-        enable_kimi,
-        kimi,
-        Some(dist),
-    )
+    start_embedded_with_dist(app, cmd_tx, bind, port, token, enable_kimi, Some(dist))
 }
 
 fn start_embedded_with_dist(
@@ -1900,7 +2084,6 @@ fn start_embedded_with_dist(
     port: u16,
     token: String,
     enable_kimi: bool,
-    kimi: KimiManager,
     dist: Option<PathBuf>,
 ) -> anyhow::Result<EmbeddedServer> {
     anyhow::ensure!(
@@ -1918,7 +2101,7 @@ fn start_embedded_with_dist(
         let _runtime = runtime.enter();
         tokio::net::TcpListener::from_std(std_listener)?
     };
-    let state = WebState::new(app, cmd_tx, token, enable_kimi, kimi);
+    let state = WebState::new(app, cmd_tx, token, enable_kimi);
     let error = Arc::new(Mutex::new(None));
     let server_state = state.clone();
     let server_error = error.clone();
@@ -1959,7 +2142,6 @@ pub(crate) fn run(
     let dist = webui_dist()?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
-        let kimi = kimi_terminal::manager_from_config(&cfg)?;
         let app = Arc::new(Mutex::new(App::new(cfg, db)));
         {
             let mut app_guard = app.lock_recover();
@@ -1969,9 +2151,8 @@ pub(crate) fn run(
             crate::state::recompute_flat(&mut app_guard);
         }
         let (msg_tx, msg_rx) = std_mpsc::channel();
-        let (cmd_tx, worker_handle) =
-            worker::spawn_headless(app.clone(), msg_tx, cfg_path, kimi.clone());
-        let state = WebState::new(app, cmd_tx, token, enable_web_kimi, kimi);
+        let (cmd_tx, worker_handle) = worker::spawn_headless(app.clone(), msg_tx, cfg_path);
+        let state = WebState::new(app, cmd_tx, token, enable_web_kimi);
         let stop = Arc::new(AtomicBool::new(false));
         let event_state = state.clone();
         let event_stop = stop.clone();
@@ -2014,7 +2195,6 @@ pub(crate) fn run(
         let _ = state.cmd_tx.send(Cmd::Shutdown);
         let _ = worker_handle.join();
         let _ = event_thread.join();
-        state.kimi.shutdown();
         result.map_err(anyhow::Error::from)
     })
 }
@@ -2034,31 +2214,13 @@ mod tests {
         cookie: String,
     }
 
-    fn test_kimi_manager() -> KimiManager {
-        KimiManager::new(
-            PathBuf::from("pr-desk-test-kimi-not-started"),
-            std::env::temp_dir(),
-            Vec::new(),
-        )
-        .unwrap()
-    }
-
-    fn test_kimi_key(number: i64) -> KimiKey {
-        KimiKey {
-            profile: "local".to_string(),
-            repo: "o/r".to_string(),
-            number,
-            workspace_root: std::env::temp_dir(),
-        }
-    }
-
     fn test_fixture() -> Fixture {
         let app = Arc::new(Mutex::new(App::new(
             Config::default(),
             Db::open_memory().unwrap(),
         )));
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = WebState::new(app, cmd_tx, TEST_TOKEN.into(), false, test_kimi_manager());
+        let state = WebState::new(app, cmd_tx, TEST_TOKEN.into(), false);
         let cookie = format!("{COOKIE_NAME}={}", state.cookie_value);
         Fixture {
             state,
@@ -2185,11 +2347,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kimi_prepare_validates_pr_and_fresh_query_without_starting_manager() {
+    async fn kimi_prepare_validates_pr_and_reuses_profile_workspace_session() {
         let mut fixture = test_fixture();
         fixture.state.kimi_enabled = true;
         insert_pr(&fixture, 68886);
+        let key = {
+            let mut app = fixture.state.app.lock_recover();
+            app.cfg.active_profile = "test-profile".into();
+            app.cfg.kimi_workspace_root = std::env::temp_dir()
+                .join("pr-desk-web-prepare-test")
+                .to_string_lossy()
+                .into_owned();
+            KimiKey::new(
+                app.cfg.active_profile.clone(),
+                "o/r".into(),
+                68886,
+                0,
+                &app.cfg.kimi_workspace_root_path(),
+            )
+        };
+        let existing = inert_kimi_session(false);
+        fixture
+            .state
+            .kimi
+            .sessions
+            .lock_recover()
+            .insert(key.clone(), existing.clone());
         let app = router(fixture.state.clone(), None);
+
+        let prepared = app
+            .clone()
+            .oneshot(authenticated(
+                &fixture,
+                Method::POST,
+                "/api/v1/prs/o/r/68886/kimi/prepare",
+                json!({"fresh": false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::NO_CONTENT);
+        assert!(
+            axum::body::to_bytes(prepared.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(Arc::ptr_eq(
+            &fixture.state.kimi.lookup_live(&key).unwrap(),
+            &existing
+        ));
 
         for (path, status) in [
             ("/api/v1/prs/o/r/999/kimi/prepare", StatusCode::NOT_FOUND),
@@ -2831,145 +3037,244 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    fn test_kimi_entry() -> KimiEntry {
-        KimiEntry {
-            id: "tool:call-1".to_string(),
-            kind: "tool".to_string(),
-            text: "Read src/web.rs".to_string(),
-            status: Some("completed".to_string()),
-            tool_call: Some(json!({
-                "toolCallId": "call-1",
-                "title": "Read",
-                "rawOutput": "ok",
-            })),
+    fn inert_kimi_session(exited: bool) -> Arc<KimiSession> {
+        let (commands, receiver) = std_mpsc::sync_channel(1);
+        drop(receiver);
+        let hub = Arc::new(Mutex::new(SessionHub::new()));
+        if exited {
+            hub.lock_recover().exit(None);
         }
+        Arc::new(KimiSession {
+            commands,
+            hub,
+            thread: Mutex::new(None),
+        })
     }
 
-    fn test_kimi_permission() -> KimiPermission {
-        KimiPermission {
-            request_id: "j:9".to_string(),
-            tool_call: json!({"toolCallId": "call-1"}),
-            options: vec![pr_desk_rs::kimi_acp::KimiPermissionOption {
-                option_id: "allow".to_string(),
-                name: "Allow once".to_string(),
-                kind: Some("allow_once".to_string()),
-            }],
-        }
+    fn test_kimi_key(number: i64) -> KimiKey {
+        KimiKey::new(
+            "local".into(),
+            "o/r".into(),
+            number,
+            0,
+            &std::env::temp_dir(),
+        )
     }
 
-    fn test_kimi_snapshot() -> KimiSnapshot {
-        KimiSnapshot {
-            session_id: "session-1".to_string(),
-            status: pr_desk_rs::kimi_acp::KimiSessionStatus::Running,
-            turn: pr_desk_rs::kimi_acp::KimiTurn {
-                active: true,
-                stop_reason: Some("end_turn".to_string()),
-            },
-            entries: vec![test_kimi_entry()],
-            pending_permissions: vec![test_kimi_permission()],
-            error: Some("recoverable".to_string()),
+    fn tracked_kimi_session() -> Arc<KimiSession> {
+        let (commands, receiver) = std_mpsc::sync_channel(1);
+        let hub = Arc::new(Mutex::new(SessionHub::new()));
+        let thread_hub = hub.clone();
+        let thread = std::thread::spawn(move || {
+            while let Ok(command) = receiver.recv() {
+                if matches!(command, PtyCommand::Close) {
+                    thread_hub.lock_recover().exit(None);
+                    break;
+                }
+            }
+        });
+        Arc::new(KimiSession {
+            commands,
+            hub,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn duplicate_kimi_creation_is_serialized_to_one_session() {
+        let registry = Arc::new(KimiRegistry::default());
+        let key = test_kimi_key(99);
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let registry = registry.clone();
+            let key = key.clone();
+            let starts = starts.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                barrier.wait().await;
+                registry
+                    .session_with_factory(key, false, async move {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        Ok(tracked_kimi_session())
+                    })
+                    .await
+                    .unwrap()
+            });
         }
+        barrier.wait().await;
+        let first = tasks.join_next().await.unwrap().unwrap();
+        let second = tasks.join_next().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.sessions.lock_recover().len(), 1);
+        registry.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_kimi_creation_never_exceeds_capacity() {
+        let registry = Arc::new(KimiRegistry::default());
+        let mut tasks = tokio::task::JoinSet::new();
+        for number in 0..(MAX_KIMI_SESSIONS + 4) as i64 {
+            let registry = registry.clone();
+            tasks.spawn(async move {
+                registry
+                    .session_with_factory(test_kimi_key(number), false, async {
+                        tokio::task::yield_now().await;
+                        Ok(inert_kimi_session(false))
+                    })
+                    .await
+            });
+        }
+        let mut accepted = 0;
+        let mut rejected = 0;
+        while let Some(result) = tasks.join_next().await {
+            match result.unwrap() {
+                Ok(_) => accepted += 1,
+                Err(_) => rejected += 1,
+            }
+        }
+        assert_eq!(accepted, MAX_KIMI_SESSIONS);
+        assert_eq!(rejected, 4);
+        assert_eq!(registry.sessions.lock_recover().len(), MAX_KIMI_SESSIONS);
+        registry.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fresh_kimi_replacement_closes_the_previous_session() {
+        let registry = KimiRegistry::default();
+        let key = test_kimi_key(100);
+        let original = registry
+            .session_with_factory(key.clone(), false, async { Ok(tracked_kimi_session()) })
+            .await
+            .unwrap();
+        let replacement = registry
+            .session_with_factory(key.clone(), true, async { Ok(tracked_kimi_session()) })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        assert!(original.is_exited());
+        assert!(Arc::ptr_eq(
+            &registry.lookup_live(&key).unwrap(),
+            &replacement
+        ));
+        registry.shutdown();
+        assert!(replacement.is_exited());
     }
 
     #[test]
-    fn kimi_json_commands_validate_prompts_and_permission_responses() {
-        assert_eq!(
-            parse_kimi_client_message(r#"{"type":"prompt","text":"hello"}"#).unwrap(),
-            KimiClientMessage::Prompt {
-                text: "hello".to_string()
-            }
-        );
-        assert_eq!(
-            parse_kimi_client_message(r#"{"type":"cancel"}"#).unwrap(),
-            KimiClientMessage::Cancel
-        );
-        assert_eq!(
-            parse_kimi_client_message(r#"{"type":"close"}"#).unwrap(),
-            KimiClientMessage::Close
-        );
-        assert_eq!(
-            parse_kimi_client_message(
-                r#"{"type":"permission","requestId":"j:9","optionId":"allow"}"#
-            )
-            .unwrap(),
-            KimiClientMessage::Permission {
-                request_id: "j:9".to_string(),
-                option_id: "allow".to_string(),
-            }
-        );
-
-        for invalid in [
-            r#"{"type":"prompt","text":""}"#,
-            r#"{"type":"prompt","text":"  \n"}"#,
-            r#"{"type":"prompt","text":1}"#,
-            r#"{"type":"resize","cols":80,"rows":24}"#,
-            r#"{"type":"cancel","extra":true}"#,
-            r#"{"type":"permission","requestId":"","optionId":"allow"}"#,
-            "not json",
-        ] {
-            assert!(parse_kimi_client_message(invalid).is_err(), "{invalid}");
+    fn close_is_delivered_after_a_full_input_queue_drains() {
+        let (commands, receiver) = std_mpsc::sync_channel(128);
+        for expected in 0_u8..128 {
+            commands
+                .try_send(PtyCommand::Input(vec![expected]))
+                .unwrap();
         }
-        let oversized = json!({"type": "prompt", "text": "x".repeat(MAX_KIMI_INPUT + 1)});
-        assert!(parse_kimi_client_message(&oversized.to_string()).is_err());
-        let boundary = json!({"type": "prompt", "text": "x".repeat(MAX_KIMI_INPUT)});
-        assert!(parse_kimi_client_message(&boundary.to_string()).is_ok());
+        let session = Arc::new(KimiSession {
+            commands,
+            hub: Arc::new(Mutex::new(SessionHub::new())),
+            thread: Mutex::new(Some(std::thread::spawn(|| {}))),
+        });
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let closer = {
+            let session = session.clone();
+            std::thread::spawn(move || {
+                session.close();
+                done_tx.send(()).unwrap();
+            })
+        };
+        assert_eq!(
+            done_rx.try_recv(),
+            Err(std_mpsc::TryRecvError::Empty),
+            "close must wait for capacity instead of discarding the close command"
+        );
+        for expected in 0_u8..128 {
+            match receiver.recv_timeout(Duration::from_secs(1)).unwrap() {
+                PtyCommand::Input(bytes) => assert_eq!(bytes, vec![expected]),
+                _ => panic!("queued input was reordered"),
+            }
+        }
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(1)),
+            Ok(PtyCommand::Close)
+        ));
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        closer.join().unwrap();
+
+        let (commands, receiver) = std_mpsc::sync_channel(1);
+        drop(receiver);
+        let disconnected = KimiSession {
+            commands,
+            hub: Arc::new(Mutex::new(SessionHub::new())),
+            thread: Mutex::new(None),
+        };
+        disconnected.close();
     }
 
     #[test]
-    fn kimi_json_events_match_the_web_contract() {
-        let mut adapter = KimiJsonAdapter::default();
-        let snapshot = test_kimi_snapshot();
-        let converted = adapter.snapshot_json(&snapshot);
-        assert_eq!(converted["sessionId"], "session-1");
-        assert_eq!(converted["status"], "running");
-        assert_eq!(converted["turnActive"], true);
-        assert_eq!(converted["stopReason"], "end_turn");
-        assert_eq!(converted["error"], "recoverable");
-        assert!(converted.get("turn").is_none());
-        assert!(converted.get("pendingPermissions").is_none());
-        assert_eq!(converted["entries"][0]["id"], 1);
-        assert_eq!(converted["entries"][0]["toolCallId"], "call-1");
-        assert_eq!(converted["entries"][0]["detail"]["rawOutput"], "ok");
-        assert_eq!(converted["permissions"][0]["id"], "j:9");
-        assert_eq!(converted["permissions"][0]["options"][0]["id"], "allow");
-        assert_eq!(
-            converted["permissions"][0]["options"][0]["label"],
-            "Allow once"
+    fn registry_reuses_only_live_sessions_and_prunes_exited_sessions() {
+        let registry = KimiRegistry::default();
+        let key = test_kimi_key(0);
+        registry
+            .sessions
+            .lock_recover()
+            .insert(key.clone(), inert_kimi_session(true));
+        assert!(registry.lookup_live(&key).is_none());
+        assert!(registry.has_capacity(&key));
+        assert!(!registry.sessions.lock_recover().contains_key(&key));
+
+        let live = inert_kimi_session(false);
+        registry
+            .sessions
+            .lock_recover()
+            .insert(key.clone(), live.clone());
+        let reused = registry.lookup_live(&key).unwrap();
+        assert!(Arc::ptr_eq(&reused, &live));
+        for number in 1..MAX_KIMI_SESSIONS as i64 {
+            registry
+                .sessions
+                .lock_recover()
+                .insert(test_kimi_key(number), inert_kimi_session(false));
+        }
+        let additional = test_kimi_key(MAX_KIMI_SESSIONS as i64);
+        assert!(!registry.has_capacity(&additional));
+
+        live.hub.lock_recover().exit(None);
+        assert!(registry.lookup_live(&key).is_none());
+        assert!(registry.has_capacity(&additional));
+    }
+
+    #[test]
+    fn terminal_helpers_bound_replay_dimensions_and_limits() {
+        let mut replay = ReplayBuffer::default();
+        replay.push(vec![b'a'; 600 * 1024]);
+        replay.push(vec![b'b'; 600 * 1024]);
+        assert_eq!(replay.bytes, KIMI_REPLAY_BYTES);
+        let bytes = replay.snapshot().concat();
+        assert_eq!(bytes.len(), KIMI_REPLAY_BYTES);
+        assert!(
+            bytes[..KIMI_REPLAY_BYTES - 600 * 1024]
+                .iter()
+                .all(|byte| *byte == b'a')
         );
-
-        let status = adapter.event_json(KimiEvent::Snapshot {
-            snapshot: snapshot.clone(),
-        });
-        assert_eq!(status.len(), 2);
-        assert_eq!(status[0]["type"], "status");
-        assert_eq!(status[0]["status"], "running");
-        assert_eq!(status[0]["error"], "recoverable");
-        assert_eq!(status[1]["type"], "turn");
-        assert_eq!(status[1]["active"], true);
-        assert_eq!(status[1]["stopReason"], "end_turn");
-
-        let entry = adapter.event_json(KimiEvent::EntryUpdated {
-            entry: test_kimi_entry(),
-        });
-        assert_eq!(entry.len(), 1);
-        assert_eq!(entry[0]["type"], "entry");
-        assert_eq!(entry[0]["entry"]["id"], 1);
-        assert_eq!(entry[0]["entry"]["toolCallId"], "call-1");
-        let resynced = adapter.snapshot_json(&snapshot);
-        assert_eq!(resynced["entries"][0]["id"], 1);
-
-        let permission = adapter.event_json(KimiEvent::PermissionAdded {
-            permission: test_kimi_permission(),
-        });
-        assert_eq!(permission[0]["type"], "permission");
-        assert_eq!(permission[0]["permission"]["id"], "j:9");
-        let resolved = adapter.event_json(KimiEvent::PermissionRemoved {
-            request_id: "j:9".to_string(),
-        });
-        assert_eq!(
-            resolved,
-            vec![json!({"type": "permission_resolved", "id": "j:9"})]
+        assert!(
+            bytes[KIMI_REPLAY_BYTES - 600 * 1024..]
+                .iter()
+                .all(|byte| *byte == b'b')
         );
+        replay.push(vec![b'c'; KIMI_REPLAY_BYTES + 10]);
+        assert_eq!(replay.bytes, KIMI_REPLAY_BYTES);
+        assert!(replay.snapshot().concat().iter().all(|byte| *byte == b'c'));
+
+        assert!(valid_terminal_size(20, 2));
+        assert!(valid_terminal_size(500, 200));
+        assert!(!valid_terminal_size(19, 24));
+        assert!(!valid_terminal_size(80, 1));
+        assert!(!valid_terminal_size(501, 24));
+        assert_eq!(MAX_KIMI_INPUT, 16 * 1024);
+        assert_eq!(MAX_KIMI_SESSIONS, 4);
     }
 
     fn embedded_json(server: &EmbeddedServer, path: &str) -> Value {
@@ -3003,8 +3308,8 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    #[tokio::test]
-    async fn embedded_server_reuses_app_forwards_messages_and_preserves_manager() {
+    #[test]
+    fn embedded_server_reuses_app_forwards_messages_and_stops_twice() {
         let app = Arc::new(Mutex::new(App::new(
             Config::default(),
             Db::open_memory().unwrap(),
@@ -3019,7 +3324,6 @@ mod tests {
                     "source": "inbox"
                 }))
                 .unwrap();
-            let kimi = test_kimi_manager();
             let server = start_embedded_with_dist(
                 app.clone(),
                 cmd_tx.clone(),
@@ -3027,7 +3331,6 @@ mod tests {
                 0,
                 TEST_TOKEN.into(),
                 false,
-                kimi.clone(),
                 None,
             )
             .unwrap();
@@ -3050,18 +3353,66 @@ mod tests {
                 app.lock_recover().inbox[0]["id"].as_str(),
                 Some(format!("thread-{number}").as_str())
             );
+            let kimi = server.state.kimi.clone();
+            kimi.sessions
+                .lock_recover()
+                .insert(test_kimi_key(number), inert_kimi_session(false));
             server.stop().unwrap();
-            let error = kimi
-                .cancel(&test_kimi_key(number), 1)
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("not open"),
-                "embedded stop shut down the shared manager: {error}"
-            );
+            assert!(kimi.sessions.lock_recover().is_empty());
             assert!(cmd_rx.try_recv().is_err());
-            kimi.shutdown();
         }
+    }
+
+    #[tokio::test]
+    async fn real_pty_session_supports_input_output_resize_replay_and_close() {
+        #[cfg(windows)]
+        let (shell, args) = ("cmd", vec!["/Q".into()]);
+        #[cfg(not(windows))]
+        let (shell, args) = ("sh", vec!["-i".into()]);
+        let session = KimiSession::start(PtyConfig {
+            shell: Some(shell.into()),
+            args,
+            cwd: None,
+            env: Vec::new(),
+            initial_size: TerminalSize::new(100, 32),
+        })
+        .unwrap();
+        let (mut events, _, initial_status) = session.attach();
+        let mut received_ready = initial_status
+            .iter()
+            .any(|event| matches!(event, PtyEvent::Ready));
+        session.resize(TerminalSize::new(80, 24)).unwrap();
+        session
+            .input(b"echo PR_DESK_WEB_PTY_OK\r".to_vec())
+            .unwrap();
+        let mut output = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while !String::from_utf8_lossy(&output).contains("PR_DESK_WEB_PTY_OK") {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Ok(PtyEvent::Output(bytes))) => output.extend(bytes),
+                Ok(Ok(PtyEvent::Ready)) => received_ready = true,
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => panic!("PTY receive failed: {error}"),
+                Err(_) => break,
+            }
+        }
+        assert!(String::from_utf8_lossy(&output).contains("PR_DESK_WEB_PTY_OK"));
+        assert!(
+            received_ready,
+            "plain shell must become ready without Kimi CLI welcome or MCP output"
+        );
+        session.close();
+        assert!(session.is_exited());
+        let (_, replay, status) = session.attach();
+        assert!(String::from_utf8_lossy(&replay.concat()).contains("PR_DESK_WEB_PTY_OK"));
+        assert!(
+            status.iter().any(|event| matches!(event, PtyEvent::Ready)),
+            "replay attach must restore the transport-ready state"
+        );
+        assert!(
+            status
+                .iter()
+                .any(|event| matches!(event, PtyEvent::Exit(_)))
+        );
     }
 }

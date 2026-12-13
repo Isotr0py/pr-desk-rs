@@ -227,7 +227,7 @@ impl GitNetwork {
     }
 }
 
-/// 为 Kimi ACP 与 OCR Git 子进程提供一致环境；空值显式覆盖继承代理，不拼接远程 URL。
+/// 为 PTY 提供与 OCR Git 子进程一致的环境；空值显式覆盖继承代理，不拼接远程 URL。
 pub fn git_network_env(cfg: &Config) -> Vec<(String, String)> {
     GitNetwork::from_config(cfg)
         .environment()

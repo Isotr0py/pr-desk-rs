@@ -34,26 +34,10 @@ struct WorkScope {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct TaskIdentity {
+struct TaskIdentity {
     scope: WorkScope,
     repo: String,
     number: i64,
-}
-
-static KIMI_OPEN_LOCKS: std::sync::OnceLock<
-    Mutex<HashMap<crate::kimi_terminal::KimiKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
-> = std::sync::OnceLock::new();
-
-fn kimi_open_lock(key: &crate::kimi_terminal::KimiKey) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = KIMI_OPEN_LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock_recover();
-    if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(key.clone(), Arc::downgrade(&lock));
-    lock
 }
 
 const SYNC_GENERATION: i64 = 0;
@@ -113,7 +97,7 @@ fn refresh_generation(a: &mut App) {
     }
 }
 
-pub(crate) fn task_identity(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> TaskIdentity {
+fn task_identity(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> TaskIdentity {
     let mut a = app.lock_recover();
     refresh_generation(&mut a);
     TaskIdentity {
@@ -216,18 +200,16 @@ pub fn spawn(
     msg_tx: mpsc::Sender<Msg>,
     ctx: egui::Context,
     cfg_path: PathBuf,
-    kimi: pr_desk_rs::kimi_acp::KimiManager,
 ) -> (UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
-    spawn_inner(app, msg_tx, Some(ctx), cfg_path, kimi)
+    spawn_inner(app, msg_tx, Some(ctx), cfg_path)
 }
 
 pub(crate) fn spawn_headless(
     app: Arc<Mutex<App>>,
     msg_tx: mpsc::Sender<Msg>,
     cfg_path: PathBuf,
-    kimi: pr_desk_rs::kimi_acp::KimiManager,
 ) -> (UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
-    spawn_inner(app, msg_tx, None, cfg_path, kimi)
+    spawn_inner(app, msg_tx, None, cfg_path)
 }
 
 fn spawn_inner(
@@ -235,7 +217,6 @@ fn spawn_inner(
     msg_tx: mpsc::Sender<Msg>,
     ctx: Option<egui::Context>,
     cfg_path: PathBuf,
-    kimi: pr_desk_rs::kimi_acp::KimiManager,
 ) -> (UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
     if let Some(ctx) = ctx {
         let _ = CTX.set(ctx);
@@ -244,7 +225,7 @@ fn spawn_inner(
     let tx2 = cmd_tx.clone();
     let handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(worker(app, cmd_rx, msg_tx, tx2, cfg_path, kimi));
+        rt.block_on(worker(app, cmd_rx, msg_tx, tx2, cfg_path));
     });
     (cmd_tx, handle)
 }
@@ -2773,11 +2754,9 @@ fn open_drawer_work(
 pub(crate) async fn prepare_kimi_context(
     app: &Arc<Mutex<App>>,
     key: crate::kimi_terminal::KimiKey,
-    identity: &TaskIdentity,
 ) -> anyhow::Result<crate::kimi_terminal::PrContext> {
-    let cfg = lock_for_task(app, identity)
-        .map(|a| a.cfg.clone())
-        .ok_or_else(|| anyhow::anyhow!("Kimi context became stale"))?;
+    let identity = task_identity(app, &key.repo, key.number);
+    let cfg = app.lock_recover().cfg.clone();
     anyhow::ensure!(
         key.profile == identity.scope.profile,
         "Kimi profile is no longer active"
@@ -2786,6 +2765,7 @@ pub(crate) async fn prepare_kimi_context(
         key.profile.clone(),
         key.repo.clone(),
         key.number,
+        key.request_id,
         &cfg.kimi_workspace_root_path(),
     )
     .workspace_root;
@@ -2793,6 +2773,9 @@ pub(crate) async fn prepare_kimi_context(
         key.workspace_root == expected_root,
         "Kimi workspace is no longer active"
     );
+    let agent_session_id = lock_for_task(app, &identity)
+        .and_then(|a| a.db.load_agent_review(&key.repo, key.number).ok().flatten())
+        .and_then(|review| review["session_id"].as_str().map(str::to_string));
     let gh = github::GitHub::new(cfg.token(), &cfg.proxy)?;
     let cancel = register_cancel(app, &identity.scope);
     let stable =
@@ -2809,79 +2792,13 @@ pub(crate) async fn prepare_kimi_context(
     )
     .await?;
     anyhow::ensure!(
-        lock_for_task(app, identity).is_some(),
+        lock_for_task(app, &identity).is_some(),
         "Kimi context became stale"
     );
-    Ok(crate::kimi_terminal::PrContext::from_snapshot(
-        &snapshot,
-        &stable.meta,
-        stable.diff,
-    ))
-}
-
-pub(crate) async fn open_kimi_session(
-    app: &Arc<Mutex<App>>,
-    kimi: &pr_desk_rs::kimi_acp::KimiManager,
-    key: crate::kimi_terminal::KimiKey,
-    fresh: bool,
-    identity: &TaskIdentity,
-) -> anyhow::Result<std::sync::Arc<pr_desk_rs::kimi_acp::KimiSession>> {
-    let (profile, expected_root) = lock_for_task(app, identity)
-        .map(|a| {
-            (
-                a.cfg.active_profile.clone(),
-                a.cfg.kimi_workspace_root_path(),
-            )
-        })
-        .ok_or_else(|| anyhow::anyhow!("Kimi context became stale"))?;
-    anyhow::ensure!(key.profile == profile, "Kimi profile is no longer active");
-    anyhow::ensure!(
-        key.workspace_root
-            == crate::kimi_terminal::KimiKey::new(
-                profile,
-                key.repo.clone(),
-                key.number,
-                &expected_root,
-            )
-            .workspace_root,
-        "Kimi workspace is no longer active"
-    );
-    let open_lock = kimi_open_lock(&key);
-    let _open_guard = open_lock.lock().await;
-    let saved = lock_for_task(app, identity)
-        .and_then(|a| {
-            a.db.load_kimi_acp_session(&key.repo, key.number)
-                .ok()
-                .flatten()
-        })
-        .filter(|record| record.workspace_root == key.workspace_root);
-    let (context, cwd) = if !fresh && let Some(record) = saved.clone() {
-        (
-            crate::kimi_terminal::PrContext {
-                repo: record.repo,
-                number: record.number,
-                base_sha: record.base_sha,
-                head_sha: record.head_sha,
-                ..Default::default()
-            },
-            record.cwd,
-        )
-    } else {
-        let context = prepare_kimi_context(app, key.clone(), identity).await?;
-        let cwd = crate::kimi_terminal::prepare_context_dir(&context, &key.workspace_root)?;
-        (context, cwd)
-    };
-    let session = kimi.open_session(key.clone(), context, cwd, saved, fresh)?;
-    let current_instance = kimi
-        .lookup_session(&key)
-        .is_some_and(|current| current.instance_id() == session.instance_id());
-    anyhow::ensure!(current_instance, "Kimi session open was superseded");
-    let Some(app) = lock_for_task(app, identity) else {
-        let _ = kimi.close(&key, session.instance_id()).await;
-        anyhow::bail!("Kimi context became stale");
-    };
-    app.db.save_kimi_acp_session(&session.record())?;
-    Ok(session)
+    let mut context =
+        crate::kimi_terminal::PrContext::from_snapshot(&snapshot, &stable.meta, stable.diff);
+    context.agent_session_id = agent_session_id;
+    Ok(context)
 }
 
 // ── 应用更新 ──
@@ -2953,7 +2870,6 @@ async fn worker(
     msg_tx: mpsc::Sender<Msg>,
     cmd_tx: UnboundedSender<Cmd>,
     cfg_path: PathBuf,
-    kimi: pr_desk_rs::kimi_acp::KimiManager,
 ) {
     let _ = MSG_TX.set(msg_tx.clone());
     let mut active_cfg = app.lock_recover().cfg.clone();
@@ -3807,26 +3723,20 @@ async fn worker(
                     let _ = cmd2.send(Cmd::ReviewSlotReleased);
                 });
             }
-            Cmd::PrepareKimiContext {
-                key,
-                request_id,
-                fresh,
-            } => {
+            Cmd::PrepareKimiContext { key } => {
                 let identity = task_identity(&app, &key.repo, key.number);
                 let tx = msg_tx.clone();
                 let app2 = app.clone();
-                let kimi2 = kimi.clone();
                 tokio::spawn(async move {
-                    match open_kimi_session(&app2, &kimi2, key.clone(), fresh, &identity).await {
-                        Ok(session) => {
+                    match prepare_kimi_context(&app2, key.clone()).await {
+                        Ok(context) => {
                             send_task(
                                 &tx,
                                 &app2,
                                 &identity,
                                 Msg::KimiContextReady {
                                     key,
-                                    request_id,
-                                    session,
+                                    context: Box::new(context),
                                 },
                             );
                         }
@@ -3837,63 +3747,11 @@ async fn worker(
                                 &identity,
                                 Msg::KimiContextFailed {
                                     key,
-                                    request_id,
-                                    instance_id: None,
                                     error: error.to_string(),
                                 },
                             );
                         }
                     }
-                });
-            }
-            Cmd::KimiPrompt {
-                key,
-                instance_id,
-                text,
-            } => {
-                let identity = task_identity(&app, &key.repo, key.number);
-                let tx = msg_tx.clone();
-                let app2 = app.clone();
-                let kimi2 = kimi.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = kimi2.prompt(&key, instance_id, text).await {
-                        send_task(
-                            &tx,
-                            &app2,
-                            &identity,
-                            Msg::KimiContextFailed {
-                                key,
-                                request_id: 0,
-                                instance_id: Some(instance_id),
-                                error: error.to_string(),
-                            },
-                        );
-                    }
-                });
-            }
-            Cmd::KimiCancel { key, instance_id } => {
-                let kimi2 = kimi.clone();
-                tokio::spawn(async move {
-                    let _ = kimi2.cancel(&key, instance_id).await;
-                });
-            }
-            Cmd::KimiClose { key, instance_id } => {
-                let kimi2 = kimi.clone();
-                tokio::spawn(async move {
-                    let _ = kimi2.close(&key, instance_id).await;
-                });
-            }
-            Cmd::KimiPermission {
-                key,
-                instance_id,
-                request_id,
-                option_id,
-            } => {
-                let kimi2 = kimi.clone();
-                tokio::spawn(async move {
-                    let _ = kimi2
-                        .respond_permission(&key, instance_id, &request_id, &option_id)
-                        .await;
                 });
             }
             Cmd::FetchModels { base, key } => {
@@ -4687,14 +4545,6 @@ async fn worker(
                         continue;
                     }
                 };
-                let launch_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                if let Err(error) = kimi.reconfigure(
-                    pr_desk_rs::ocr::resolve_cli_path_in(&cfg.kimi_cli_path, &launch_cwd),
-                    cfg.kimi_workspace_root_path(),
-                    pr_desk_rs::ocr::git_network_env(&cfg),
-                ) {
-                    tracing::warn!("更新 Kimi ACP 配置失败: {error}");
-                }
                 active_cfg = cfg.clone();
                 app.lock_recover().rate_limit = g.rate_limit_handle();
                 gh = Some(g);
@@ -5577,31 +5427,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "decision");
         assert_eq!(rows[0].decision_kind, "clarification");
-    }
-
-    #[tokio::test]
-    async fn kimi_open_lock_is_shared_and_serializes_db_persistence_order() {
-        let key = crate::kimi_terminal::KimiKey::new(
-            "test".into(),
-            "o/r".into(),
-            42,
-            std::path::Path::new("."),
-        );
-        let first = kimi_open_lock(&key);
-        let second = kimi_open_lock(&key);
-        assert!(Arc::ptr_eq(&first, &second));
-        let guard = first.lock().await;
-        let waiting = second.lock();
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
-                .await
-                .is_err()
-        );
-        drop(guard);
-        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
-            .await
-            .unwrap();
     }
 
     #[test]

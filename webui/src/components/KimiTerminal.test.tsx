@@ -1,20 +1,45 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
 import { KimiTerminal } from './KimiTerminal';
-import type { KimiControl, KimiSnapshot, KimiStatus } from '../lib/kimi';
 
 const mocks = vi.hoisted(() => ({
+  fit: vi.fn(),
+  proposeDimensions: vi.fn(),
+  resize: vi.fn(),
   connect: vi.fn(),
   close: vi.fn(),
   closeSession: vi.fn(),
-  sendPrompt: vi.fn(),
-  cancel: vi.fn(),
-  respondPermission: vi.fn(),
+  send: vi.fn(),
+  reset: vi.fn(),
+  writeln: vi.fn(),
+  onControl: null as ((control: { type: string }) => void) | null,
   options: null as {
     url: string;
     prepare?: { url: string; fresh: boolean };
-    onControl: (control: KimiControl) => void;
-    onStatus: (status: KimiStatus) => void;
+    onControl: (control: { type: string }) => void;
   } | null,
+}));
+
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = mocks.fit;
+    proposeDimensions = mocks.proposeDimensions;
+  },
+}));
+
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    cols = 120;
+    rows = 40;
+    options = {};
+    loadAddon = vi.fn();
+    open = vi.fn();
+    reset = mocks.reset;
+    writeln = mocks.writeln;
+    write = vi.fn();
+    focus = vi.fn();
+    onData = vi.fn(() => ({ dispose: vi.fn() }));
+    dispose = vi.fn();
+  },
 }));
 
 vi.mock('../lib/kimi', async (importOriginal) => {
@@ -22,222 +47,97 @@ vi.mock('../lib/kimi', async (importOriginal) => {
   return {
     ...actual,
     KimiClient: class {
-      constructor(options: NonNullable<typeof mocks.options>) {
+      constructor(options: {
+        url: string;
+        prepare?: { url: string; fresh: boolean };
+        onControl: (control: { type: string }) => void;
+      }) {
         mocks.options = options;
+        mocks.onControl = options.onControl;
       }
       connect = mocks.connect;
       close = mocks.close;
       closeSession = mocks.closeSession;
-      sendPrompt = mocks.sendPrompt;
-      cancel = mocks.cancel;
-      respondPermission = mocks.respondPermission;
+      resize = mocks.resize;
+      send = mocks.send;
     },
   };
 });
 
+let containerWidth = 800;
+let containerHeight = 600;
+
+vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+  callback(0);
+  return 1;
+});
+vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.onControl = null;
   mocks.options = null;
-  mocks.closeSession.mockReturnValue(true);
-  mocks.sendPrompt.mockReturnValue(true);
-  mocks.cancel.mockReturnValue(true);
-  mocks.respondPermission.mockReturnValue(true);
+  containerWidth = 800;
+  containerHeight = 600;
+  mocks.proposeDimensions.mockReturnValue({ cols: 120, rows: 40 });
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => containerWidth);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(() => containerHeight);
 });
 
-function renderTerminal(enabled = true) {
-  return render(<KimiTerminal pr={{ repo: 'acme/orbit', number: 42 }} enabled={enabled} theme="dark" />);
+function renderTerminal() {
+  return render(<KimiTerminal pr={{ repo: 'acme/orbit', number: 42 }} enabled theme="dark" />);
 }
 
-function snapshot(overrides: Partial<KimiSnapshot> = {}): KimiSnapshot {
-  return {
-    sessionId: 'session-1',
-    status: 'ready',
-    turnActive: false,
-    entries: [],
-    permissions: [],
-    ...overrides,
-  };
-}
-
-function emit(control: KimiControl) {
-  act(() => mocks.options?.onControl(control));
-}
-
-function readyWith(initial: KimiSnapshot) {
-  act(() => mocks.options?.onStatus('ready'));
-  emit({ type: 'snapshot', snapshot: initial });
-}
-
-describe('KimiTerminal structured ACP session', () => {
-  it('uses a query-free WebSocket and fresh only after New session confirmation', () => {
+describe('KimiTerminal sizing', () => {
+  it('prepares the requested session and always opens the WebSocket with fresh=0', () => {
     const view = renderTerminal();
     const path = '/api/v1/prs/acme/orbit/42/kimi';
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}${path}`;
+    const url = `${protocol}//${window.location.host}${path}?fresh=0`;
 
     expect(mocks.options).toMatchObject({ url, prepare: { url: `${path}/prepare`, fresh: false } });
-    fireEvent.click(view.getByRole('button', { name: 'New session' }));
-    expect(view.getByRole('alert')).toHaveTextContent('Start a fresh Kimi session?');
-    expect(mocks.connect).toHaveBeenCalledTimes(1);
 
+    fireEvent.click(view.getByRole('button', { name: 'New session' }));
     fireEvent.click(view.getByRole('button', { name: 'Start fresh' }));
 
     expect(mocks.options).toMatchObject({ url, prepare: { url: `${path}/prepare`, fresh: true } });
-    expect(mocks.connect).toHaveBeenCalledTimes(2);
-    expect(view.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('renders snapshot and live entries in id order while replacing duplicate ids', () => {
-    const view = renderTerminal();
-    readyWith(snapshot({
-      entries: [
-        { id: 2, kind: 'assistant', text: 'Old answer' },
-        { id: 1, kind: 'user', text: 'Review this' },
-        { id: 2, kind: 'assistant', text: 'Updated answer' },
-      ],
-    }));
-
-    emit({ type: 'entry', entry: { id: 4, kind: 'tool', text: 'Read src/lib.rs', status: 'completed', toolCallId: 'tool-1', detail: { path: 'src/lib.rs' } } });
-    emit({ type: 'entry', entry: { id: 3, kind: 'thought', text: 'Check the implementation' } });
-    emit({ type: 'entry', entry: { id: 5, kind: 'plan', text: '1. Inspect\n2. Fix' } });
-    emit({ type: 'entry', entry: { id: 6, kind: 'status', text: 'Turn complete', status: 'done' } });
-
-    const ids = Array.from(view.container.querySelectorAll('[data-entry-id]')).map((entry) => entry.getAttribute('data-entry-id'));
-    expect(ids).toEqual(['1', '2', '3', '4', '5', '6']);
-    expect(screen.getByText('Updated answer')).toBeInTheDocument();
-    expect(screen.queryByText('Old answer')).not.toBeInTheDocument();
-    expect(screen.getByText('Check the implementation')).toBeInTheDocument();
-    expect(screen.getByText('Read src/lib.rs')).toHaveClass('kimi-entry__text');
-    expect(screen.getByText('tool-1')).toBeInTheDocument();
-    const plan = view.container.querySelector('[data-entry-id="5"] .kimi-entry__text');
-    expect(plan).toHaveClass('kimi-entry__text');
-    expect(plan?.textContent).toBe('1. Inspect\n2. Fix');
-    expect(screen.getByText('Turn complete')).toBeInTheDocument();
-  });
-
-  it('replaces state from a reconnect snapshot without duplicating replayed entries', () => {
-    const view = renderTerminal();
-    const initial = snapshot({ entries: [{ id: 1, kind: 'user', text: 'Hello' }, { id: 2, kind: 'assistant', text: 'Hi' }] });
-    readyWith(initial);
-    emit({ type: 'entry', entry: { id: 3, kind: 'thought', text: 'Transient local event' } });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
-    expect(mocks.close).toHaveBeenCalled();
-    expect(mocks.closeSession).not.toHaveBeenCalled();
-    expect(mocks.sendPrompt).not.toHaveBeenCalled();
-    act(() => mocks.options?.onStatus('disconnected'));
-    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
-    readyWith(initial);
-
-    expect(mocks.options?.prepare?.fresh).toBe(false);
-    expect(view.container.querySelectorAll('[data-entry-id]')).toHaveLength(2);
-    expect(screen.getAllByText('Hello')).toHaveLength(1);
-    expect(screen.getAllByText('Hi')).toHaveLength(1);
-    expect(screen.queryByText('Transient local event')).not.toBeInTheDocument();
-  });
-
-  it('rejects empty prompts and sends a non-empty composer prompt once', () => {
+  it('fits after ready and sends the terminal actual dimensions', () => {
     renderTerminal();
-    readyWith(snapshot());
-    const composer = screen.getByLabelText('Message Kimi');
+    mocks.fit.mockClear();
 
-    fireEvent.change(composer, { target: { value: ' \n ' } });
-    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
-    fireEvent.submit(composer.closest('form')!);
-    expect(mocks.sendPrompt).not.toHaveBeenCalled();
+    act(() => mocks.onControl?.({ type: 'ready' }));
 
-    fireEvent.change(composer, { target: { value: '  Review this PR  ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
-
-    expect(mocks.sendPrompt).toHaveBeenCalledTimes(1);
-    expect(mocks.sendPrompt).toHaveBeenCalledWith('  Review this PR  ');
-    expect(composer).toHaveValue('');
+    expect(mocks.fit).toHaveBeenCalledTimes(1);
+    expect(mocks.resize).toHaveBeenCalledWith(120, 40);
   });
 
-  it('replaces Send with Cancel while a turn is active', () => {
+  it('does not fit or resize when the container has zero size', () => {
+    containerWidth = 0;
     renderTerminal();
-    readyWith(snapshot({ status: 'running', turnActive: true }));
 
-    expect(screen.queryByRole('button', { name: 'Send' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(mocks.cancel).toHaveBeenCalledTimes(1);
+    act(() => mocks.onControl?.({ type: 'ready' }));
 
-    emit({ type: 'turn', active: false, stopReason: 'cancelled' });
-    expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
-    expect(screen.getByText('Last turn: cancelled')).toBeInTheDocument();
+    expect(mocks.proposeDimensions).not.toHaveBeenCalled();
+    expect(mocks.fit).not.toHaveBeenCalled();
+    expect(mocks.resize).not.toHaveBeenCalled();
   });
 
-  it('sends inline permission choices and removes the request when resolved', () => {
+  it('does not fit or resize when proposed dimensions are too narrow', () => {
+    mocks.proposeDimensions.mockReturnValue({ cols: 19, rows: 40 });
     renderTerminal();
-    readyWith(snapshot());
-    emit({ type: 'permission', permission: {
-      id: 'request-1',
-      toolCall: { tool: 'shell', command: 'npm test' },
-      options: [{ id: 'allow', label: 'Allow once', kind: 'allow' }, { id: 'deny', label: 'Deny', kind: 'reject' }],
-    } });
 
-    expect(screen.getByRole('region', { name: 'Permission request' })).toHaveTextContent('npm test');
-    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
-    expect(mocks.respondPermission).toHaveBeenCalledWith('request-1', 'allow');
+    act(() => mocks.onControl?.({ type: 'ready' }));
 
-    emit({ type: 'permission_resolved', id: 'request-1' });
-    expect(screen.queryByRole('region', { name: 'Permission request' })).not.toBeInTheDocument();
+    expect(mocks.fit).not.toHaveBeenCalled();
+    expect(mocks.resize).not.toHaveBeenCalled();
   });
 
-  it('shows session status and server errors', () => {
+  it('does not reset replay output or write a static connecting message', () => {
     renderTerminal();
-    readyWith(snapshot({ status: 'recovering' }));
-    expect(viewStatus()).toHaveTextContent('recovering');
 
-    emit({ type: 'status', status: 'error', error: 'ACP process failed' });
-    expect(viewStatus()).toHaveTextContent('error');
-    expect(screen.getByRole('status')).toHaveTextContent('ACP process failed');
-  });
-
-  it('preserves snapshot errors through the ready control', () => {
-    renderTerminal();
-    readyWith(snapshot({ status: 'error', error: 'session/load failed' }));
-    emit({ type: 'ready' });
-
-    expect(screen.getByRole('status')).toHaveTextContent('session/load failed');
-  });
-
-  it('stops the server session only through Stop session', () => {
-    renderTerminal();
-    act(() => mocks.options?.onStatus('ready'));
-
-    fireEvent.click(screen.getByRole('button', { name: 'Stop session' }));
-
-    expect(mocks.closeSession).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('status')).toHaveTextContent('The server-side Kimi session was stopped.');
-  });
-
-  it('renders text and detail without interpreting HTML and truncates large detail', () => {
-    const view = renderTerminal();
-    const html = '<img src="x" onerror="alert(1)">';
-    readyWith(snapshot({ entries: [{
-      id: 1,
-      kind: 'tool',
-      text: html,
-      detail: { html: '<script>alert(1)</script>', payload: 'x'.repeat(4100) },
-    }] }));
-
-    expect(screen.getByText(html)).toHaveClass('kimi-entry__text');
-    expect(view.container.querySelector('.kimi-entry__text img')).not.toBeInTheDocument();
-    expect(view.container.querySelector('script')).not.toBeInTheDocument();
-    expect(view.container.querySelector('.kimi-entry__detail')).toHaveTextContent('<script>alert(1)</script>');
-    expect(view.container.querySelector('.kimi-entry__detail')).toHaveTextContent('… truncated');
-  });
-
-  it('keeps the disabled fallback and does not connect', () => {
-    renderTerminal(false);
-
-    expect(screen.getByRole('heading', { name: 'Kimi session is not enabled' })).toBeInTheDocument();
-    expect(mocks.connect).not.toHaveBeenCalled();
+    expect(mocks.reset).not.toHaveBeenCalled();
+    expect(mocks.writeln).not.toHaveBeenCalledWith(expect.stringMatching(/Connecting to the existing session/i));
   });
 });
-
-function viewStatus() {
-  return document.querySelector('.terminal-status')!;
-}
