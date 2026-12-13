@@ -1,11 +1,25 @@
-import { FitAddon } from '@xterm/addon-fit';
-import { Terminal } from '@xterm/xterm';
-import { Plug, RefreshCw, RotateCcw, SquareTerminal, Unplug, X } from 'lucide-react';
+import {
+  Brain,
+  Info,
+  ListChecks,
+  MessageSquareText,
+  Plug,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldQuestion,
+  Square,
+  SquareTerminal,
+  Unplug,
+  UserRound,
+  Wrench,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
 import type { PrKey } from '../types';
-import { isValidTerminalSize, KimiClient } from '../lib/kimi';
-import type { KimiStatus } from '../lib/kimi';
-import '@xterm/xterm/css/xterm.css';
+import { KimiClient } from '../lib/kimi';
+import type { KimiControl, KimiEntry, KimiPermission, KimiSessionStatus, KimiSnapshot, KimiStatus } from '../lib/kimi';
 
 interface KimiTerminalProps {
   pr: PrKey;
@@ -13,133 +27,235 @@ interface KimiTerminalProps {
   theme: 'dark' | 'light';
 }
 
-const darkTheme = { background: '#0b0e14', foreground: '#d9e0ec', cursor: '#a78bfa', selectionBackground: '#334155' };
-const lightTheme = { background: '#f8fafc', foreground: '#1e293b', cursor: '#7c3aed', selectionBackground: '#dbeafe' };
+interface SessionView {
+  sessionId: string | null;
+  status: KimiSessionStatus | null;
+  turnActive: boolean;
+  stopReason: string | null;
+  entries: KimiEntry[];
+  permissions: KimiPermission[];
+}
 
-export function KimiTerminal({ pr, enabled, theme }: KimiTerminalProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const terminalRef = useRef<Terminal | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
+const emptySession: SessionView = {
+  sessionId: null,
+  status: null,
+  turnActive: false,
+  stopReason: null,
+  entries: [],
+  permissions: [],
+};
+
+const entryLabels: Record<KimiEntry['kind'], string> = {
+  user: 'You',
+  assistant: 'Kimi',
+  thought: 'Thinking',
+  tool: 'Tool call',
+  plan: 'Plan',
+  status: 'Session update',
+};
+
+function entryOrder(id: KimiEntry['id']): number {
+  if (typeof id === 'number') return id;
+  const suffix = id.slice(id.lastIndexOf(':') + 1);
+  const order = Number(suffix);
+  return Number.isFinite(order) ? order : Number.MAX_SAFE_INTEGER;
+}
+
+function upsertById<T extends { id: KimiEntry['id'] }>(items: T[], item: T): T[] {
+  const next = items.filter((current) => current.id !== item.id);
+  next.push(item);
+  return next.sort((left, right) => entryOrder(left.id) - entryOrder(right.id));
+}
+
+function snapshotView(snapshot: KimiSnapshot): SessionView {
+  return {
+    sessionId: snapshot.sessionId ?? null,
+    status: snapshot.status,
+    turnActive: snapshot.turnActive,
+    stopReason: snapshot.stopReason ?? null,
+    entries: snapshot.entries.reduce<KimiEntry[]>((entries, entry) => upsertById(entries, entry), []),
+    permissions: snapshot.permissions.filter((permission, index, permissions) => (
+      permissions.findIndex((current) => current.id === permission.id) === index
+    )),
+  };
+}
+
+function detailText(detail: unknown, limit = 4000): string | null {
+  if (detail === undefined) return null;
+  let text: string;
+  try {
+    text = JSON.stringify(detail) ?? String(detail);
+  } catch {
+    text = String(detail);
+  }
+  return text.length > limit ? `${text.slice(0, limit)}\n… truncated` : text;
+}
+
+function EntryIcon({ kind }: { kind: KimiEntry['kind'] }) {
+  if (kind === 'user') return <UserRound size={15} />;
+  if (kind === 'assistant') return <MessageSquareText size={15} />;
+  if (kind === 'thought') return <Brain size={15} />;
+  if (kind === 'tool') return <Wrench size={15} />;
+  if (kind === 'plan') return <ListChecks size={15} />;
+  return <Info size={15} />;
+}
+
+function TimelineEntry({ entry }: { entry: KimiEntry }) {
+  const detail = detailText(entry.detail);
+  return (
+    <article className={`kimi-entry kimi-entry--${entry.kind}`} data-entry-id={entry.id}>
+      <div className="kimi-entry__icon" aria-hidden="true"><EntryIcon kind={entry.kind} /></div>
+      <div className="kimi-entry__content">
+        <div className="kimi-entry__meta">
+          <strong>{entryLabels[entry.kind]}</strong>
+          {entry.status && <span className="kimi-entry__status">{entry.status}</span>}
+          {entry.toolCallId && <code>{entry.toolCallId}</code>}
+        </div>
+        {entry.text && <div className="kimi-entry__text">{entry.text}</div>}
+        {detail !== null && <pre className="kimi-entry__detail">{detail}</pre>}
+      </div>
+    </article>
+  );
+}
+
+export function KimiTerminal({ pr, enabled }: KimiTerminalProps) {
   const clientRef = useRef<KimiClient | null>(null);
-  const freshRef = useRef(false);
+  const timelineRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<KimiStatus>('idle');
+  const [session, setSession] = useState<SessionView>(emptySession);
   const [message, setMessage] = useState<string | null>(null);
   const [confirmFresh, setConfirmFresh] = useState(false);
+  const [draft, setDraft] = useState('');
 
-  const fitTerminal = useCallback(() => {
-    const container = containerRef.current;
-    const terminal = terminalRef.current;
-    const fit = fitRef.current;
-    if (!container || !terminal || !fit || container.clientWidth <= 0 || container.clientHeight <= 0) return;
-    const dimensions = fit.proposeDimensions();
-    if (!dimensions || !isValidTerminalSize(dimensions.cols, dimensions.rows)) return;
-    fit.fit();
-    clientRef.current?.resize(terminal.cols, terminal.rows);
-  }, []);
-
-  const connect = useCallback((fresh = freshRef.current) => {
+  const connect = useCallback((fresh = false) => {
     if (!enabled) return;
-    freshRef.current = fresh;
     setMessage(null);
     setConfirmFresh(false);
+    if (fresh) setSession(emptySession);
     clientRef.current?.close();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const repo = pr.repo.split('/').map(encodeURIComponent).join('/');
     const path = `/api/v1/prs/${repo}/${pr.number}/kimi`;
-    const url = `${protocol}//${window.location.host}${path}?fresh=0`;
+    const url = `${protocol}//${window.location.host}${path}`;
     const client = new KimiClient({
       url,
       prepare: { url: `${path}/prepare`, fresh },
-      onData: (data) => terminalRef.current?.write(data),
-      onControl: (control) => {
-        if (control.type === 'ready') {
-          setMessage(null);
-          requestAnimationFrame(() => {
-            if (clientRef.current === client) fitTerminal();
-          });
+      onControl: (control: KimiControl) => {
+        if (clientRef.current !== client) return;
+        if (control.type === 'snapshot') {
+          setSession(snapshotView(control.snapshot));
+          setMessage(control.snapshot.error ?? null);
+        } else if (control.type === 'entry') {
+          setSession((current) => ({ ...current, entries: upsertById(current.entries, control.entry) }));
+        } else if (control.type === 'status') {
+          setSession((current) => ({ ...current, status: control.status }));
+          setMessage(control.error ?? null);
+        } else if (control.type === 'turn') {
+          setSession((current) => ({
+            ...current,
+            turnActive: control.active,
+            stopReason: control.stopReason ?? null,
+          }));
+        } else if (control.type === 'permission') {
+          setSession((current) => ({
+            ...current,
+            permissions: [
+              ...current.permissions.filter((permission) => permission.id !== control.permission.id),
+              control.permission,
+            ],
+          }));
+        } else if (control.type === 'permission_resolved') {
+          setSession((current) => ({
+            ...current,
+            permissions: current.permissions.filter((permission) => permission.id !== control.id),
+          }));
         } else if (control.type === 'error') {
-          setMessage(control.message ?? control.text ?? 'The terminal reported an error.');
-        } else if (control.type === 'exit') {
-          setMessage(`Terminal session exited${typeof control.code === 'number' ? ` with code ${control.code}` : ''}. Reconnect to resume or start a new session.`);
+          setMessage(control.message);
         }
       },
-      onStatus: setStatus,
+      onStatus: (nextStatus) => {
+        if (clientRef.current === client) setStatus(nextStatus);
+      },
     });
     clientRef.current = client;
     client.connect();
-  }, [enabled, fitTerminal, pr.number, pr.repo]);
+  }, [enabled, pr.number, pr.repo]);
 
   useEffect(() => {
-    if (!containerRef.current || !enabled) return;
-    const container = containerRef.current;
-    const terminal = new Terminal({
-      cursorBlink: true,
-      fontFamily: '"JetBrains Mono", "Cascadia Code", Consolas, monospace',
-      fontSize: 13,
-      lineHeight: 1.35,
-      scrollback: 5000,
-      theme: theme === 'dark' ? darkTheme : lightTheme,
-    });
-    const fit = new FitAddon();
-    terminal.loadAddon(fit);
-    terminal.open(container);
-    terminalRef.current = terminal;
-    fitRef.current = fit;
-    fitTerminal();
-    terminal.writeln('\x1b[2mPR Desk · Kimi terminal\x1b[0m');
-    const input = terminal.onData((data) => clientRef.current?.send(data));
-    let resizeFrame = 0;
-    let observedWidth = 0;
-    let observedHeight = 0;
-    const resizeObserver = new ResizeObserver(() => {
-      const width = container.clientWidth;
-      const height = container.clientHeight;
-      if (!width || !height || (width === observedWidth && height === observedHeight)) return;
-      observedWidth = width;
-      observedHeight = height;
-      if (resizeFrame) cancelAnimationFrame(resizeFrame);
-      resizeFrame = requestAnimationFrame(() => {
-        resizeFrame = 0;
-        fitTerminal();
-      });
-    });
-    resizeObserver.observe(container);
+    if (!enabled) return;
     connect(false);
     return () => {
-      resizeObserver.disconnect();
-      if (resizeFrame) cancelAnimationFrame(resizeFrame);
-      input.dispose();
       clientRef.current?.close();
       clientRef.current = null;
-      terminal.dispose();
-      terminalRef.current = null;
-      fitRef.current = null;
     };
-  }, [connect, enabled, fitTerminal]);
+  }, [connect, enabled]);
 
   useEffect(() => {
-    if (terminalRef.current) terminalRef.current.options.theme = theme === 'dark' ? darkTheme : lightTheme;
-  }, [theme]);
+    const timeline = timelineRef.current;
+    if (timeline) timeline.scrollTop = timeline.scrollHeight;
+  }, [session.entries, session.permissions]);
 
   if (!enabled) {
-    return <div className="empty-state empty-state--tab"><span className="empty-state__icon"><SquareTerminal size={27} /></span><h3>Kimi terminal is not enabled</h3><p>Enable Kimi in the server configuration to use an interactive terminal for this pull request. No credentials are configured or shown here.</p></div>;
+    return <div className="empty-state empty-state--tab"><span className="empty-state__icon"><SquareTerminal size={27} /></span><h3>Kimi session is not enabled</h3><p>Enable Kimi in the server configuration to use a structured ACP session for this pull request. No credentials are configured or shown here.</p></div>;
   }
 
   const connected = status === 'ready' || status === 'connecting';
+  const displayStatus = status === 'ready' && session.status ? session.status : status;
+  const canSend = status === 'ready'
+    && (session.status === 'ready' || session.status === 'running')
+    && !session.turnActive
+    && Boolean(draft.trim());
+
+  function submitPrompt(event: FormEvent) {
+    event.preventDefault();
+    if (!canSend) return;
+    if (clientRef.current?.sendPrompt(draft)) {
+      setDraft('');
+      setMessage(null);
+    } else {
+      setMessage('Reconnect to send this message.');
+    }
+  }
+
   return (
-    <section className="kimi-panel">
+    <section className="kimi-panel" aria-label="Kimi ACP session">
       <div className="kimi-toolbar">
-        <div><SquareTerminal size={16} /><strong>Kimi terminal</strong><span className={`terminal-status terminal-status--${status}`}><span className="status-dot" />{status}</span></div>
-        <div>
-          {connected ? <button className="button button--small" onClick={() => clientRef.current?.close()}><Unplug size={14} /> Disconnect</button> : <button className="button button--small" onClick={() => connect()}><Plug size={14} /> {status === 'idle' ? 'Connect' : 'Reconnect'}</button>}
-          {connected && <button className="button button--small" onClick={() => { if (clientRef.current?.closeSession()) setMessage('The server-side terminal session was stopped.'); }}><X size={14} /> Stop session</button>}
+        <div><SquareTerminal size={16} /><strong>Kimi ACP</strong><span className={`terminal-status terminal-status--${displayStatus}`}><span className="status-dot" />{displayStatus}</span></div>
+        <div className="kimi-toolbar__actions">
+          {connected ? <button className="button button--small" onClick={() => { clientRef.current?.close(); setMessage('Disconnected. The server-side session is preserved.'); }}><Unplug size={14} /> Disconnect</button> : <button className="button button--small" onClick={() => connect(false)}><Plug size={14} /> {status === 'idle' ? 'Connect' : 'Reconnect'}</button>}
+          {connected && <button className="button button--small" onClick={() => { if (clientRef.current?.closeSession()) setMessage('The server-side Kimi session was stopped.'); }}><X size={14} /> Stop session</button>}
           <button className="button button--small" onClick={() => setConfirmFresh(true)} disabled={status === 'connecting'}><RotateCcw size={14} /> New session</button>
         </div>
       </div>
-      {confirmFresh && <div className="fresh-confirm" role="alert"><div><strong>Start a fresh Kimi session?</strong><p>The current server-side terminal process will be replaced.</p></div><button className="button button--danger button--small" onClick={() => connect(true)}><RefreshCw size={14} /> Start fresh</button><button className="icon-button" aria-label="Cancel new session" onClick={() => setConfirmFresh(false)}><X size={16} /></button></div>}
-      {message && <div className={`terminal-message ${status === 'error' ? 'terminal-message--error' : ''}`} role="status">{message}</div>}
-      <div className="terminal-host" ref={containerRef} onClick={() => terminalRef.current?.focus()} />
-      <div className="kimi-footer"><span>Input is sent as binary terminal data</span><span>Disconnecting preserves the server session</span></div>
+      {confirmFresh && <div className="fresh-confirm" role="alert"><div><strong>Start a fresh Kimi session?</strong><p>The current server-side ACP session and its conversation will be replaced.</p></div><button className="button button--danger button--small" onClick={() => connect(true)}><RefreshCw size={14} /> Start fresh</button><button className="icon-button" aria-label="Cancel new session" onClick={() => setConfirmFresh(false)}><X size={16} /></button></div>}
+      {message && <div className={`terminal-message ${status === 'error' || session.status === 'error' ? 'terminal-message--error' : ''}`} role="status">{message}</div>}
+
+      <div className="kimi-timeline" ref={timelineRef} role="log" aria-label="Kimi session timeline" aria-live="polite">
+        {session.entries.length === 0 && session.permissions.length === 0 ? (
+          <div className="kimi-timeline__empty"><MessageSquareText size={25} /><strong>{status === 'connecting' ? 'Connecting to Kimi…' : 'No session activity yet'}</strong><p>Messages, thinking, tool calls, plans, and permission requests will appear here.</p></div>
+        ) : session.entries.map((entry) => <TimelineEntry key={entry.id} entry={entry} />)}
+        {session.permissions.map((permission) => {
+          const toolCall = detailText(permission.toolCall, 1600);
+          return (
+            <section className="kimi-permission" key={permission.id} aria-label="Permission request">
+              <div className="kimi-permission__heading"><ShieldQuestion size={17} /><strong>Permission required</strong></div>
+              {toolCall !== null && <pre>{toolCall}</pre>}
+              <div className="kimi-permission__actions">
+                {permission.options.map((option) => <button className={`button button--small kimi-permission__option kimi-permission__option--${option.kind ?? 'default'}`} key={option.id} title={option.kind} onClick={() => { if (!clientRef.current?.respondPermission(permission.id, option.id)) setMessage('Reconnect to respond to this permission request.'); }}>{option.label}</button>)}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+
+      <form className="kimi-composer" onSubmit={submitPrompt}>
+        <textarea aria-label="Message Kimi" placeholder="Ask Kimi about this pull request…" rows={3} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
+        <div className="kimi-composer__actions">
+          <span>{session.turnActive ? 'Kimi is working…' : session.stopReason ? `Last turn: ${session.stopReason}` : 'Enter to send · Shift+Enter for a new line'}</span>
+          {session.turnActive ? <button type="button" className="button button--small" disabled={status !== 'ready'} onClick={() => { if (!clientRef.current?.cancel()) setMessage('Reconnect to cancel this turn.'); }}><Square size={13} /> Cancel</button> : <button type="submit" className="button button--small button--primary" disabled={!canSend}><Send size={14} /> Send</button>}
+        </div>
+      </form>
+      <div className="kimi-footer"><span>{session.sessionId ? `Session ${session.sessionId}` : 'Structured ACP session'}</span><span>Disconnecting preserves the server session</span></div>
     </section>
   );
 }

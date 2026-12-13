@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
 pub const REVIEW_SCORING_VERSION: &str = crate::reviewer::QUALITY_SCORING_VERSION;
 const LEGACY_SCORING_VERSION: &str = "legacy";
 const DEFAULT_SYNC_ENDPOINT: &str = "";
@@ -101,6 +101,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_review_runs_active ON agent_review_r
     WHERE status IN ('queued', 'running', 'preparing', 'validating', 'waiting_decision');
 CREATE INDEX IF NOT EXISTS idx_agent_findings_pr ON agent_findings(repo, number, status);
 CREATE INDEX IF NOT EXISTS idx_agent_decisions_pr ON agent_decisions(repo, number, status);
+"#;
+
+const MIGRATE_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS kimi_acp_sessions (
+    repo TEXT NOT NULL, number INTEGER NOT NULL,
+    session_id TEXT NOT NULL, cwd TEXT NOT NULL, workspace_root TEXT NOT NULL,
+    base_sha TEXT NOT NULL, head_sha TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -619,6 +629,9 @@ impl Db {
         migrate_timestamps(&conn)?;
         if version < 11 {
             conn.execute_batch(MIGRATE_V11)?;
+        }
+        if version < 12 {
+            conn.execute_batch(MIGRATE_V12)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Db { conn })
@@ -1586,6 +1599,7 @@ impl Db {
     /// prs 走 insert_pr_if_absent（目标已有行整行跳过，本地策展状态不动）。
     /// 评审按目标 endpoint 走 upsert_local_review_scoped（同 head_sha 幂等，comments COALESCE 安全）。
     /// agent run 历史不跨档案复制；进行中的 review 标为 stale，开放决策随之失效。
+    /// Kimi ACP 映射是 profile-local，绝不复制或覆盖；目标首次打开时创建独立 session。
     /// 返回 (新插入 PR 数, 已存在跳过数, 复制普通评审数)。
     pub fn copy_prs_to_scoped(
         src: &Db,
@@ -1775,6 +1789,7 @@ impl Db {
                 "agent_findings",
                 "agent_review_runs",
                 "agent_reviews",
+                "kimi_acp_sessions",
             ] {
                 self.conn.execute(
                     &format!("DELETE FROM {table} WHERE repo=?1 AND number=?2"),
@@ -1825,6 +1840,93 @@ impl Db {
     /// 返回清掉的条数。
     pub fn clear_tombstones(&self) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM deleted_prs", [])?)
+    }
+
+    // ── 共享 Kimi ACP 会话 ──
+
+    pub fn save_kimi_acp_session(&self, record: &crate::kimi_acp::KimiSessionRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO kimi_acp_sessions(
+                repo, number, session_id, cwd, workspace_root, base_sha, head_sha,
+                created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(repo,number) DO UPDATE SET
+                session_id=excluded.session_id, cwd=excluded.cwd,
+                workspace_root=excluded.workspace_root, base_sha=excluded.base_sha,
+                head_sha=excluded.head_sha, created_at=excluded.created_at,
+                updated_at=excluded.updated_at",
+            params![
+                record.repo,
+                record.number,
+                record.session_id,
+                record.cwd.to_string_lossy(),
+                record.workspace_root.to_string_lossy(),
+                record.base_sha,
+                record.head_sha,
+                record.created_at,
+                record.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_kimi_acp_session(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> Result<Option<crate::kimi_acp::KimiSessionRecord>> {
+        self.conn
+            .query_row(
+                "SELECT repo, number, session_id, cwd, workspace_root, base_sha, head_sha,
+                        created_at, updated_at
+                 FROM kimi_acp_sessions WHERE repo=?1 AND number=?2",
+                params![repo, number],
+                |row| {
+                    Ok(crate::kimi_acp::KimiSessionRecord {
+                        repo: row.get(0)?,
+                        number: row.get(1)?,
+                        session_id: row.get(2)?,
+                        cwd: std::path::PathBuf::from(row.get::<_, String>(3)?),
+                        workspace_root: std::path::PathBuf::from(row.get::<_, String>(4)?),
+                        base_sha: row.get(5)?,
+                        head_sha: row.get(6)?,
+                        created_at: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_kimi_acp_sessions(&self) -> Result<Vec<crate::kimi_acp::KimiSessionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT repo, number, session_id, cwd, workspace_root, base_sha, head_sha,
+                    created_at, updated_at FROM kimi_acp_sessions ORDER BY repo, number",
+        )?;
+        let records = stmt
+            .query_map([], |row| {
+                Ok(crate::kimi_acp::KimiSessionRecord {
+                    repo: row.get(0)?,
+                    number: row.get(1)?,
+                    session_id: row.get(2)?,
+                    cwd: std::path::PathBuf::from(row.get::<_, String>(3)?),
+                    workspace_root: std::path::PathBuf::from(row.get::<_, String>(4)?),
+                    base_sha: row.get(5)?,
+                    head_sha: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(records)
+    }
+
+    pub fn delete_kimi_acp_session(&self, repo: &str, number: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM kimi_acp_sessions WHERE repo=?1 AND number=?2",
+            params![repo, number],
+        )? > 0)
     }
 
     // ── 持久 agent review ──
@@ -4536,7 +4638,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(
             db.get_diff("o/r", 1).unwrap().as_deref(),
             Some("current diff")
@@ -5312,5 +5414,67 @@ mod tests {
         assert_eq!(row["priority"], 2);
         assert_eq!(row["pinned"], 1);
         assert_eq!(row["status"], "pending");
+    }
+
+    fn kimi_record(session_id: &str) -> crate::kimi_acp::KimiSessionRecord {
+        crate::kimi_acp::KimiSessionRecord {
+            repo: "o/r".into(),
+            number: 1,
+            session_id: session_id.into(),
+            cwd: "original-cwd".into(),
+            workspace_root: "workspace-root".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-02T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn migrate_v12_creates_kimi_acp_sessions_and_crud_roundtrips() {
+        let db = Db::open_memory().unwrap();
+        db.conn.execute("DROP TABLE kimi_acp_sessions", []).unwrap();
+        db.conn.pragma_update(None, "user_version", 11).unwrap();
+        let db = Db::migrate(db.conn).unwrap();
+        assert_eq!(SCHEMA_VERSION, 12);
+        let version: i32 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 12);
+
+        let mut record = kimi_record("session-a");
+        db.save_kimi_acp_session(&record).unwrap();
+        assert_eq!(
+            db.load_kimi_acp_session("o/r", 1).unwrap(),
+            Some(record.clone())
+        );
+        record.session_id = "session-b".into();
+        record.cwd = "new-cwd".into();
+        db.save_kimi_acp_session(&record).unwrap();
+        assert_eq!(db.list_kimi_acp_sessions().unwrap(), vec![record.clone()]);
+        assert!(db.delete_kimi_acp_session("o/r", 1).unwrap());
+        assert!(!db.delete_kimi_acp_session("o/r", 1).unwrap());
+        assert_eq!(db.load_kimi_acp_session("o/r", 1).unwrap(), None);
+    }
+
+    #[test]
+    fn kimi_acp_sessions_are_profile_local_and_still_removed_on_delete() {
+        let src = Db::open_memory().unwrap();
+        let dst = Db::open_memory().unwrap();
+        for number in [1, 2] {
+            src.upsert_pr(&pr_json("o/r", number, "title")).unwrap();
+            let mut source = kimi_record("source-session");
+            source.number = number;
+            src.save_kimi_acp_session(&source).unwrap();
+        }
+        let mut target = kimi_record("target-session");
+        target.number = 2;
+        dst.save_kimi_acp_session(&target).unwrap();
+        Db::copy_prs_to_scoped(&src, &dst, "", &[("o/r".into(), 1), ("o/r".into(), 2)]).unwrap();
+        assert_eq!(dst.load_kimi_acp_session("o/r", 1).unwrap(), None);
+        assert_eq!(dst.load_kimi_acp_session("o/r", 2).unwrap(), Some(target));
+        dst.delete_prs(&[("o/r".into(), 2)]).unwrap();
+        assert_eq!(dst.load_kimi_acp_session("o/r", 2).unwrap(), None);
     }
 }

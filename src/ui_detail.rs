@@ -1,4 +1,4 @@
-//! 详情面板：头部 + 评审/会话/Checks/Files/Kimi CLI + 行虚拟化 diff 渲染。
+//! 详情面板：头部 + 评审/会话/Checks/Files/Kimi ACP + 行虚拟化 diff 渲染。
 
 use egui::{Color32, FontId, RichText, Ui};
 use pr_desk_rs::diffview::LineKind;
@@ -1117,24 +1117,257 @@ fn format_elapsed(started: std::time::Instant) -> String {
     elapsed_text(started.elapsed().as_secs())
 }
 
-fn kimi_session_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
-    app.ensure_kimi_terminal(ui.ctx());
-    if !app.kimi_terminal_error.is_empty() {
-        let error = app.kimi_terminal_error.clone();
-        ui.colored_label(kind_color(LineKind::Del, ui.visuals().dark_mode), error);
-    }
-    let theme = app.app.lock_recover().cfg.theme.clone();
-    if let Some(terminal) = app.kimi_terminal.as_mut() {
-        if terminal.is_closed() {
-            ui.weak(tr(lang, "kimi_cli_exited"));
-        }
-        terminal.show(ui, &theme);
-    } else if app.kimi_terminal_error.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new());
-            ui.weak(tr(lang, "kimi_cli_starting"));
+fn kimi_status_label(lang: &str, status: pr_desk_rs::kimi_acp::KimiSessionStatus) -> &'static str {
+    use pr_desk_rs::kimi_acp::KimiSessionStatus;
+    tr(
+        lang,
+        match status {
+            KimiSessionStatus::Preparing => "kimi_status_preparing",
+            KimiSessionStatus::Ready => "kimi_status_ready",
+            KimiSessionStatus::Running => "kimi_status_running",
+            KimiSessionStatus::Recovering => "kimi_status_recovering",
+            KimiSessionStatus::Closed => "kimi_status_closed",
+            KimiSessionStatus::Error => "kimi_status_error",
+        },
+    )
+}
+
+fn kimi_entry_kind_label<'a>(lang: &str, kind: &'a str) -> &'a str {
+    tr(
+        lang,
+        match kind {
+            "user" => "kimi_kind_user",
+            "assistant" => "kimi_kind_assistant",
+            "thought" => "kimi_kind_thought",
+            "tool" => "kimi_kind_tool",
+            "plan" => "kimi_kind_plan",
+            "status" => "kimi_kind_status",
+            other => other,
+        },
+    )
+}
+
+fn kimi_json_text(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn kimi_permission_tab(
+    app: &mut EguiApp,
+    ui: &mut Ui,
+    lang: &str,
+    permission: pr_desk_rs::kimi_acp::KimiPermission,
+) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong(tr(lang, "kimi_permission_title"));
+        ui.add(egui::Label::new(kimi_json_text(&permission.tool_call)).wrap());
+        ui.horizontal_wrapped(|ui| {
+            for option in permission.options {
+                if ui.button(option.name).clicked()
+                    && let Some(key) = app.kimi_key.clone()
+                    && let Some(instance_id) = app
+                        .kimi_session
+                        .as_ref()
+                        .map(|session| session.instance_id())
+                {
+                    let _ = app.cmd_tx.send(Cmd::KimiPermission {
+                        key,
+                        instance_id,
+                        request_id: permission.request_id.clone(),
+                        option_id: option.option_id,
+                    });
+                }
+            }
         });
+    });
+}
+
+fn kimi_session_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
+    app.ensure_kimi_session();
+    if app
+        .kimi_new_confirm
+        .is_some_and(|started| started.elapsed() > std::time::Duration::from_secs(3))
+    {
+        app.kimi_new_confirm = None;
     }
+    let confirming_new = app.kimi_new_confirm.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !app.kimi_preparing,
+                egui::Button::new(tr(
+                    lang,
+                    if confirming_new {
+                        "kimi_new_confirm"
+                    } else {
+                        "kimi_new"
+                    },
+                )),
+            )
+            .clicked()
+        {
+            if confirming_new {
+                app.new_kimi_session();
+            } else {
+                app.kimi_new_confirm = Some(std::time::Instant::now());
+            }
+        }
+        if ui
+            .add_enabled(
+                app.kimi_session.is_some(),
+                egui::Button::new(tr(lang, "kimi_close")),
+            )
+            .clicked()
+        {
+            app.close_kimi_session();
+        }
+        if ui
+            .add_enabled(
+                !app.kimi_preparing,
+                egui::Button::new(tr(lang, "kimi_reconnect")),
+            )
+            .clicked()
+        {
+            app.reconnect_kimi_session();
+        }
+    });
+    if confirming_new {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
+    let snapshot = app.kimi_snapshot.clone();
+    let busy = snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.turn.active);
+    ui.horizontal_wrapped(|ui| {
+        let recovering = snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.status == pr_desk_rs::kimi_acp::KimiSessionStatus::Recovering
+        });
+        if app.kimi_preparing || busy || recovering {
+            ui.add(egui::Spinner::new());
+        }
+        let status = if app.kimi_preparing {
+            pr_desk_rs::kimi_acp::KimiSessionStatus::Preparing
+        } else if let Some(snapshot) = snapshot.as_ref() {
+            snapshot.status
+        } else if app.kimi_manually_closed {
+            pr_desk_rs::kimi_acp::KimiSessionStatus::Closed
+        } else if !app.kimi_error.is_empty() {
+            pr_desk_rs::kimi_acp::KimiSessionStatus::Error
+        } else {
+            pr_desk_rs::kimi_acp::KimiSessionStatus::Preparing
+        };
+        ui.strong(kimi_status_label(lang, status));
+        if let Some(snapshot) = snapshot.as_ref() {
+            if !snapshot.session_id.is_empty() {
+                ui.weak(&snapshot.session_id);
+            }
+            if let Some(reason) = snapshot.turn.stop_reason.as_deref() {
+                ui.weak(trf(lang, "kimi_stop_reason", &[reason]));
+            }
+        }
+    });
+    if !app.kimi_error.is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&app.kimi_error)
+                    .color(kind_color(LineKind::Del, ui.visuals().dark_mode)),
+            )
+            .wrap(),
+        );
+    }
+    if let Some(error) = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.error.as_deref())
+        .filter(|error| *error != app.kimi_error)
+    {
+        ui.add(
+            egui::Label::new(
+                RichText::new(error).color(kind_color(LineKind::Del, ui.visuals().dark_mode)),
+            )
+            .wrap(),
+        );
+    }
+
+    if let Some(snapshot) = snapshot.as_ref() {
+        for permission in snapshot.pending_permissions.clone() {
+            kimi_permission_tab(app, ui, lang, permission);
+        }
+    }
+
+    let timeline_height = (ui.available_height() - 96.0).max(80.0);
+    let entries = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.entries.clone())
+        .unwrap_or_default();
+    egui::ScrollArea::vertical()
+        .id_salt("kimi-acp-timeline")
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .max_height(timeline_height)
+        .show(ui, |ui| {
+            if entries.is_empty() {
+                ui.add_space(12.0);
+                ui.weak(tr(
+                    lang,
+                    if app.kimi_manually_closed {
+                        "kimi_closed"
+                    } else {
+                        "kimi_empty"
+                    },
+                ));
+            }
+            for entry in entries {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(kimi_entry_kind_label(lang, &entry.kind));
+                    if let Some(status) = entry.status.as_deref() {
+                        ui.weak(status);
+                    }
+                });
+                if !entry.text.is_empty() {
+                    ui.add(egui::Label::new(&entry.text).wrap());
+                }
+                if let Some(tool_call) = entry.tool_call.as_ref() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(kimi_json_text(tool_call)).weak().size(11.0),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.separator();
+            }
+        });
+
+    ui.separator();
+    let closed = snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.status == pr_desk_rs::kimi_acp::KimiSessionStatus::Closed)
+        || app.kimi_manually_closed;
+    let can_compose = app.kimi_session.is_some() && !app.kimi_preparing && !closed;
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 104.0).max(120.0);
+        ui.add_enabled(
+            can_compose,
+            egui::TextEdit::multiline(&mut app.kimi_composer)
+                .hint_text(tr(lang, "kimi_composer_hint"))
+                .desired_rows(3)
+                .desired_width(width),
+        );
+        if busy {
+            if ui.button(tr(lang, "kimi_cancel")).clicked() {
+                app.cancel_kimi_turn();
+            }
+        } else if ui
+            .add_enabled(
+                can_compose && !app.kimi_composer.trim().is_empty(),
+                egui::Button::new(tr(lang, "kimi_send")),
+            )
+            .clicked()
+        {
+            app.send_kimi_prompt();
+        }
+    });
 }
 
 fn convo_tab(app: &mut EguiApp, ui: &mut Ui, convo: &[PlainConvoEntry], lang: &str) {

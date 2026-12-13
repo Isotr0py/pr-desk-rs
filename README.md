@@ -1,11 +1,11 @@
 # PR Desk (pr-desk-rs)
 
 A native GitHub PR review workbench built with Rust and egui/eframe. It combines
-a dense, keyboard-driven PR dashboard with LLM/OCR pre-review and a real,
-embedded Kimi CLI.
+a dense, keyboard-driven PR dashboard with LLM/OCR pre-review and interactive
+Kimi ACP sessions.
 
 ![PR list and review details](docs/screenshot-review.png)
-![Embedded Kimi CLI session](docs/screenshot-kimi.png)
+![Embedded Kimi session](docs/screenshot-kimi.png)
 
 > [!NOTE]
 > This is a personal app built around my own review workflow. The source is
@@ -22,12 +22,14 @@ embedded Kimi CLI.
 - Runs persistent Kimi deep reviews with structured findings, resumable sessions,
   incremental re-reviews and a Needs-you inbox for reports, stale heads, CI and
   agent decisions.
-- Embeds the full Kimi CLI, including plugins, MCP tools, slash commands and
-  resumable sessions. Multiple PR sessions can stay open at once.
+- Runs one shared `kimi acp` subprocess with independent, resumable sessions per
+  PR. Structured messages, tool calls, plans and permission requests stay alive
+  across PR switches and Web disconnects; different sessions can run concurrently.
 - Gives each PR a lightweight bare context with base/head history, the PR body
   and diff, backed by one shared bare mirror per remote repository. Updates fetch
   only the current PR ref without a persistent worktree, duplicate pack files or
-  `git pull`, and new commits do not force a session reset.
+  `git pull`. Interactive sessions retain their original snapshot directory when
+  resumed; start a new session to bind the latest PR head.
 - Includes GitHub notifications, local/remote data-source profiles, database
   export, and database import as a copy in a new profile.
 - Supports Chinese and English, light/dark and Glass themes, font scaling and
@@ -113,10 +115,11 @@ The server accepts only loopback or Tailscale bind addresses; it deliberately
 rejects wildcard and public addresses. API requests require the token. The
 login cookie is HTTP-only and same-site, and Tailscale encrypts the connection.
 
-Add `--enable-web-kimi` to enable the browser terminal. This runs the signed-in
-Kimi CLI on the Mac mini with the same permissions as the native terminal,
-including `--yolo`; it is **remote command execution**, not a restricted chat.
-Keep it disabled unless needed and never expose it outside your tailnet.
+Add `--enable-web-kimi` to enable browser ACP sessions. This runs the signed-in
+Kimi CLI on the Mac mini. Approving a tool permission can grant the same file or
+shell access as the native UI, so this is **remote command execution capability**,
+not a restricted chat. Keep it disabled unless needed and never expose it outside
+your tailnet.
 
 For `launchd`, use the same absolute `--config` and `serve` arguments, set the
 working directory to the checkout or unpacked release, and provide
@@ -201,18 +204,16 @@ npm --prefix webui run build
 Tests cover review and sync logic, agent report validation, review baselines,
 finding reconciliation, persistent queues, decisions, configuration, database
 migration and backup, deep Git history, shared mirror reuse, offline bare-context
-rebuilding, concurrent context creation, temporary OCR checkout cleanup, real
-terminal I/O, the authenticated Web API and React client behavior.
+rebuilding, concurrent context creation, temporary OCR checkout cleanup, ACP
+protocol and session lifecycles, the authenticated Web API and React client behavior.
 
 ## Third-party
 
 - [egui / eframe](https://github.com/emilk/egui)
 - [open-code-review](https://github.com/alibaba/open-code-review), used by the
   optional OCR sidecar
-- [egui_xterm](https://crates.io/crates/egui_xterm), with a small vendored patch
-  for Glass terminal backgrounds
-- [React](https://react.dev/), [Vite](https://vite.dev/) and
-  [xterm.js](https://xtermjs.org/) for the independent browser client
+- [Agent Client Protocol](https://agentclientprotocol.com/) for interactive Kimi sessions
+- [React](https://react.dev/) and [Vite](https://vite.dev/) for the independent browser client
 - [rusqlite](https://github.com/rusqlite/rusqlite)
 
 ## License
