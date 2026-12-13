@@ -769,6 +769,80 @@ fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
             }
         });
     });
+    application_update(app, ui, lang);
+}
+
+fn application_update(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
+    ui.separator();
+    ui.heading(tr(lang, "update_title"));
+    let build_detail = app.update_build.commit.as_deref().map_or_else(
+        || tr(lang, "update_development_build").to_string(),
+        |commit| commit.chars().take(7).collect(),
+    );
+    ui.label(trf(
+        lang,
+        "update_current_version",
+        &[&format!("v{} · {build_detail}", app.update_build.version)],
+    ));
+
+    let busy = app.update_checking || app.update_preparing;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !busy && app.update_prepared.is_none(),
+                egui::Button::new(tr(lang, "update_check")),
+            )
+            .clicked()
+        {
+            app.check_for_update(false);
+        }
+        if app.update_checking {
+            ui.add(egui::Spinner::new());
+            ui.weak(tr(lang, "update_checking"));
+        } else if app.update_preparing {
+            ui.add(egui::Spinner::new());
+            ui.weak(tr(lang, "update_preparing"));
+        }
+    });
+
+    match app.update_status.clone() {
+        Some(pr_desk_rs::update::UpdateStatus::UpToDate) => {
+            ui.weak(tr(lang, "update_up_to_date"));
+        }
+        Some(pr_desk_rs::update::UpdateStatus::Available(update)) => {
+            let commit = update.commit.chars().take(7).collect::<String>();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(trf(lang, "update_available", &[&commit]));
+                ui.hyperlink_to(tr(lang, "update_release"), &update.release_url);
+            });
+            if app.update_prepared.is_some() {
+                ui.weak(tr(lang, "update_ready"));
+                if ui
+                    .add_enabled(!busy, egui::Button::new(tr(lang, "update_restart")))
+                    .clicked()
+                {
+                    app.restart_to_update(ui.ctx());
+                }
+            } else if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(tr(lang, "update_download_install")),
+                )
+                .clicked()
+            {
+                app.prepare_update();
+            }
+        }
+        None => {}
+    }
+    if !app.update_error.is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&app.update_error).color(egui::Color32::from_rgb(209, 36, 47)),
+            )
+            .wrap(),
+        );
+    }
 }
 
 fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {

@@ -116,6 +116,10 @@ jobs:
             name: macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      PR_DESK_BUILD_SHA: ${{ github.sha }}
+      PR_DESK_RELEASE_REPOSITORY: ${{ github.repository }}
+      PR_DESK_BUILD_CHANNEL: ${{ github.ref == 'refs/heads/main' && 'nightly' || 'stable' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -208,6 +212,46 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate update manifest
+        env:
+          BUILD_SHA: ${{ github.sha }}
+          BUILD_CHANNEL: ${{ github.ref == 'refs/heads/main' && 'nightly' || 'stable' }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          packages = {
+              "windows-x86_64": "pr-desk-rs-windows-x86_64.zip",
+              "linux-x86_64": "pr-desk-rs-linux-x86_64.tar.gz",
+              "macos-arm64": "pr-desk-rs-macos-arm64.tar.gz",
+          }
+          assets = {}
+          for platform, filename in packages.items():
+              path = Path("dist") / filename
+              digest = hashlib.sha256()
+              with path.open("rb") as package:
+                  for chunk in iter(lambda: package.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              assets[platform] = {
+                  "file": filename,
+                  "size": path.stat().st_size,
+                  "sha256": digest.hexdigest(),
+              }
+
+          manifest = {
+              "schema": 1,
+              "commit": os.environ["BUILD_SHA"],
+              "channel": os.environ["BUILD_CHANNEL"],
+              "assets": assets,
+          }
+          Path("dist/update-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
       - name: Move nightly tag to current commit
         if: github.ref == 'refs/heads/main'
         env:
@@ -234,3 +278,13 @@ jobs:
             dist/pr-desk-rs-*.zip
             dist/pr-desk-rs-*.tar.gz
           generate_release_notes: true
+
+      - name: Upload update manifest
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref == 'refs/heads/main' && 'nightly' || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ github.ref == 'refs/heads/main' }}
+          overwrite_files: true
+          files: dist/update-manifest.json
+          generate_release_notes: false
