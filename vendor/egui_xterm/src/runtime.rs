@@ -17,6 +17,12 @@ use crate::widgets::WidgetAction;
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 const POLL_CHUNK_BYTES: usize = 65_536;
+const IME_CANDIDATE_RESERVE_POINTS: f32 = 320.0;
+
+fn ime_candidate_cursor_rect(cursor: egui::Rect, terminal: egui::Rect) -> egui::Rect {
+    let offset = (cursor.min.y - terminal.min.y).clamp(0.0, IME_CANDIDATE_RESERVE_POINTS);
+    cursor.translate(egui::vec2(0.0, -offset))
+}
 
 /// Stateful `egui` terminal runtime wrapping a [`Terminal`] and a user-provided [`TerminalInput`].
 ///
@@ -733,7 +739,8 @@ impl<I: TerminalInput> RuntimeInner<I> {
                 o.ime = Some(egui::output::IMEOutput {
                     purpose: egui::IMEPurpose::Normal,
                     rect: to_global * layout.term_rect,
-                    cursor_rect: to_global * ime_cursor_rect,
+                    cursor_rect: to_global
+                        * ime_candidate_cursor_rect(ime_cursor_rect, layout.term_rect),
                     should_interrupt_composition: false,
                 });
             });

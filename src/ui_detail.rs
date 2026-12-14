@@ -1969,6 +1969,66 @@ mod tests {
         assert_eq!(detail_scroll.background_offset, 0.0);
     }
 
+    fn terminal_ime_frame(
+        ctx: &egui::Context,
+        runtime: &mut egui_xterm::TerminalRuntime<egui_xterm::RingBufferInput>,
+        events: Vec<egui::Event>,
+    ) -> egui::PlatformOutput {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |_| {});
+                show_detail_overlay(&ctx, |ui| {
+                    runtime.show(ui);
+                });
+            },
+        );
+        let platform_output = output.platform_output.clone();
+        output.drop_without_applying_deltas();
+        platform_output
+    }
+
+    #[test]
+    fn terminal_ime_anchor_reserves_candidate_space_above_bottom_cursor() {
+        let ctx = egui::Context::default();
+        let mut input = egui_xterm::RingBufferInput::new();
+        for row in 0..100 {
+            input.push_str(&format!("line {row}\r\n"));
+        }
+        input.push(b"> ");
+        let mut runtime = egui_xterm::TerminalRuntime::new(input);
+        let pointer = egui::pos2(600.0, 400.0);
+        let _ = terminal_ime_frame(&ctx, &mut runtime, Vec::new());
+        let _ = terminal_ime_frame(&ctx, &mut runtime, vec![egui::Event::PointerMoved(pointer)]);
+        let _ = terminal_ime_frame(&ctx, &mut runtime, vec![pointer_click(pointer, true)]);
+        let output = terminal_ime_frame(&ctx, &mut runtime, vec![pointer_click(pointer, false)]);
+        let ime = output.ime.expect("terminal IME output");
+        assert!(ime.cursor_rect.is_positive());
+        assert!(ime.cursor_rect.min.y >= ime.rect.min.y);
+        assert!(ime.cursor_rect.max.y <= ime.rect.max.y - 320.0 + 1.0);
+
+        let committing = terminal_ime_frame(
+            &ctx,
+            &mut runtime,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("你".into()))],
+        );
+        assert!(committing.ime.is_some());
+        assert!(
+            runtime
+                .input_mut()
+                .drain_written()
+                .ends_with("你".as_bytes())
+        );
+    }
+
     #[test]
     fn elapsed_text_uses_compact_clock_format() {
         assert_eq!(elapsed_text(0), "00:00");
