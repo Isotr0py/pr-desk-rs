@@ -319,7 +319,7 @@ export function useWorkbench(client: ApiClient = api) {
               setDetail((current) => {
                 if (!current || !samePr(current.key, key)) return current;
                 if (event.head_sha && current.data.head_sha && event.head_sha !== current.data.head_sha) return current;
-                return { ...current, data: { ...current.data, review_status: event.status ?? 'running', review_progress: event.text ?? '' } };
+                return { ...current, data: { ...current.data, review_status: event.status ?? 'running', review_progress: event.text ?? '', review_log: event.log ?? [] } };
               });
             }
             break;

@@ -138,6 +138,7 @@ export interface PrDetail extends PrKey {
   review: Review;
   review_status: string;
   review_progress: string;
+  review_log: string[];
   head_sha: string;
   has_diff: boolean;
 }
@@ -205,6 +206,7 @@ export interface ServerEvent {
   head_sha?: string;
   text?: string;
   status?: string;
+  log?: string[];
 }
 
 export type DetailTab = 'overview' | 'review' | 'conversation' | 'checks' | 'files' | 'kimi';

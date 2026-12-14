@@ -143,6 +143,8 @@ struct WebEvent {
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log: Option<Vec<String>>,
 }
 
 impl EventHub {
@@ -164,6 +166,19 @@ impl EventHub {
         text: Option<String>,
         status: Option<String>,
     ) {
+        self.emit_with_log(kind, repo, number, head_sha, text, status, None);
+    }
+
+    fn emit_with_log(
+        &self,
+        kind: impl Into<String>,
+        repo: Option<String>,
+        number: Option<i64>,
+        head_sha: Option<String>,
+        text: Option<String>,
+        status: Option<String>,
+        log: Option<Vec<String>>,
+    ) {
         let _guard = self.emit_lock.lock_recover();
         let event = WebEvent {
             seq: self.sequence.fetch_add(1, Ordering::SeqCst) + 1,
@@ -173,6 +188,7 @@ impl EventHub {
             head_sha,
             text,
             status,
+            log,
         };
         let _ = self.tx.send(event);
     }
@@ -194,6 +210,7 @@ impl EventHub {
 struct ReviewView {
     status: String,
     progress: String,
+    log: Vec<String>,
 }
 
 #[derive(Default)]
@@ -321,22 +338,29 @@ fn process_worker_message(state: &WebState, msg: Msg) {
             }
             state.events.simple("inbox_changed");
         }
-        Msg::ReviewProgress { repo, number, text } => {
+        Msg::ReviewProgress {
+            repo,
+            number,
+            text,
+            log,
+        } => {
             let key = state.review_key(&repo, number);
             state.reviews.lock_recover().insert(
                 key,
                 ReviewView {
                     status: "running".into(),
                     progress: text.clone(),
+                    log: log.clone(),
                 },
             );
-            state.events.emit(
+            state.events.emit_with_log(
                 "review_progress",
                 Some(repo.clone()),
                 Some(number),
                 current_head(&state.app, &repo, number),
                 Some(text),
                 Some("running".into()),
+                Some(log),
             );
         }
         Msg::ReviewDone { repo, number } => {
@@ -346,6 +370,7 @@ fn process_worker_message(state: &WebState, msg: Msg) {
                 ReviewView {
                     status: "done".into(),
                     progress: String::new(),
+                    log: Vec::new(),
                 },
             );
             worker::reload_rows_global(&state.app);
@@ -366,6 +391,7 @@ fn process_worker_message(state: &WebState, msg: Msg) {
                 ReviewView {
                     status: "failed".into(),
                     progress: err.clone(),
+                    log: Vec::new(),
                 },
             );
             state.events.emit(
@@ -799,6 +825,7 @@ fn detail_json(state: &WebState, snapshot: worker::DetailSnapshot) -> Value {
         agent_review: _,
         mut review_status,
         mut review_progress,
+        mut review_log,
         head_sha,
     } = panel;
     let review_key = state.review_key(&repo, number);
@@ -806,6 +833,7 @@ fn detail_json(state: &WebState, snapshot: worker::DetailSnapshot) -> Value {
     if let Some(view) = review_view {
         review_status = view.status;
         review_progress = view.progress;
+        review_log = view.log;
     }
     let checks = serde_json::from_str::<Value>(&checks_json)
         .ok()
@@ -840,6 +868,7 @@ fn detail_json(state: &WebState, snapshot: worker::DetailSnapshot) -> Value {
         "review": review_json(&review),
         "review_status": review_status,
         "review_progress": review_progress,
+        "review_log": review_log,
         "head_sha": head_sha,
         "has_diff": diff.is_some(),
     })
@@ -1364,6 +1393,7 @@ async fn stream_events(state: WebState, mut socket: WebSocket) {
                             head_sha: None,
                             text: None,
                             status: None,
+                            log: None,
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -2989,18 +3019,37 @@ mod tests {
             Msg::ReviewProgress {
                 repo: "o/r".into(),
                 number: 7,
+                text: "started".into(),
+                log: vec!["started".into()],
+            },
+        );
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.kind, "review_progress");
+        assert_eq!(event.log, Some(vec!["started".into()]));
+
+        process_worker_message(
+            &fixture.state,
+            Msg::ReviewProgress {
+                repo: "o/r".into(),
+                number: 7,
                 text: "halfway".into(),
+                log: vec!["started".into(), "halfway".into()],
             },
         );
         let event = events.recv().await.unwrap();
         assert_eq!(event.kind, "review_progress");
         assert_eq!(event.head_sha.as_deref(), Some("head-1"));
+        assert_eq!(
+            event.log,
+            Some(vec!["started".to_string(), "halfway".to_string()])
+        );
         let snapshot = worker::assemble_detail(&fixture.state.app, "o/r", 7)
             .unwrap()
             .unwrap();
         let detail = detail_json(&fixture.state, snapshot);
         assert_eq!(detail["review_status"], "running");
         assert_eq!(detail["review_progress"], "halfway");
+        assert_eq!(detail["review_log"], json!(["started", "halfway"]));
 
         process_worker_message(&fixture.state, Msg::ClosePanel);
         assert_eq!(events.recv().await.unwrap().kind, "profile_changed");

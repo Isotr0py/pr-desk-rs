@@ -440,6 +440,21 @@
   border-radius: 5px;
 }
 
+.detail-panel .review-log {
+  max-height: 280px;
+  padding: 10px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-hover);
+  color: var(--muted);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .detail-panel .review-overview {
   align-items: flex-start;
   flex-direction: column;

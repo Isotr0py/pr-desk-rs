@@ -154,7 +154,36 @@ fn send_task(
     identity: &TaskIdentity,
     msg: Msg,
 ) -> bool {
-    send_scoped(tx, app, &identity.scope, msg)
+    let Some(a) = lock_for_task(app, identity) else {
+        return false;
+    };
+    let msg = match msg {
+        Msg::ReviewProgress {
+            repo,
+            number,
+            text,
+            log: _,
+        } => {
+            let Some(log) = a.review_slots.lock_recover().append_progress(
+                &identity.scope.profile,
+                &repo,
+                number,
+                text.clone(),
+            ) else {
+                return false;
+            };
+            Msg::ReviewProgress {
+                repo,
+                number,
+                text,
+                log,
+            }
+        }
+        msg => msg,
+    };
+    drop(a);
+    send(tx, msg);
+    true
 }
 
 fn register_cancel(app: &Arc<Mutex<App>>, scope: &WorkScope) -> Arc<AtomicBool> {
@@ -842,6 +871,7 @@ async fn run_review_task(
             repo: repo.to_string(),
             number,
             text: trf(lang, "review_start", &[repo, &number.to_string()]),
+            log: Vec::new(),
         },
     );
     let tx = msg_tx.clone();
@@ -856,6 +886,7 @@ async fn run_review_task(
                 repo: identity2.repo.clone(),
                 number: identity2.number,
                 text,
+                log: Vec::new(),
             },
         );
     };
@@ -948,6 +979,7 @@ async fn run_review_task(
                                         &outcome.files_reviewed.to_string(),
                                     ],
                                 ),
+                                log: Vec::new(),
                             },
                         );
                         v["comments"] = Value::Array(outcome.comments);
@@ -2518,7 +2550,7 @@ pub(crate) fn assemble_detail(
     repo: &str,
     number: i64,
 ) -> anyhow::Result<Option<DetailSnapshot>> {
-    let (row, review, diff, running, lang, agent_review) = {
+    let (row, review, diff, running, review_log, lang, agent_review) = {
         let a = app.lock_recover();
         let row =
             a.db.get_pr_full(repo, number)?
@@ -2526,10 +2558,14 @@ pub(crate) fn assemble_detail(
                 .unwrap_or(Value::Null);
         let review = a.db.get_review(repo, number)?;
         let diff = a.db.get_diff(repo, number)?;
-        let running = a
-            .review_slots
-            .lock_recover()
-            .is_running(&a.cfg.active_profile, repo, number);
+        let (running, review_log) = {
+            let slots = a.review_slots.lock_recover();
+            let running = slots.is_running(&a.cfg.active_profile, repo, number);
+            let log = running
+                .then(|| slots.progress(&a.cfg.active_profile, repo, number))
+                .unwrap_or_default();
+            (running, log)
+        };
         let agent = a.db.load_agent_review(repo, number)?;
         let findings = a.db.list_agent_findings(repo, number)?;
         let decisions = a.db.list_agent_decisions(repo, number)?;
@@ -2544,6 +2580,7 @@ pub(crate) fn assemble_detail(
             review,
             diff,
             running,
+            review_log,
             a.cfg.language.clone(),
             agent_review,
         )
@@ -2581,7 +2618,10 @@ pub(crate) fn assemble_detail(
         .as_str()
         .is_some_and(|sha| !sha.is_empty() && Some(sha) == row["head_sha"].as_str());
     let review_progress = if running {
-        tr(&lang, "review_running").into()
+        review_log
+            .last()
+            .cloned()
+            .unwrap_or_else(|| tr(&lang, "review_running").into())
     } else {
         String::new()
     };
@@ -2616,6 +2656,7 @@ pub(crate) fn assemble_detail(
                 String::new()
             },
             review_progress,
+            review_log,
             head_sha,
         },
         row,
@@ -2648,6 +2689,7 @@ fn open_drawer_work(
     let head_sha = panel.head_sha.clone();
     let running = panel.review_status == "running";
     let review_progress = panel.review_progress.clone();
+    let review_log = panel.review_log.clone();
     let diff_cached = diff;
     // 会话作者头像预取：UI 装盒时读的是磁盘缓存（miss → 字母降级），这里后台补齐；
     // 有实际新拉取才发 ConvoAvatars 让 UI 原地回填（模式照抄 reload_rows 尾部的头像预取：
@@ -2701,6 +2743,7 @@ fn open_drawer_work(
                 repo: repo.clone(),
                 number,
                 text: review_progress,
+                log: review_log,
             },
         );
     }

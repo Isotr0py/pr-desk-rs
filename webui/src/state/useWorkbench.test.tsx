@@ -19,7 +19,7 @@ class MockEventsSocket {
 
   close() {}
 
-  message(event: { type: string; seq?: number }) {
+  message(event: { type: string; seq?: number; [key: string]: unknown }) {
     this.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
   }
 }
@@ -195,5 +195,52 @@ describe('workbench selection consistency', () => {
     expect(result.current.detail).toBeNull();
     expect(result.current.selected).toBeNull();
     expect(result.current.profileRevision).toBe(1);
+  });
+
+  it('streams review logs and refreshes the final detail only on completion', async () => {
+    const client = clientWithRows();
+    const detailSpy = vi.spyOn(client, 'pr').mockResolvedValue(makeDetail());
+    const { result } = renderHook(() => useWorkbench(client));
+    await waitFor(() => expect(result.current.session).toBe('authenticated'));
+    act(() => result.current.selectPr({ repo: 'acme/orbit', number: 42 }));
+    await waitFor(() => expect(result.current.detail?.number).toBe(42));
+    expect(detailSpy).toHaveBeenCalledTimes(1);
+
+    const socket = MockEventsSocket.instances[0]!;
+    act(() => socket.message({
+      type: 'review_progress',
+      repo: 'acme/orbit',
+      number: 42,
+      head_sha: 'head-1',
+      status: 'running',
+      text: 'OCR first',
+      log: ['OCR first'],
+    }));
+    expect(result.current.detail?.review_progress).toBe('OCR first');
+    expect(result.current.detail?.review_log).toEqual(['OCR first']);
+
+    act(() => socket.message({
+      type: 'review_progress',
+      repo: 'acme/orbit',
+      number: 42,
+      head_sha: 'head-1',
+      status: 'running',
+      text: 'OCR second',
+      log: ['OCR first', 'OCR second'],
+    }));
+    expect(result.current.detail?.review_progress).toBe('OCR second');
+    expect(result.current.detail?.review_log).toEqual(['OCR first', 'OCR second']);
+    expect(detailSpy).toHaveBeenCalledTimes(1);
+
+    detailSpy.mockResolvedValue(makeDetail({ review_status: 'done' }));
+    act(() => socket.message({
+      type: 'review_done',
+      repo: 'acme/orbit',
+      number: 42,
+      head_sha: 'head-1',
+      status: 'done',
+    }));
+    await waitFor(() => expect(detailSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.detail?.review_status).toBe('done'));
   });
 });
