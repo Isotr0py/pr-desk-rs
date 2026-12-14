@@ -141,6 +141,7 @@ pub enum Cmd {
     ReviewSlotReleased,
     PrepareKimiContext {
         key: crate::kimi_terminal::KimiKey,
+        attempt_id: u64,
     },
     FetchModels {
         base: String,
@@ -221,12 +222,19 @@ pub enum Msg {
         number: i64,
     },
     NeedsYouLoaded(Vec<NeedsYouRow>),
+    KimiContextPending {
+        key: crate::kimi_terminal::KimiKey,
+        attempt_id: u64,
+        context: Box<crate::kimi_terminal::PrContext>,
+    },
     KimiContextReady {
         key: crate::kimi_terminal::KimiKey,
+        attempt_id: u64,
         context: Box<crate::kimi_terminal::PrContext>,
     },
     KimiContextFailed {
         key: crate::kimi_terminal::KimiKey,
+        attempt_id: u64,
         error: String,
     },
     // diff 的结构化解析结果（worker 解析完成，大 PR 几万行不占 UI 线程）。

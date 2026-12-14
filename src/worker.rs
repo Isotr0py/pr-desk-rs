@@ -3,7 +3,7 @@
 //! 身份守卫）都是踩坑换来的，不得简化。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -2798,6 +2798,14 @@ pub(crate) async fn prepare_kimi_context(
     app: &Arc<Mutex<App>>,
     key: crate::kimi_terminal::KimiKey,
 ) -> anyhow::Result<crate::kimi_terminal::PrContext> {
+    prepare_kimi_context_with_pending(app, key, |_| {}).await
+}
+
+async fn prepare_kimi_context_with_pending(
+    app: &Arc<Mutex<App>>,
+    key: crate::kimi_terminal::KimiKey,
+    on_pending: impl FnOnce(crate::kimi_terminal::PrContext) + Send,
+) -> anyhow::Result<crate::kimi_terminal::PrContext> {
     let identity = task_identity(app, &key.repo, key.number);
     let cfg = app.lock_recover().cfg.clone();
     anyhow::ensure!(
@@ -2823,21 +2831,63 @@ pub(crate) async fn prepare_kimi_context(
     let cancel = register_cancel(app, &identity.scope);
     let stable =
         fetch_stable_pr_snapshot(&gh, &key.repo, key.number, Some(&cancel), &cfg.language).await?;
-    let snapshot = ocr::build_ocr_git_snapshot(
+    let context = build_kimi_context_from_stable(
         &cfg,
         &key.repo,
-        &stable.meta,
-        &stable.diff,
+        key.number,
+        stable,
+        agent_session_id,
         &cfg.kimi_workspace_root_path(),
-        &mut |_| {},
-        &cfg.language,
-        Some(cancel.clone()),
+        cancel,
+        on_pending,
     )
     .await?;
     anyhow::ensure!(
         lock_for_task(app, &identity).is_some(),
         "Kimi context became stale"
     );
+    Ok(context)
+}
+
+async fn build_kimi_context_from_stable(
+    cfg: &Config,
+    repo: &str,
+    number: i64,
+    stable: StablePrSnapshot,
+    agent_session_id: Option<String>,
+    root: &Path,
+    cancel: Arc<AtomicBool>,
+    on_pending: impl FnOnce(crate::kimi_terminal::PrContext) + Send,
+) -> anyhow::Result<crate::kimi_terminal::PrContext> {
+    on_pending(crate::kimi_terminal::PrContext {
+        repo: repo.to_string(),
+        number,
+        base_repo: stable.meta["base"]["repo"]["full_name"]
+            .as_str()
+            .unwrap_or(repo)
+            .to_string(),
+        base_sha: stable.meta["base"]["sha"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        head_sha: stable.head_sha.clone(),
+        title: stable.meta["title"].as_str().unwrap_or("").to_string(),
+        body: stable.meta["body"].as_str().unwrap_or("").to_string(),
+        diff: stable.diff.clone(),
+        agent_session_id: agent_session_id.clone(),
+        git_ready: false,
+    });
+    let snapshot = ocr::build_ocr_git_snapshot(
+        cfg,
+        repo,
+        &stable.meta,
+        &stable.diff,
+        root,
+        &mut |_| {},
+        &cfg.language,
+        Some(cancel),
+    )
+    .await?;
     let mut context =
         crate::kimi_terminal::PrContext::from_snapshot(&snapshot, &stable.meta, stable.diff);
     context.agent_session_id = agent_session_id;
@@ -3766,12 +3816,30 @@ async fn worker(
                     let _ = cmd2.send(Cmd::ReviewSlotReleased);
                 });
             }
-            Cmd::PrepareKimiContext { key } => {
+            Cmd::PrepareKimiContext { key, attempt_id } => {
                 let identity = task_identity(&app, &key.repo, key.number);
                 let tx = msg_tx.clone();
                 let app2 = app.clone();
                 tokio::spawn(async move {
-                    match prepare_kimi_context(&app2, key.clone()).await {
+                    let pending_tx = tx.clone();
+                    let pending_app = app2.clone();
+                    let pending_identity = identity.clone();
+                    let pending_key = key.clone();
+                    let result =
+                        prepare_kimi_context_with_pending(&app2, key.clone(), move |context| {
+                            send_task(
+                                &pending_tx,
+                                &pending_app,
+                                &pending_identity,
+                                Msg::KimiContextPending {
+                                    key: pending_key,
+                                    attempt_id,
+                                    context: Box::new(context),
+                                },
+                            );
+                        })
+                        .await;
+                    match result {
                         Ok(context) => {
                             send_task(
                                 &tx,
@@ -3779,6 +3847,7 @@ async fn worker(
                                 &identity,
                                 Msg::KimiContextReady {
                                     key,
+                                    attempt_id,
                                     context: Box::new(context),
                                 },
                             );
@@ -3790,6 +3859,7 @@ async fn worker(
                                 &identity,
                                 Msg::KimiContextFailed {
                                     key,
+                                    attempt_id,
                                     error: error.to_string(),
                                 },
                             );
@@ -4623,6 +4693,121 @@ async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn kimi_pending_notification_precedes_git_context_completion() {
+        fn git(path: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-kimi-pending-worker-{}-{unique}",
+            std::process::id()
+        ));
+        let seed = root.join("seed");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&seed, &["init", "--quiet"]);
+        std::fs::write(seed.join("file.txt"), "base\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-m",
+                "base",
+            ],
+        );
+        let base_sha = git(&seed, &["rev-parse", "HEAD"]);
+        std::fs::write(seed.join("file.txt"), "head\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--quiet",
+                "-m",
+                "head",
+            ],
+        );
+        let head_sha = git(&seed, &["rev-parse", "HEAD"]);
+        let repository_url = reqwest::Url::from_file_path(&seed).unwrap().to_string();
+        let stable = StablePrSnapshot {
+            meta: serde_json::json!({
+                "number": 7,
+                "title": "Pending context",
+                "body": "PR body",
+                "base": {"sha": base_sha, "repo": {"full_name": repository_url}},
+                "head": {"sha": head_sha, "repo": {"full_name": repository_url}},
+            }),
+            diff: "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+head\n".into(),
+            head_sha: head_sha.clone(),
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pending_events = events.clone();
+        let context = build_kimi_context_from_stable(
+            &Config::default(),
+            "owner/repo",
+            7,
+            stable,
+            Some("session-42".into()),
+            &workspace,
+            Arc::new(AtomicBool::new(false)),
+            move |pending| {
+                assert!(!pending.git_ready);
+                assert_eq!(pending.head_sha, head_sha);
+                assert_eq!(pending.agent_session_id.as_deref(), Some("session-42"));
+                pending_events.lock_recover().push("pending");
+            },
+        )
+        .await
+        .unwrap();
+        events.lock_recover().push("ready");
+        assert_eq!(events.lock_recover().as_slice(), ["pending", "ready"]);
+        assert!(context.git_ready);
+        let repository = pr_desk_rs::ocr::context_dir_for(
+            "owner/repo",
+            7,
+            &context.base_sha,
+            &context.head_sha,
+            &workspace,
+        )
+        .join("repository");
+        assert!(repository.join(".git").is_file());
+        assert_eq!(
+            git(
+                &repository,
+                &["show", &format!("{}:file.txt", context.head_sha)]
+            ),
+            "head"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     fn assigned_pr(number: i64, title: &str) -> Value {
         serde_json::json!({

@@ -358,6 +358,7 @@ const ZH: &[(&str, &str)] = &[
     ("needs_you_empty", "没有待处理事项"),
     ("needs_you_open", "打开 PR"),
     ("kimi_cli_starting", "正在启动 Kimi CLI…"),
+    ("kimi_git_preparing", "正在后台准备 PR Git 上下文…"),
     ("kimi_cli_exited", "CLI 已退出；重新打开 PR 详情可重新启动"),
     ("err_ocr_cancelled", "OCR 已取消"),
     ("err_ocr_no_stderr", "无法读取 OCR 进度输出"),
@@ -981,6 +982,10 @@ const EN: &[(&str, &str)] = &[
     ("tab_files", "Files"),
     ("tab_kimi_session", "Kimi session"),
     ("kimi_cli_starting", "Starting Kimi CLI…"),
+    (
+        "kimi_git_preparing",
+        "Preparing the PR Git context in the background…",
+    ),
     (
         "kimi_cli_exited",
         "CLI exited; reopen the PR details to restart",

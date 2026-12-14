@@ -1159,6 +1159,12 @@ fn kimi_session_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
     }
     let theme = app.app.lock_recover().cfg.theme.clone();
     if let Some(terminal) = app.kimi_terminal.as_mut() {
+        if app.kimi_terminal_preparing {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.weak(tr(lang, "kimi_git_preparing"));
+            });
+        }
         if terminal.is_closed() {
             ui.weak(tr(lang, "kimi_cli_exited"));
         }

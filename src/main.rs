@@ -200,6 +200,7 @@ pub struct EguiApp {
     pub kimi_terminal: Option<kimi_terminal::KimiTerminal>,
     pub kimi_terminal_error: String,
     pub kimi_terminal_preparing: bool,
+    pub kimi_prepare_id: u64,
     pub kimi_context: Option<kimi_terminal::PrContext>,
     pub kimi_key: Option<kimi_terminal::KimiKey>,
     kimi_terminal_cache: HashMap<kimi_terminal::KimiKey, ParkedKimiTerminal>,
@@ -512,6 +513,15 @@ impl EguiApp {
         self.next_kimi_request_id
     }
 
+    fn queue_kimi_context(&mut self, key: kimi_terminal::KimiKey) {
+        let attempt_id = self.next_kimi_request();
+        self.kimi_prepare_id = attempt_id;
+        self.kimi_terminal_preparing = true;
+        let _ = self
+            .cmd_tx
+            .send(Cmd::PrepareKimiContext { key, attempt_id });
+    }
+
     fn park_kimi_terminal(&mut self) {
         let Some(key) = self.kimi_key.clone() else {
             return;
@@ -552,6 +562,7 @@ impl EguiApp {
         self.kimi_terminal = None;
         self.kimi_terminal_cache.clear();
         self.kimi_terminal_preparing = false;
+        self.kimi_prepare_id = 0;
         self.kimi_terminal_error.clear();
         self.kimi_context = None;
         self.kimi_key = None;
@@ -607,7 +618,11 @@ impl EguiApp {
             return;
         }
         if let Some(parked) = self.kimi_terminal_cache.remove(&key) {
+            let context_pending = !parked.context.git_ready;
             self.kimi_context = Some(parked.context);
+            if context_pending {
+                self.queue_kimi_context(key.clone());
+            }
             if !parked.terminal.is_closed() {
                 self.kimi_terminal = Some(parked.terminal);
                 return;
@@ -621,8 +636,7 @@ impl EguiApp {
                 Err(error) => self.kimi_terminal_error = error.to_string(),
             }
         } else {
-            self.kimi_terminal_preparing = true;
-            let _ = self.cmd_tx.send(Cmd::PrepareKimiContext { key });
+            self.queue_kimi_context(key);
         }
     }
 
@@ -1246,6 +1260,7 @@ impl EguiApp {
                     self.review_run_started = None;
                     self.kimi_terminal_error.clear();
                     self.kimi_terminal_preparing = false;
+                    self.kimi_prepare_id = 0;
                     self.kimi_context = None;
                     self.kimi_key = None;
                 }
@@ -1336,21 +1351,86 @@ impl EguiApp {
                 a.needs_you = rows;
                 a.needs_you_loading = false;
             }
-            Msg::KimiContextReady { key, context } => {
-                if self.kimi_key == Some(key.clone()) && self.kimi_terminal_preparing {
-                    self.kimi_terminal_preparing = false;
+            Msg::KimiContextPending {
+                key,
+                attempt_id,
+                context,
+            } => {
+                if self.kimi_key == Some(key.clone())
+                    && self.kimi_terminal_preparing
+                    && self.kimi_prepare_id == attempt_id
+                {
+                    if self
+                        .kimi_context
+                        .as_ref()
+                        .is_some_and(|current| !current.same_snapshot(&context))
+                    {
+                        self.kimi_terminal = None;
+                    }
                     self.kimi_context = Some(*context);
-                    let workspace = self.kimi_context.clone().unwrap();
-                    let cfg = self.app.lock_recover().cfg.clone();
-                    match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, false) {
-                        Ok(terminal) => self.kimi_terminal = Some(terminal),
-                        Err(error) => self.kimi_terminal_error = error.to_string(),
+                    if self.kimi_terminal.is_none() {
+                        let workspace = self.kimi_context.clone().unwrap();
+                        let cfg = self.app.lock_recover().cfg.clone();
+                        match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, false)
+                        {
+                            Ok(terminal) => self.kimi_terminal = Some(terminal),
+                            Err(error) => self.kimi_terminal_error = error.to_string(),
+                        }
                     }
                 }
             }
-            Msg::KimiContextFailed { key, error } => {
-                if self.kimi_key == Some(key.clone()) && self.kimi_terminal_preparing {
+            Msg::KimiContextReady {
+                key,
+                attempt_id,
+                context,
+            } => {
+                if self.kimi_key == Some(key.clone())
+                    && self.kimi_terminal_preparing
+                    && self.kimi_prepare_id == attempt_id
+                {
+                    if self
+                        .kimi_context
+                        .as_ref()
+                        .is_some_and(|current| !current.same_snapshot(&context))
+                    {
+                        self.kimi_terminal = None;
+                    }
+                    if self.kimi_terminal.is_some() {
+                        match kimi_terminal::prepare_context_dir(&context, &key.workspace_root) {
+                            Ok(_) => {
+                                self.kimi_context = Some(*context);
+                                self.kimi_terminal_error.clear();
+                            }
+                            Err(error) => self.kimi_terminal_error = error.to_string(),
+                        }
+                    } else {
+                        let workspace = *context;
+                        let cfg = self.app.lock_recover().cfg.clone();
+                        match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, false)
+                        {
+                            Ok(terminal) => {
+                                self.kimi_terminal = Some(terminal);
+                                self.kimi_context = Some(workspace);
+                                self.kimi_terminal_error.clear();
+                            }
+                            Err(error) => self.kimi_terminal_error = error.to_string(),
+                        }
+                    }
                     self.kimi_terminal_preparing = false;
+                    self.kimi_prepare_id = 0;
+                }
+            }
+            Msg::KimiContextFailed {
+                key,
+                attempt_id,
+                error,
+            } => {
+                if self.kimi_key == Some(key.clone())
+                    && self.kimi_terminal_preparing
+                    && self.kimi_prepare_id == attempt_id
+                {
+                    self.kimi_terminal_preparing = false;
+                    self.kimi_prepare_id = 0;
                     self.kimi_terminal_error = error;
                 }
             }
@@ -2159,6 +2239,7 @@ fn main() -> anyhow::Result<()> {
                 kimi_terminal: None,
                 kimi_terminal_error: String::new(),
                 kimi_terminal_preparing: false,
+                kimi_prepare_id: 0,
                 kimi_context: None,
                 kimi_key: None,
                 kimi_terminal_cache: HashMap::new(),
