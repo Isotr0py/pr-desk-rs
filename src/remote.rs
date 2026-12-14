@@ -913,10 +913,11 @@ impl Runtime {
             | Cmd::AutoReviewSettled { .. }
             | Cmd::ReviewSlotReleased => {}
             Cmd::Shutdown => {}
-            Cmd::PrepareKimiContext { key } => worker::send(
+            Cmd::PrepareKimiContext { key, attempt_id } => worker::send(
                 &self.tx,
                 Msg::KimiContextFailed {
                     key,
+                    attempt_id,
                     error: "Kimi PTY is unavailable with a remote GUI backend".into(),
                 },
             ),
