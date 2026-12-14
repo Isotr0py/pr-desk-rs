@@ -39,6 +39,7 @@ pub(crate) struct InputMapperState {
     click_count: u8,
     last_click_time: f64,
     last_click_pos: Option<Pos2>,
+    last_focus_pointer_pos: Option<Pos2>,
     active_mouse_button: Option<MouseButton>,
     pressed_mouse_buttons: u8,
     last_reported_cell: Option<(u16, u16)>,
@@ -81,6 +82,10 @@ impl InputMapperState {
         self.num_lock
     }
 
+    pub(crate) const fn ime_focus_pointer_pos(&self) -> Option<Pos2> {
+        self.last_focus_pointer_pos
+    }
+
     /// Marks that focus was requested on this frame so the next frame guards immediate `Escape`/`Tab`.
     #[cfg(feature = "search")]
     pub(crate) fn note_focus_requested(&mut self) {
@@ -105,6 +110,7 @@ impl InputMapperState {
             if !has_focus {
                 self.ime_preedit.text.clear();
                 self.ime_preedit.active_range_chars = None;
+                self.last_focus_pointer_pos = None;
             }
         }
     }
@@ -352,6 +358,17 @@ impl InputMapperState {
             self.scrollbar_press_active = false;
         }
 
+        if primary_pressed_in_grid {
+            self.last_focus_pointer_pos = raw_events.iter().find_map(|ev| match ev {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if in_interact_grid(*pos) => Some(*pos),
+                _ => None,
+            });
+        }
         if primary_pressed_in_grid
             || mouse_protocol_press_in_grid
             || non_primary_in_search_bar

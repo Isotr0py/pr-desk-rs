@@ -19,7 +19,22 @@ static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 const POLL_CHUNK_BYTES: usize = 65_536;
 const IME_CANDIDATE_RESERVE_POINTS: f32 = 320.0;
 
-fn ime_candidate_cursor_rect(cursor: egui::Rect, terminal: egui::Rect) -> egui::Rect {
+fn ime_candidate_cursor_rect(
+    cursor: egui::Rect,
+    terminal: egui::Rect,
+    focus_pointer: Option<egui::Pos2>,
+) -> egui::Rect {
+    let cursor = focus_pointer.map_or(cursor, |pointer| {
+        let max_x = (terminal.max.x - cursor.width()).max(terminal.min.x);
+        let max_y = (terminal.max.y - cursor.height()).max(terminal.min.y);
+        egui::Rect::from_min_size(
+            egui::pos2(
+                pointer.x.clamp(terminal.min.x, max_x),
+                pointer.y.clamp(terminal.min.y, max_y),
+            ),
+            cursor.size(),
+        )
+    });
     let offset = (cursor.min.y - terminal.min.y).clamp(0.0, IME_CANDIDATE_RESERVE_POINTS);
     cursor.translate(egui::vec2(0.0, -offset))
 }
@@ -740,7 +755,11 @@ impl<I: TerminalInput> RuntimeInner<I> {
                     purpose: egui::IMEPurpose::Normal,
                     rect: to_global * layout.term_rect,
                     cursor_rect: to_global
-                        * ime_candidate_cursor_rect(ime_cursor_rect, layout.term_rect),
+                        * ime_candidate_cursor_rect(
+                            ime_cursor_rect,
+                            layout.term_rect,
+                            self.input_mapper.ime_focus_pointer_pos(),
+                        ),
                     should_interrupt_composition: false,
                 });
             });

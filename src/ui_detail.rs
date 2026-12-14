@@ -1997,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_ime_anchor_reserves_candidate_space_above_bottom_cursor() {
+    fn terminal_ime_anchor_follows_focus_click_and_reserves_candidate_space() {
         let ctx = egui::Context::default();
         let mut input = egui_xterm::RingBufferInput::new();
         for row in 0..100 {
@@ -2012,6 +2012,8 @@ mod tests {
         let output = terminal_ime_frame(&ctx, &mut runtime, vec![pointer_click(pointer, false)]);
         let ime = output.ime.expect("terminal IME output");
         assert!(ime.cursor_rect.is_positive());
+        assert!((ime.cursor_rect.min.x - pointer.x).abs() <= 1.0);
+        assert!((ime.cursor_rect.min.y - (pointer.y - 320.0)).abs() <= 1.0);
         assert!(ime.cursor_rect.min.y >= ime.rect.min.y);
         assert!(ime.cursor_rect.max.y <= ime.rect.max.y - 320.0 + 1.0);
 
