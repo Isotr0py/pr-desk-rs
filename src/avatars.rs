@@ -5,7 +5,7 @@
 //!   `Some(egui::TextureHandle)`，否则返回 None，UI 走字母降级。
 //! 头像落盘前做圆形 alpha 预裁（见 pr_desk_rs::circle_crop），UI 侧不再裁圆；
 //! `-v2` 文件名后缀是缓存版本号：预裁引入前的旧方图（无 -v2）自然失效重拉，不会圆/方混用。
-//! 组织图标是方形 logo，不裁圆。
+//! 组织图标是方形 logo，不裁圆。远程后端走 `get_*_bytes`，只传图片字节，不共享文件路径。
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -100,6 +100,124 @@ pub fn get_avatar(ctx: &egui::Context, login: &str) -> Option<egui::TextureHandl
 /// 组织图标入口
 pub fn get_org_icon(ctx: &egui::Context, org: &str) -> Option<egui::TextureHandle> {
     load_cached(ctx, &org_icon_path(org))
+}
+
+thread_local! {
+    static REMOTE_TEX_CACHE: RefCell<HashMap<(String, String), (u64, Option<egui::TextureHandle>)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn load_remote_cached(
+    ctx: &egui::Context,
+    kind: &str,
+    name: &str,
+    bytes: &[u8],
+    circle: bool,
+) -> Option<egui::TextureHandle> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let hash = hasher.finish();
+    let key = (kind.to_string(), name.to_string());
+    REMOTE_TEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached_hash, texture)) = cache.get(&key) {
+            if *cached_hash == hash {
+                return texture.clone();
+            }
+        }
+        let texture = decode_remote_rgba(bytes, circle).map(|image| {
+            ctx.load_texture(
+                format!("avatar:remote:{kind}:{name}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        cache.insert(key, (hash, texture.clone()));
+        texture
+    })
+}
+
+fn decode_remote_rgba(bytes: &[u8], circle: bool) -> Option<egui::ColorImage> {
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let image = if circle {
+        pr_desk_rs::circle_crop::circle_crop(&image)
+    } else {
+        image
+    };
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        &image,
+    ))
+}
+
+/// 后端提供头像字节时的纹理入口；不接收路径，也不访问磁盘或网络。
+pub fn get_avatar_bytes(
+    ctx: &egui::Context,
+    login: &str,
+    bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    load_remote_cached(ctx, "user", login, bytes, true)
+}
+
+/// 后端提供组织图标字节时的纹理入口；不接收路径，也不访问磁盘或网络。
+pub fn get_org_icon_bytes(
+    ctx: &egui::Context,
+    org: &str,
+    bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    load_remote_cached(ctx, "org", org, bytes, false)
+}
+
+fn backend_texture(
+    app: &std::sync::Arc<std::sync::Mutex<crate::state::App>>,
+    ctx: &egui::Context,
+    kind: &str,
+    name: &str,
+) -> Option<egui::TextureHandle> {
+    use crate::state::LockRecover;
+
+    let (remote, bytes) = {
+        let app = app.lock_recover();
+        (
+            app.cfg.backend_mode == "remote",
+            app.remote_avatars
+                .get(&(kind.to_string(), name.to_string()))
+                .cloned(),
+        )
+    };
+    if remote {
+        let bytes = bytes?;
+        return match kind {
+            "user" => get_avatar_bytes(ctx, name, &bytes),
+            _ => get_org_icon_bytes(ctx, name, &bytes),
+        };
+    }
+    match kind {
+        "user" => get_avatar(ctx, name),
+        _ => get_org_icon(ctx, name),
+    }
+}
+
+pub fn avatar_for_backend(
+    app: &std::sync::Arc<std::sync::Mutex<crate::state::App>>,
+    ctx: &egui::Context,
+    login: &str,
+) -> Option<egui::TextureHandle> {
+    backend_texture(app, ctx, "user", login)
+}
+
+pub fn org_icon_for_backend(
+    app: &std::sync::Arc<std::sync::Mutex<crate::state::App>>,
+    ctx: &egui::Context,
+    org: &str,
+) -> Option<egui::TextureHandle> {
+    backend_texture(app, ctx, "org", org)
 }
 
 // 进程内纹理缓存：列表每次重建（刷新/过滤/切档案）都会为每行取头像 + 组织图标，
@@ -277,5 +395,25 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert!(cache_hit(None, None, now));
         assert!(!cache_hit(None, Some(now), now));
+    }
+
+    #[test]
+    fn backend_bytes_decode_without_a_cache_path() {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let ctx = egui::Context::default();
+        assert!(get_avatar_bytes(&ctx, "user", &bytes).is_some());
+        assert!(get_org_icon_bytes(&ctx, "org", &bytes).is_some());
+        assert!(get_avatar_bytes(&ctx, "invalid", b"not an image").is_none());
     }
 }

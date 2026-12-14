@@ -322,7 +322,7 @@ pub fn selection_bar(app: &mut EguiApp, ui: &mut Ui) {
                 })
                 .clicked()
             {
-                worker::batch_toggle(&app.app, "pinned");
+                batch_toggle(app, "pinned", all_pinned);
             }
             if ui
                 .button(if all_on_board {
@@ -332,7 +332,7 @@ pub fn selection_bar(app: &mut EguiApp, ui: &mut Ui) {
                 })
                 .clicked()
             {
-                worker::batch_toggle(&app.app, "on_board");
+                batch_toggle(app, "on_board", all_on_board);
             }
             if ui
                 .button(if all_rejected {
@@ -374,18 +374,70 @@ pub fn selection_bar(app: &mut EguiApp, ui: &mut Ui) {
     });
 }
 
-fn batch_set_priority(app: &EguiApp, p: i64) {
+pub(crate) fn update_prs(
+    app: &mut EguiApp,
+    keys: Vec<(String, i64)>,
+    fields: Vec<(&'static str, serde_json::Value)>,
+) {
+    if keys.is_empty() || fields.is_empty() {
+        return;
+    }
+    {
+        let mut a = app.app.lock_recover();
+        for row in &mut a.rows {
+            let matches = keys.iter().any(|(repo, number)| {
+                row["repo"].as_str() == Some(repo) && row["number"].as_i64() == Some(*number)
+            });
+            if matches {
+                for (field, value) in &fields {
+                    row[*field] = value.clone();
+                }
+            }
+        }
+        recompute_flat(&mut a);
+    }
+    if let Some(panel) = app.panel.as_mut().filter(|panel| {
+        keys.iter()
+            .any(|(repo, number)| panel.repo == *repo && panel.number == *number)
+    }) {
+        for (field, value) in &fields {
+            match *field {
+                "pinned" => panel.pinned = value.as_i64() == Some(1),
+                "on_board" => panel.on_board = value.as_i64() == Some(1),
+                "priority" => panel.priority = value.as_i64().unwrap_or(0) as i32,
+                _ => {}
+            }
+        }
+    }
+    let fields = fields
+        .into_iter()
+        .map(|(field, value)| (field.to_string(), value))
+        .collect();
+    let _ = app.cmd_tx.send(Cmd::UpdatePrs { keys, fields });
+}
+
+fn batch_set_priority(app: &mut EguiApp, p: i64) {
     let keys = {
         let a = app.app.lock_recover();
         effective_targets(&a)
     };
-    if !keys.is_empty() {
-        worker::batch_local_update(&app.app, &keys, "priority", p);
-    }
+    update_prs(app, keys, vec![("priority", serde_json::json!(p))]);
+}
+
+fn batch_toggle(app: &mut EguiApp, field: &'static str, all_set: bool) {
+    let keys = {
+        let a = app.app.lock_recover();
+        effective_targets(&a)
+    };
+    update_prs(
+        app,
+        keys,
+        vec![(field, serde_json::json!(i64::from(!all_set)))],
+    );
 }
 
 /// 批量状态："rejected"（跳过）/ "pending"（恢复）。
-fn batch_set_status(app: &EguiApp, status: &str) {
+fn batch_set_status(app: &mut EguiApp, status: &str) {
     let status = match status {
         "rejected" | "pending" => status,
         _ => return, // 白名单外的值不进库
@@ -394,9 +446,7 @@ fn batch_set_status(app: &EguiApp, status: &str) {
         let a = app.app.lock_recover();
         effective_targets(&a)
     };
-    if !keys.is_empty() {
-        worker::batch_local_update(&app.app, &keys, "status", status);
-    }
+    update_prs(app, keys, vec![("status", serde_json::json!(status))]);
 }
 
 /// 批量预评审：逐行发 Cmd::RunReview（review_slots 并发槽排队/去重由 worker 侧保证）。
@@ -1244,8 +1294,8 @@ fn pr_row(
             egui::pos2(c.left() + 2.0, c.center().y - 8.0),
             egui::vec2(16.0, 16.0),
         );
-        // 头像：磁盘缓存纹理；未命中用圆形字母占位（与详情面板回退同风格）
-        match crate::avatars::get_avatar(ui.ctx(), &row.author) {
+        // 头像：本地磁盘缓存或远程字节纹理；未命中用圆形字母占位
+        match crate::avatars::avatar_for_backend(&app.app, ui.ctx(), &row.author) {
             Some(tex) => {
                 ui.painter().image(
                     tex.id(),
@@ -1308,7 +1358,7 @@ fn pr_row(
                 egui::pos2(icons_left + oi as f32 * 14.0, c.center().y - 6.0),
                 egui::vec2(12.0, 12.0),
             );
-            if let Some(tex) = crate::avatars::get_org_icon(ui.ctx(), org) {
+            if let Some(tex) = crate::avatars::org_icon_for_backend(&app.app, ui.ctx(), org) {
                 cp.image(
                     tex.id(),
                     ir,
@@ -1492,13 +1542,19 @@ fn pr_row(
                 let key = row.key.clone();
                 match action {
                     RowQuickAction::Open => worker::open_pr_url(&app.app, &key.0, &key.1),
-                    RowQuickAction::Pin => worker::toggle_field(&app.app, &key.0, key.1, "pinned"),
-                    RowQuickAction::Board => {
-                        worker::toggle_field(&app.app, &key.0, key.1, "on_board")
-                    }
+                    RowQuickAction::Pin => update_prs(
+                        app,
+                        vec![key],
+                        vec![("pinned", serde_json::json!(i64::from(!row.pinned)))],
+                    ),
+                    RowQuickAction::Board => update_prs(
+                        app,
+                        vec![key],
+                        vec![("on_board", serde_json::json!(i64::from(!row.on_board)))],
+                    ),
                     RowQuickAction::Reject => {
                         let to = if row.rejected { "pending" } else { "rejected" };
-                        worker::local_update(&app.app, &key.0, key.1, "status", to);
+                        update_prs(app, vec![key], vec![("status", serde_json::json!(to))]);
                     }
                 }
             }
@@ -1547,7 +1603,7 @@ fn context_menu(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
         ))
         .clicked()
     {
-        worker::batch_toggle(&app.app, "pinned");
+        batch_toggle(app, "pinned", all_pinned);
         ui.close();
     }
     if ui
@@ -1558,7 +1614,7 @@ fn context_menu(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
         })
         .clicked()
     {
-        worker::batch_toggle(&app.app, "on_board");
+        batch_toggle(app, "on_board", all_on_board);
         ui.close();
     }
     if ui
@@ -1599,13 +1655,13 @@ fn context_menu(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
         ui.close();
     }
     if is_local {
-        let n = app.app.lock_recover().db.tombstone_count().unwrap_or(0);
+        let n = app.app.lock_recover().tombstone_count;
         if n > 0
             && ui
                 .button(trf(lang, "ctx_clear_tombstones", &[&n.to_string()]))
                 .clicked()
         {
-            app.clear_tombstones();
+            let _ = app.cmd_tx.send(Cmd::ClearTombstones);
             ui.close();
         }
     }
@@ -1745,7 +1801,25 @@ pub fn delete_confirm_window(app: &mut EguiApp, ctx: &egui::Context) {
             });
         });
     if confirm {
-        app.confirm_delete();
+        app.delete_confirm = None;
+        let keys: Vec<(String, i64)> = items
+            .iter()
+            .map(|(repo, number, _)| (repo.clone(), *number))
+            .collect();
+        if app.panel.as_ref().is_some_and(|panel| {
+            keys.iter()
+                .any(|(repo, number)| panel.repo == *repo && panel.number == *number)
+        }) {
+            app.panel = None;
+        }
+        {
+            let mut a = app.app.lock_recover();
+            a.selection.retain(|key| !keys.contains(key));
+            if a.selected.as_ref().is_some_and(|key| keys.contains(key)) {
+                a.selected = None;
+            }
+        }
+        let _ = app.cmd_tx.send(Cmd::DeletePrs { keys });
     } else if !open || cancel {
         app.delete_confirm = None;
     }

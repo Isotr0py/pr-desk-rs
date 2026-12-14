@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use egui_xterm::{TerminalConfig, TerminalResponse, TerminalRuntime};
-use egui_xterm_pty::{PtyBackend, PtyConfig, TerminalInput, TerminalSize};
+use egui_xterm_pty::{PtyBackend, PtyConfig, TerminalInput, TerminalIoError, TerminalSize};
 use pr_desk_rs::config::Config;
+
+use crate::kimi_remote::{RemoteSession, RemoteTerminal};
 
 #[derive(Clone, Debug, Default)]
 pub struct PrContext {
@@ -185,9 +187,44 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
     Ok(repository)
 }
 
+enum KimiTerminalInput {
+    Local(PtyBackend),
+    Remote(RemoteTerminal),
+}
+
+impl TerminalInput for KimiTerminalInput {
+    fn poll_read(&mut self, buf: &mut [u8]) -> Result<usize, TerminalIoError> {
+        match self {
+            Self::Local(backend) => backend.poll_read(buf),
+            Self::Remote(backend) => backend.poll_read(buf),
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), TerminalIoError> {
+        match self {
+            Self::Local(backend) => backend.write_bytes(bytes),
+            Self::Remote(backend) => backend.write_bytes(bytes),
+        }
+    }
+
+    fn resize(&mut self, size: TerminalSize) -> Result<(), TerminalIoError> {
+        match self {
+            Self::Local(backend) => backend.resize(size),
+            Self::Remote(backend) => backend.resize(size),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Local(backend) => backend.is_closed(),
+            Self::Remote(backend) => backend.is_closed(),
+        }
+    }
+}
+
 pub struct KimiTerminal {
     key: KimiKey,
-    runtime: TerminalRuntime<PtyBackend>,
+    runtime: TerminalRuntime<KimiTerminalInput>,
     last_response: Option<TerminalResponse>,
     swarm_startup_pending: bool,
 }
@@ -243,6 +280,23 @@ pub(crate) fn kimi_pty_config(
 }
 
 impl KimiTerminal {
+    fn with_input(
+        key: KimiKey,
+        theme: &str,
+        input: KimiTerminalInput,
+        swarm_startup_pending: bool,
+    ) -> Self {
+        let mut config = TerminalConfig::default();
+        config.theme = crate::theme::terminal_theme(theme);
+        config.background_opacity = crate::theme::terminal_background_opacity(theme);
+        Self {
+            key,
+            runtime: TerminalRuntime::with_config(input, config),
+            last_response: None,
+            swarm_startup_pending,
+        }
+    }
+
     pub fn spawn(
         key: KimiKey,
         cfg: &Config,
@@ -262,15 +316,27 @@ impl KimiTerminal {
             Box::new(move || repaint.request_repaint()),
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let mut config = TerminalConfig::default();
-        config.theme = crate::theme::terminal_theme(&cfg.theme);
-        config.background_opacity = crate::theme::terminal_background_opacity(&cfg.theme);
-        Ok(Self {
+        Ok(Self::with_input(
             key,
-            runtime: TerminalRuntime::with_config(backend, config),
-            last_response: None,
-            swarm_startup_pending: true,
-        })
+            &cfg.theme,
+            KimiTerminalInput::Local(backend),
+            true,
+        ))
+    }
+
+    pub fn spawn_remote(
+        key: KimiKey,
+        cfg: &Config,
+        session: RemoteSession,
+        ctx: &egui::Context,
+    ) -> Result<Self> {
+        let backend = crate::kimi_remote::spawn_remote(session, ctx)?;
+        Ok(Self::with_input(
+            key,
+            &cfg.theme,
+            KimiTerminalInput::Remote(backend),
+            false,
+        ))
     }
 
     pub fn key(&self) -> &KimiKey {

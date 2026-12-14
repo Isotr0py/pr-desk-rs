@@ -27,7 +27,69 @@ pub fn normalize_poll_interval_min(value: impl Into<i128>) -> u64 {
         .clamp(POLL_INTERVAL_MIN as i128, POLL_INTERVAL_MAX as i128) as u64
 }
 
+/// 校验并规范化远程 GUI 后端地址，只接受不带连接参数信息的 HTTP(S) 根地址。
+pub fn normalize_remote_backend_url(value: &str) -> Result<String> {
+    let value = value.trim();
+    let Some((scheme, remainder)) = value.split_once("://") else {
+        anyhow::bail!("remote backend URL must use an absolute HTTP(S) URL");
+    };
+    anyhow::ensure!(
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
+        "remote backend URL must use HTTP(S)"
+    );
+    let authority_end = remainder
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(remainder.len());
+    let authority = &remainder[..authority_end];
+    anyhow::ensure!(
+        !authority.contains('@'),
+        "remote backend URL must not contain userinfo"
+    );
+    anyhow::ensure!(
+        !authority.ends_with(':'),
+        "remote backend URL contains an invalid port"
+    );
+    let suffix = &remainder[authority_end..];
+    anyhow::ensure!(
+        suffix.is_empty() || suffix == "/",
+        "remote backend URL must use the root path without query or fragment"
+    );
+
+    let url = reqwest::Url::parse(value).context("invalid remote backend URL")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
+        "remote backend URL must use HTTP(S) and include a host"
+    );
+    anyhow::ensure!(
+        url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
+        "remote backend URL must use the root path without query or fragment"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "remote backend URL must not contain userinfo"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// 远程后端与 Web 访问令牌共用的长度约束；Rust 字符串 len 即为 UTF-8 字节数。
+pub fn validate_remote_backend_token(token: &str) -> Result<()> {
+    anyhow::ensure!(
+        token.len() >= 32,
+        "remote backend token must contain at least 32 bytes"
+    );
+    anyhow::ensure!(
+        token.len() <= 4096,
+        "remote backend token is unreasonably large"
+    );
+    Ok(())
+}
+
 const TEMPLATE: &str = r#"# PR Desk 桌面端配置（也可在应用内 ⚙ 设置页修改，保存后即时生效）
+# GUI 后端模式：local（本地完整功能）/ remote（连接远程 GUI 后端）
+backend_mode = "local"
+# 远程 GUI 后端 HTTP(S) 根地址与访问令牌（仅 remote 模式使用；令牌长度 32-4096 字节）
+remote_backend_url = ""
+remote_backend_token = ""
 # AstrBot 服务器地址（插件 web API 挂载于 /api/v1/plugins/extensions/astrbot_plugin_github_pr_review）
 server_url = "http://127.0.0.1:6185"
 # 插件配置里的 sync_token（留空 = 同步关闭，仅本地浏览 GitHub 数据）
@@ -114,6 +176,11 @@ pub fn is_reserved_profile_name(name: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// GUI 后端："local" = 本地完整功能；"remote" = 仅连接远程 GUI 后端
+    pub backend_mode: String,
+    /// 远程 GUI 后端根地址与访问令牌；连接层负责校验，空值不在加载时触发回退
+    pub remote_backend_url: String,
+    pub remote_backend_token: String,
     pub server_url: String,
     pub sync_token: String,
     /// AstrBot 面板 API Key（新版 AstrBot 对 /api 路由强制鉴权；空 = 不发送）
@@ -174,6 +241,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            backend_mode: "local".into(),
+            remote_backend_url: String::new(),
+            remote_backend_token: String::new(),
             server_url: "http://127.0.0.1:6185".into(),
             sync_token: String::new(),
             astrbot_api_key: String::new(),
@@ -425,7 +495,20 @@ impl Config {
                 parse_profile_line(rest, &mut cfg.profiles);
                 continue;
             }
-            if let Some(v) = parse_value(line, "server_url") {
+            if let Some(v) = parse_value(line, "backend_mode") {
+                let v = unquote(v);
+                cfg.backend_mode = match v.as_str() {
+                    "local" | "remote" => v,
+                    _ => {
+                        tracing::warn!("忽略非法 backend_mode 配置值，回退 local");
+                        "local".into()
+                    }
+                };
+            } else if let Some(v) = parse_value(line, "remote_backend_url") {
+                cfg.remote_backend_url = unquote(v);
+            } else if let Some(v) = parse_value(line, "remote_backend_token") {
+                cfg.remote_backend_token = unquote(v);
+            } else if let Some(v) = parse_value(line, "server_url") {
                 cfg.server_url = unquote(v);
             } else if let Some(v) = parse_value(line, "sync_token") {
                 cfg.sync_token = unquote(v);
@@ -576,6 +659,9 @@ impl Config {
                 .join(", ")
         );
         let kv: Vec<(&str, String)> = vec![
+            ("backend_mode", quote(&self.backend_mode)),
+            ("remote_backend_url", quote(&self.remote_backend_url)),
+            ("remote_backend_token", quote(&self.remote_backend_token)),
             ("server_url", quote(&self.server_url)),
             ("sync_token", quote(&self.sync_token)),
             ("astrbot_api_key", quote(&self.astrbot_api_key)),
@@ -714,8 +800,14 @@ mod tests {
         assert_eq!(cfg.poll_interval_min, 5);
         assert!(cfg.repos.is_empty()); // 生成模板的路径返回默认值（模板未解析）
         assert!(!cfg.auto_review_on_insert);
+        assert_eq!(cfg.backend_mode, "local");
+        assert!(cfg.remote_backend_url.is_empty());
+        assert!(cfg.remote_backend_token.is_empty());
         // 再次加载：解析模板内容
         let cfg2 = Config::load(&path).unwrap();
+        assert_eq!(cfg2.backend_mode, "local");
+        assert!(cfg2.remote_backend_url.is_empty());
+        assert!(cfg2.remote_backend_token.is_empty());
         assert_eq!(cfg2.repos, vec!["owner/repo".to_string()]);
         assert_eq!(cfg2.server_url, "http://127.0.0.1:6185");
         assert_eq!(cfg2.llm_base_url, "https://api.openai.com/v1");
@@ -730,6 +822,125 @@ mod tests {
         assert_eq!(cfg2.web_port, 8787);
         assert!(cfg2.web_token.is_empty());
         assert!(!cfg2.web_kimi_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_backend_url_accepts_only_http_root_urls() {
+        for (input, want) in [
+            (
+                "https://backend.example.test",
+                "https://backend.example.test",
+            ),
+            (
+                " https://backend.example.test/ ",
+                "https://backend.example.test",
+            ),
+            (
+                "HTTP://BACKEND.EXAMPLE.TEST/",
+                "http://backend.example.test",
+            ),
+            (
+                "http://backend.example.test:8080/",
+                "http://backend.example.test:8080",
+            ),
+            ("http://192.0.2.20/", "http://192.0.2.20"),
+            (
+                "https://[2001:db8::20]:8443/",
+                "https://[2001:db8::20]:8443",
+            ),
+        ] {
+            assert_eq!(normalize_remote_backend_url(input).unwrap(), want);
+        }
+
+        for input in [
+            "",
+            "backend.example.test",
+            "http:backend.example.test",
+            "ftp://backend.example.test/",
+            "file:///tmp/backend",
+            "https:///missing-host",
+            "https://user@backend.example.test/",
+            "https://user:password@backend.example.test/",
+            "https://@backend.example.test/",
+            "https://backend.example.test/api",
+            "https://backend.example.test//",
+            "https://backend.example.test/./",
+            "https://backend.example.test/%2e",
+            "https://backend.example.test\\api",
+            "https://backend.example.test/?query=value",
+            "https://backend.example.test/?",
+            "https://backend.example.test/#fragment",
+            "https://backend.example.test/#",
+            "https://backend.example.test:/",
+            "https://backend.example.test:invalid/",
+            "https://[2001:db8::20/",
+        ] {
+            assert!(
+                normalize_remote_backend_url(input).is_err(),
+                "should reject {input:?}"
+            );
+        }
+
+        let error = normalize_remote_backend_url(
+            "https://placeholder-user:placeholder-password@backend.example.test/",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("placeholder-user"));
+        assert!(!error.contains("placeholder-password"));
+    }
+
+    #[test]
+    fn remote_backend_token_validates_utf8_byte_boundaries() {
+        for len in [32, 33, 4095, 4096] {
+            assert!(validate_remote_backend_token(&"t".repeat(len)).is_ok());
+        }
+        for len in [0, 1, 31, 4097, 8192] {
+            assert!(validate_remote_backend_token(&"t".repeat(len)).is_err());
+        }
+        assert!(validate_remote_backend_token(&"界".repeat(10)).is_err());
+        assert!(validate_remote_backend_token(&"界".repeat(11)).is_ok());
+    }
+
+    #[test]
+    fn backend_mode_falls_back_only_for_invalid_values() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-cfg-backend-mode-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (value, want) in [
+            ("\"local\"", "local"),
+            ("\"remote\"", "remote"),
+            ("\"LOCAL\"", "local"),
+            ("\"invalid\"", "local"),
+            ("\"\"", "local"),
+            ("remote", "remote"),
+        ] {
+            std::fs::write(&path, format!("backend_mode = {value}\n")).unwrap();
+            assert_eq!(Config::load(&path).unwrap().backend_mode, want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_remote_without_connection_settings_does_not_fall_back() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-cfg-remote-missing-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "backend_mode = \"remote\"\n").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.backend_mode, "remote");
+        assert!(cfg.remote_backend_url.is_empty());
+        assert!(cfg.remote_backend_token.is_empty());
+        assert_eq!(cfg.active_profile, "local");
+
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.backend_mode, "remote");
+        assert!(loaded.remote_backend_url.is_empty());
+        assert!(loaded.remote_backend_token.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -872,6 +1083,9 @@ mod tests {
         let _ = Config::load(&path).unwrap(); // 生成模板
 
         let cfg = Config {
+            backend_mode: "remote".into(),
+            remote_backend_url: "https://[2001:db8::10]:8443/".into(),
+            remote_backend_token: "0123456789abcdef0123456789abcdef".into(),
             server_url: "http://nas:6185".into(),
             sync_token: "tok-1".into(),
             astrbot_api_key: "ak-1".into(),
@@ -910,6 +1124,12 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# 轮询/自动同步间隔（分钟）"), "注释应保留");
         let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.backend_mode, "remote");
+        assert_eq!(loaded.remote_backend_url, "https://[2001:db8::10]:8443/");
+        assert_eq!(
+            loaded.remote_backend_token,
+            "0123456789abcdef0123456789abcdef"
+        );
         assert_eq!(loaded.server_url, "http://nas:6185");
         assert_eq!(loaded.sync_token, "tok-1");
         assert_eq!(loaded.astrbot_api_key, "ak-1");
