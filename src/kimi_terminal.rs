@@ -16,6 +16,7 @@ pub struct PrContext {
     pub body: String,
     pub diff: String,
     pub agent_session_id: Option<String>,
+    pub git_ready: bool,
 }
 
 impl PrContext {
@@ -34,6 +35,7 @@ impl PrContext {
             body: meta["body"].as_str().unwrap_or("").to_string(),
             diff,
             agent_session_id: None,
+            git_ready: true,
         }
     }
 
@@ -43,6 +45,14 @@ impl PrContext {
         } else {
             &self.base_repo
         }
+    }
+
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.repo == other.repo
+            && self.number == other.number
+            && self.canonical_base_repo() == other.canonical_base_repo()
+            && self.base_sha == other.base_sha
+            && self.head_sha == other.head_sha
     }
 }
 
@@ -90,7 +100,7 @@ fn workspace_root_identity(root: &Path) -> PathBuf {
     std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
-pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> {
+fn context_repository(context: &PrContext, root: &Path) -> Result<PathBuf> {
     let path = pr_desk_rs::ocr::context_dir_for(
         &context.repo,
         context.number,
@@ -99,10 +109,18 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
         root,
     );
     let repository = path.join("repository");
-    let base_repo = context.canonical_base_repo();
-    let mirror = pr_desk_rs::ocr::repository_mirror_path(root, base_repo);
-    pr_desk_rs::ocr::validate_repository_gitdir(&repository, &mirror)
-        .context("PR 问答快照尚未发布或 Git 指针不匹配")?;
+    if std::fs::symlink_metadata(&repository).is_ok() {
+        let metadata = std::fs::symlink_metadata(&repository)?;
+        anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "轻量 Git repository 路径不是普通目录"
+        );
+    }
+    std::fs::create_dir_all(&repository)?;
+    Ok(repository)
+}
+
+fn write_context_files(context: &PrContext, repository: &Path, pending: bool) -> Result<()> {
     pr_desk_rs::ocr::write_context_file_atomic(
         &repository.join("pr-body.md"),
         context.body.as_bytes(),
@@ -112,6 +130,7 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
         context.diff.as_bytes(),
     )?;
     let remote = format!("pr-desk-pr-{}", context.number);
+    let base_repo = context.canonical_base_repo();
     pr_desk_rs::ocr::write_context_file_atomic(
         &repository.join("pr.json"),
         &serde_json::to_vec_pretty(&serde_json::json!({
@@ -126,12 +145,18 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
             "agent_session_id": context.agent_session_id,
         }))?,
     )?;
+    let pending_instructions = if pending {
+        "Git objects are still being prepared. Until `.git` exists, read `pr-body.md` and `pr.diff` only; do not run Git commands or claim that the repository is unavailable.\n\n"
+    } else {
+        ""
+    };
     pr_desk_rs::ocr::write_context_file_atomic(
         &repository.join("AGENTS.md"),
         format!(
             "# Read-only PR context\n\n\
              This directory has no source checkout. Do not edit files, checkout branches, commit, pull, or merge.\n\
              Read `base_sha` and `head_sha` from `pr.json`; the PR body and diff are in `pr-body.md` and `pr.diff`.\n\n\
+             {pending_instructions}\
              - Read a file: `git show <sha>:path`\n\
              - Search a revision: `git grep <pattern> <sha>`\n\
              - Compare the PR: `git diff <base_sha> <head_sha>`\n\
@@ -142,6 +167,21 @@ pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> 
         )
         .as_bytes(),
     )?;
+    Ok(())
+}
+
+pub fn prepare_pending_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> {
+    let repository = context_repository(context, root)?;
+    write_context_files(context, &repository, true)?;
+    Ok(repository)
+}
+
+pub fn prepare_context_dir(context: &PrContext, root: &Path) -> Result<PathBuf> {
+    let repository = context_repository(context, root)?;
+    let mirror = pr_desk_rs::ocr::repository_mirror_path(root, context.canonical_base_repo());
+    pr_desk_rs::ocr::validate_repository_gitdir(&repository, &mirror)
+        .context("PR 问答快照尚未发布或 Git 指针不匹配")?;
+    write_context_files(context, &repository, false)?;
     Ok(repository)
 }
 
@@ -188,10 +228,15 @@ pub(crate) fn kimi_pty_config(
     let shell = pr_desk_rs::ocr::resolve_kimi_cli_path(&cfg.kimi_cli_path)
         .to_string_lossy()
         .into_owned();
+    let cwd = if context.git_ready {
+        prepare_context_dir(context, workspace_root)?
+    } else {
+        prepare_pending_context_dir(context, workspace_root)?
+    };
     Ok(PtyConfig {
         shell: Some(shell),
         args: kimi_launch_args_for_context(context, fresh),
-        cwd: Some(prepare_context_dir(context, workspace_root)?),
+        cwd: Some(cwd),
         env: pr_desk_rs::ocr::git_network_env(cfg),
         initial_size,
     })
@@ -302,6 +347,29 @@ mod tests {
         assert_eq!(kimi_launch_args_for_context(&context, true), vec!["--yolo"]);
     }
 
+    #[test]
+    fn snapshot_identity_includes_repository_and_both_commits() {
+        let context = PrContext {
+            repo: "owner/repo".into(),
+            number: 42,
+            base_sha: "base-1".into(),
+            head_sha: "head-1".into(),
+            ..Default::default()
+        };
+        let mut other = context.clone();
+        other.agent_session_id = Some("another-session".into());
+        other.body = "edited body".into();
+        assert!(context.same_snapshot(&other));
+        other.head_sha = "head-2".into();
+        assert!(!context.same_snapshot(&other));
+        other = context.clone();
+        other.base_sha = "base-2".into();
+        assert!(!context.same_snapshot(&other));
+        other = context.clone();
+        other.base_repo = "canonical/base".into();
+        assert!(!context.same_snapshot(&other));
+    }
+
     fn prepare_published_context(context: &PrContext, root: &Path) -> Result<PathBuf> {
         let path = pr_desk_rs::ocr::context_dir_for(
             &context.repo,
@@ -386,6 +454,68 @@ mod tests {
         );
         context.head_sha = "head-2".into();
         assert_ne!(prepare_published_context(&context, &root).unwrap(), other);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_context_uses_the_same_directory_and_publishes_git_in_place() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pr-desk-pending-context-test-{}-{unique}",
+            std::process::id()
+        ));
+        let mut context = PrContext {
+            repo: "owner/repo".into(),
+            number: 42,
+            base_repo: "canonical/base".into(),
+            base_sha: "base-1".into(),
+            head_sha: "head-1".into(),
+            title: "Pending PR".into(),
+            body: "PR body".into(),
+            diff: "diff --git a/src/lib.rs b/src/lib.rs".into(),
+            agent_session_id: Some("session-42".into()),
+            git_ready: false,
+        };
+        let pending = prepare_pending_context_dir(&context, &root).unwrap();
+        assert!(!pending.join(".git").exists());
+        assert_eq!(
+            std::fs::read_to_string(pending.join("pr-body.md")).unwrap(),
+            "PR body"
+        );
+        assert!(pending.join("pr.diff").is_file());
+        assert!(pending.join("pr.json").is_file());
+        assert!(
+            std::fs::read_to_string(pending.join("AGENTS.md"))
+                .unwrap()
+                .contains("Git objects are still being prepared")
+        );
+
+        let cfg = Config::default();
+        let pending_config =
+            kimi_pty_config(&cfg, &context, &root, false, TerminalSize::new(100, 32)).unwrap();
+        assert_eq!(pending_config.cwd.as_deref(), Some(pending.as_path()));
+        assert_eq!(
+            pending_config.args,
+            vec!["--yolo", "--session", "session-42"]
+        );
+
+        let mirror = pr_desk_rs::ocr::repository_mirror_path(&root, &context.base_repo);
+        pr_desk_rs::ocr::write_repository_gitdir(&pending, &mirror).unwrap();
+        context.git_ready = true;
+        let published = prepare_context_dir(&context, &root).unwrap();
+        assert_eq!(published, pending);
+        assert!(published.join(".git").is_file());
+        assert!(
+            !std::fs::read_to_string(published.join("AGENTS.md"))
+                .unwrap()
+                .contains("Git objects are still being prepared")
+        );
+        let published_config =
+            kimi_pty_config(&cfg, &context, &root, false, TerminalSize::new(100, 32)).unwrap();
+        assert_eq!(published_config, pending_config);
         let _ = std::fs::remove_dir_all(root);
     }
 
