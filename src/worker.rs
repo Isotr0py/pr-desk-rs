@@ -1338,7 +1338,7 @@ async fn execute_agent_run(
         .map(str::to_string)
         .or_else(|| run["session_id"].as_str().map(str::to_string));
     let request = pr_desk_rs::agent_review::AgentRunRequest {
-        cli_path: std::path::PathBuf::from(&cfg.kimi_cli_path),
+        cli_path: pr_desk_rs::ocr::resolve_kimi_cli_path(&cfg.kimi_cli_path),
         cwd: workspace_path,
         prompt,
         session_id,
@@ -1388,7 +1388,7 @@ fn spawn_agent_run(
                     let _ = db.cancel_agent_run(run_id);
                 }
                 Err(error) => {
-                    let _ = db.fail_agent_run(run_id, &error.to_string());
+                    let _ = db.fail_agent_run(run_id, &format!("{error:#}"));
                 }
             }
         }

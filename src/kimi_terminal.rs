@@ -185,8 +185,7 @@ pub(crate) fn kimi_pty_config(
     fresh: bool,
     initial_size: TerminalSize,
 ) -> Result<PtyConfig> {
-    let launch_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let shell = pr_desk_rs::ocr::resolve_cli_path_in(&cfg.kimi_cli_path, &launch_cwd)
+    let shell = pr_desk_rs::ocr::resolve_kimi_cli_path(&cfg.kimi_cli_path)
         .to_string_lossy()
         .into_owned();
     Ok(PtyConfig {

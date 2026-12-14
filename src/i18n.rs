@@ -198,7 +198,7 @@ const ZH: &[(&str, &str)] = &[
         "settings_auto_agent_rereview_hint",
         "仅跟踪已建立深审的 PR；安静轮询不调用模型，触发时消耗 Kimi 额度",
     ),
-    ("settings_kimi_cli_path", "Kimi CLI 路径（内嵌会话使用）"),
+    ("settings_kimi_cli_path", "Kimi CLI 路径（深审 / 内嵌会话）"),
     (
         "settings_kimi_cli_hint",
         "需要已安装并登录 Kimi CLI；会话在完整 PR Git 工作树中运行，支持插件、斜杠命令和会话恢复",
@@ -831,7 +831,7 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "settings_kimi_cli_path",
-        "Kimi CLI path (embedded sessions)",
+        "Kimi CLI path (deep reviews / embedded sessions)",
     ),
     (
         "settings_kimi_cli_hint",

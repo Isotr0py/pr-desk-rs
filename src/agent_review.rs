@@ -734,9 +734,12 @@ pub async fn run_kimi(
     }
 
     progress("正在启动 Kimi agent".into());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("启动 Kimi CLI 失败: {}", request.cli_path.display()))?;
+    let mut child = command.spawn().map_err(|error| {
+        anyhow::Error::new(error).context(format!(
+            "启动 Kimi CLI 失败: {}",
+            request.cli_path.display()
+        ))
+    })?;
     let stdout = child.stdout.take().context("无法读取 Kimi stdout")?;
     let stderr = child.stderr.take().context("无法读取 Kimi stderr")?;
     let mut stdout_lines = BufReader::new(stdout).lines();
@@ -1051,6 +1054,36 @@ mod tests {
         assert_eq!(result.text.as_deref(), Some("{\"schema_version\":1}"));
         assert!(parse_stream_event("not-json").is_err());
         assert!(parse_stream_event("  ").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_kimi_cli_error_preserves_spawn_cause() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pr-desk-missing-kimi-{unique}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let cli_path = root.join("missing-kimi");
+        let error = run_kimi(
+            AgentRunRequest {
+                cli_path: cli_path.clone(),
+                cwd: root.clone(),
+                prompt: "review".into(),
+                session_id: None,
+                allow_edit: false,
+                timeout: Duration::from_secs(1),
+            },
+            &snapshot(),
+            None,
+            &mut |_| {},
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(&cli_path.display().to_string()));
+        assert!(error.chain().count() > 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

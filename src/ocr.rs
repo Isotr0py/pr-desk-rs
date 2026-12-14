@@ -473,6 +473,77 @@ pub fn resolve_cli_path_in(cli_path: &str, cwd: &Path) -> PathBuf {
     std::path::absolute(&absolute).unwrap_or(absolute)
 }
 
+const KIMI_BIN_NAMES: [&str; 2] = ["kimi.exe", "kimi"];
+
+fn existing_kimi_cli(dir: &Path) -> Option<PathBuf> {
+    KIMI_BIN_NAMES.into_iter().find_map(|name| {
+        let candidate = dir.join(name);
+        candidate
+            .is_file()
+            .then(|| std::path::absolute(&candidate).unwrap_or(candidate))
+    })
+}
+
+fn resolve_kimi_cli_path_in(
+    cli_path: &str,
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    let configured = cli_path.trim();
+    let command = if configured.is_empty() {
+        "kimi"
+    } else {
+        configured
+    };
+    if command != "kimi" {
+        return resolve_cli_path_in(command, cwd);
+    }
+    for dir in [exe_dir.map(|dir| dir.join("bin")), Some(cwd.join("bin"))]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(candidate) = existing_kimi_cli(&dir) {
+            return candidate;
+        }
+    }
+    if let Some(path_env) = path_env {
+        for dir in std::env::split_paths(path_env) {
+            if let Some(candidate) = existing_kimi_cli(&dir) {
+                return candidate;
+            }
+        }
+    }
+    if let Some(candidate) = home_dir
+        .map(|dir| dir.join(".kimi-code").join("bin"))
+        .and_then(|dir| existing_kimi_cli(&dir))
+    {
+        return candidate;
+    }
+    PathBuf::from(command)
+}
+
+/// 默认 Kimi CLI 依次查找随包 bin、开发布局 bin、PATH 和官方用户安装目录。
+pub fn resolve_kimi_cli_path(cli_path: &str) -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home_dir = std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
+        .map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    resolve_kimi_cli_path_in(
+        cli_path,
+        exe_dir.as_deref(),
+        &cwd,
+        home_dir.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
 /// 解析 ocr CLI 路径：显式配置 > 随包 bin/（exe 旁）> 开发布局 bin/（cwd 下）> PATH。
 pub fn resolve_ocr_path(cfg: &Config) -> PathBuf {
     let exe_dir = std::env::current_exe()
@@ -1789,6 +1860,65 @@ mod tests {
         let resolved = resolve_ocr_path_in("bin/ocr.exe", None, &fx.cwd);
         assert!(resolved.is_absolute());
         assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn default_kimi_cli_uses_path_then_official_user_install() {
+        let fx = ResolveFixture::new("kimi-path");
+        let path_dir = fx.root.join("path");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let path_cli = path_dir.join("kimi.exe");
+        std::fs::write(&path_cli, b"bin").unwrap();
+        let home = fx.root.join("home");
+        let home_cli = fx.touch(&home.join(".kimi-code"), "kimi.exe");
+        let path_env = std::env::join_paths([&path_dir]).unwrap();
+        assert_eq!(
+            resolve_kimi_cli_path_in(
+                "kimi",
+                Some(&fx.exe_dir),
+                &fx.cwd,
+                Some(&home),
+                Some(path_env.as_os_str()),
+            ),
+            path_cli
+        );
+        assert_eq!(
+            resolve_kimi_cli_path_in(
+                "kimi",
+                Some(&fx.exe_dir),
+                &fx.cwd,
+                Some(&home),
+                Some(std::ffi::OsStr::new("")),
+            ),
+            home_cli
+        );
+        assert_eq!(
+            resolve_kimi_cli_path_in(
+                "",
+                Some(&fx.exe_dir),
+                &fx.cwd,
+                None,
+                Some(std::ffi::OsStr::new("")),
+            ),
+            PathBuf::from("kimi")
+        );
+    }
+
+    #[test]
+    fn default_kimi_cli_prefers_sidecar_and_preserves_explicit_paths() {
+        let fx = ResolveFixture::new("kimi-sidecar");
+        let sidecar = fx.touch(&fx.exe_dir, "kimi.exe");
+        assert_eq!(
+            resolve_kimi_cli_path_in("kimi", Some(&fx.exe_dir), &fx.cwd, None, None),
+            sidecar
+        );
+        let explicit =
+            resolve_kimi_cli_path_in("tools/kimi.exe", Some(&fx.exe_dir), &fx.cwd, None, None);
+        assert!(explicit.is_absolute());
+        assert_eq!(
+            explicit,
+            std::path::absolute(fx.cwd.join("tools/kimi.exe")).unwrap()
+        );
     }
 
     #[test]

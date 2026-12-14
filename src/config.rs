@@ -68,7 +68,7 @@ auto_review_on_insert = false
 auto_agent_rereview = false
 # 后台 Kimi 深审并发数（1-4，独立于普通预评审）
 agent_review_concurrency = 2
-# Kimi CLI 路径（内嵌会话使用；需要已安装并登录 Kimi CLI）
+# Kimi CLI 路径（深审和内嵌会话共用；默认自动查找随包 bin、PATH 和 ~/.kimi-code/bin）
 kimi_cli_path = "kimi"
 # Kimi CLI 工作区根目录（空 = data/kimi-workspaces；相对路径也锚定 data 目录）
 kimi_workspace_root = ""
