@@ -244,13 +244,26 @@ impl UpdateClient {
         )
     }
 
-    /// 下载到调用方指定的临时文件；大小或 SHA256 不符及 I/O 失败时删除残留文件。
+    /// 下载到调用方指定的临时文件；失败时删除残留文件。若 Release 已切换，重新检查并重试一次。
     pub async fn download(
         &self,
         update: &AvailableUpdate,
         destination: impl AsRef<Path>,
     ) -> Result<()> {
         let destination = destination.as_ref().to_path_buf();
+        let error = match self.download_once(update, &destination).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        match self.check_manual().await {
+            Ok(UpdateStatus::Available(refreshed)) if refreshed != *update => {
+                self.download_once(&refreshed, &destination).await
+            }
+            _ => Err(error),
+        }
+    }
+
+    async fn download_once(&self, update: &AvailableUpdate, destination: &Path) -> Result<()> {
         let response = self
             .client
             .get(&update.download_url)
@@ -259,7 +272,7 @@ impl UpdateClient {
             .context("下载更新资产失败")?;
         let mut response = ensure_success(response, "更新资产").await?;
         let result = async {
-            let mut file = tokio::fs::File::create(&destination)
+            let mut file = tokio::fs::File::create(destination)
                 .await
                 .with_context(|| format!("创建更新临时文件失败: {}", destination.display()))?;
             let mut hasher = Sha256::new();
@@ -294,7 +307,7 @@ impl UpdateClient {
         }
         .await;
         if result.is_err() {
-            let _ = tokio::fs::remove_file(&destination).await;
+            let _ = tokio::fs::remove_file(destination).await;
         }
         result
     }
@@ -833,6 +846,61 @@ mod tests {
         assert_eq!(tokio::fs::read(&destination).await.unwrap(), PAYLOAD);
         server.join().unwrap();
         tokio::fs::remove_file(destination).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_refreshes_stale_release_and_retries_once() {
+        let platform = Platform::current().unwrap();
+        let asset_file = manifest_value("nightly")["assets"][platform.manifest_key()]["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut refreshed_manifest = manifest_value("nightly");
+        refreshed_manifest["assets"][platform.manifest_key()]["size"] =
+            (PAYLOAD.len() as u64).into();
+        refreshed_manifest["assets"][platform.manifest_key()]["sha256"] = payload_sha256().into();
+        for (label, status, stale_body) in [
+            ("deleted", 404, &b"gone"[..]),
+            (
+                "oversized",
+                200,
+                &b"larger than the verified update payload"[..],
+            ),
+        ] {
+            let (base, server) = serve_with(|base| {
+                vec![
+                    MockResponse {
+                        path: "/stale.zip".into(),
+                        status,
+                        content_type: "application/octet-stream",
+                        body: stale_body.to_vec(),
+                    },
+                    MockResponse::json("/repos/o/r/releases/tags/nightly", release_value(base)),
+                    MockResponse::bytes(
+                        "/manifest",
+                        &serde_json::to_vec(&refreshed_manifest).unwrap(),
+                    ),
+                    MockResponse::bytes(&format!("/{asset_file}"), PAYLOAD),
+                ]
+            });
+            let client =
+                UpdateClient::with_api(build(None, Channel::Nightly), "", None, &base).unwrap();
+            let destination = temp_file(label);
+            client
+                .download(
+                    &available(
+                        PAYLOAD.len() as u64,
+                        payload_sha256(),
+                        format!("{base}/stale.zip"),
+                    ),
+                    &destination,
+                )
+                .await
+                .unwrap();
+            assert_eq!(tokio::fs::read(&destination).await.unwrap(), PAYLOAD);
+            assert_eq!(server.join().unwrap().len(), 4);
+            tokio::fs::remove_file(destination).await.unwrap();
+        }
     }
 
     #[tokio::test]

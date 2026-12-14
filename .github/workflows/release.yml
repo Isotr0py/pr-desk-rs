@@ -34,6 +34,9 @@ jobs:
       - name: Test frontend
         run: npm --prefix webui test
 
+      - name: Test release scripts
+        run: python -m unittest discover -s scripts -p "test_*.py"
+
       - name: Build frontend
         run: npm --prefix webui run build
 
@@ -205,6 +208,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -215,6 +220,7 @@ jobs:
       - name: Generate update manifest
         env:
           BUILD_SHA: ${{ github.sha }}
+          BUILD_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           BUILD_CHANNEL: ${{ github.ref == 'refs/heads/main' && 'nightly' || 'stable' }}
         run: |
           python - <<'PY'
@@ -224,13 +230,15 @@ jobs:
           from pathlib import Path
 
           packages = {
-              "windows-x86_64": "pr-desk-rs-windows-x86_64.zip",
-              "linux-x86_64": "pr-desk-rs-linux-x86_64.tar.gz",
-              "macos-arm64": "pr-desk-rs-macos-arm64.tar.gz",
+              "windows-x86_64": ("pr-desk-rs-windows-x86_64.zip", "zip"),
+              "linux-x86_64": ("pr-desk-rs-linux-x86_64.tar.gz", "tar.gz"),
+              "macos-arm64": ("pr-desk-rs-macos-arm64.tar.gz", "tar.gz"),
           }
           assets = {}
-          for platform, filename in packages.items():
+          for platform, (source_name, extension) in packages.items():
+              filename = f"pr-desk-rs-{platform}-{os.environ['BUILD_ID']}.{extension}"
               path = Path("dist") / filename
+              (Path("dist") / source_name).rename(path)
               digest = hashlib.sha256()
               with path.open("rb") as package:
                   for chunk in iter(lambda: package.read(1024 * 1024), b""):
@@ -252,6 +260,20 @@ jobs:
           )
           PY
 
+      - name: Clean orphaned nightly packages before upload
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if gh release download nightly --pattern update-manifest.json \
+            --output dist/previous-update-manifest.json; then
+            python scripts/cleanup_nightly_assets.py \
+              dist/update-manifest.json dist/previous-update-manifest.json
+          else
+            echo "::warning::Previous manifest unavailable; skipping pre-upload cleanup"
+          fi
+
       - name: Move nightly tag to current commit
         if: github.ref == 'refs/heads/main'
         env:
@@ -267,16 +289,18 @@ jobs:
               -f ref="refs/tags/nightly" -f sha="$SHA" --silent
           fi
 
-      - name: Create GitHub Release
+      - name: Upload immutable release packages
         uses: softprops/action-gh-release@v2
+        env:
+          BUILD_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
         with:
           tag_name: ${{ github.ref == 'refs/heads/main' && 'nightly' || github.ref_name }}
           target_commitish: ${{ github.sha }}
           prerelease: ${{ github.ref == 'refs/heads/main' }}
           overwrite_files: true
           files: |
-            dist/pr-desk-rs-*.zip
-            dist/pr-desk-rs-*.tar.gz
+            dist/pr-desk-rs-*-${{ env.BUILD_ID }}.zip
+            dist/pr-desk-rs-*-${{ env.BUILD_ID }}.tar.gz
           generate_release_notes: true
 
       - name: Upload update manifest
@@ -288,3 +312,10 @@ jobs:
           overwrite_files: true
           files: dist/update-manifest.json
           generate_release_notes: false
+
+      - name: Keep only current nightly packages
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: python scripts/cleanup_nightly_assets.py dist/update-manifest.json
