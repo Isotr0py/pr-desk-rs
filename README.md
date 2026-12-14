@@ -8,8 +8,8 @@ embedded Kimi CLI.
 ![Embedded Kimi CLI session](docs/screenshot-kimi.png)
 
 > [!NOTE]
-> This is a personal app built around my own review workflow. The source is
-> shared for reference; some defaults and tooling reflect that workflow.
+> PR Desk provides a focused GitHub PR review workflow. The source is shared
+> for reference; its defaults and tooling support that workflow.
 
 ## What it does
 
@@ -76,6 +76,113 @@ The desktop UI uses eframe's glow renderer; wgpu/naga is intentionally not
 compiled. The independent React client lives in `webui/`; the Rust server only
 provides its JSON/WebSocket API and serves the production bundle.
 
+## Native egui local and remote backends
+
+The native desktop has two backends under **Settings > Backend**:
+
+- **Local** is the default and provides the full local workflow. It opens the
+  active profile's SQLite database under `data/`, starts the background worker,
+  manages local settings and database export/import, and can start local Kimi
+  terminals and the embedded Web UI.
+- **Remote** connects the same native UI to a PR Desk remote server through its
+  authenticated HTTP/WebSocket API. The server owns the databases, profiles,
+  GitHub synchronization and review jobs. The client does not open a local
+  database, start a local background worker or create a local Kimi PTY in this
+  mode. Language, theme and other visual preferences remain on the client.
+
+A remote server can be either the embedded server started by a local desktop
+under **Settings > Web UI**, or a standalone `serve` process on a headless host.
+Both native remote clients and the React Web UI use the same access token for a
+given server.
+
+### Start a remote server
+
+Build the Web UI bundle first, even if you only intend to use native remote
+clients. Release archives already contain the equivalent `webui/` directory
+beside the executable.
+
+```sh
+npm --prefix webui ci
+npm --prefix webui run build
+```
+
+On the remote server or headless host:
+
+1. Install and sign in to Tailscale, and join each client to the same tailnet.
+   Prepare `config.toml` with `backend_mode = "local"`; `serve` owns a local
+   database and deliberately refuses to chain to another remote backend.
+2. Generate a random access token and save it in a password manager. Set exactly
+   one of `PR_DESK_WEB_TOKEN` or `PR_DESK_WEB_TOKEN_FILE` before starting
+   `serve`. Tokens must be 32-4096 bytes; the file form avoids putting the token
+   directly in service configuration.
+3. Start the server on its Tailscale address:
+
+   ```sh
+   openssl rand -hex 32
+   export PR_DESK_WEB_TOKEN='<generated-token>'
+   export TAILSCALE_IP="$(tailscale ip -4 | head -n 1)"
+   cargo run --release -- serve \
+     --config /path/to/config.toml \
+     --bind "$TAILSCALE_IP" --port 8787
+   ```
+
+   `--config` selects both the configuration and its adjacent `data/` directory.
+   The default bind is loopback and the default port is 8787. Only loopback and
+   Tailscale bind addresses are accepted; wildcard and public addresses are
+   rejected. API requests require the token, the login cookie is HTTP-only and
+   same-site, and Tailscale encrypts the connection.
+
+To enable interactive remote Kimi sessions, append `--enable-web-kimi` to the
+`serve` command. For an embedded server, enable **Web Kimi** under **Settings >
+Web UI** instead. This flag is required for the Kimi terminal in both browser and
+native remote clients. It runs the signed-in Kimi CLI on the server with the same
+permissions as a local terminal, including `--yolo`; it is **remote command
+execution**, not a restricted chat. Keep it disabled unless needed and never
+expose it outside your tailnet.
+
+### Connect, reconnect and disconnect
+
+On the native client, open **Settings > Backend**, enter the server's HTTP(S)
+root URL, such as `http://pr-desk.example.invalid:8787`, and paste the same
+access token. Do not append `/api`, a query or a fragment. Click **Connect** (or
+**Retry connection** after editing an existing remote configuration).
+
+A connection becomes active only after authentication, the event stream and the
+initial snapshot succeed and the configuration is saved. A failed candidate
+connection leaves the current local or remote session running. A successful
+switch shuts down the previous backend and any embedded Web UI on the client,
+then loads the server's active profile and data.
+
+If an established event stream drops, the status changes to reconnecting. The
+client retries with backoff and obtains a fresh snapshot after reconnection;
+it does not silently fall back to a local database. **Disconnect and use local
+backend** prepares the previously active local profile (or `local` if that
+profile no longer exists) and saves the local configuration before closing the
+remote session. If local database opening or configuration saving fails, the
+remote session remains active. After a successful disconnect, the local worker
+starts and GitHub refresh and synchronization are requested.
+
+### Remote feature scope and server administration
+
+The native remote UI supports PR lists, details and diffs, GitHub refresh/sync,
+notifications, server-side profile operations, conventional LLM/OCR reviews, and
+Kimi agent deep reviews, findings and decisions. Review work runs on the server
+with the server's accounts and configuration. Interactive Kimi sessions also run
+there, but require the Web Kimi enable flag described above.
+
+GitHub credentials, repositories, polling, LLM/OCR settings, review concurrency,
+Kimi CLI paths/workspaces, review prompts and data-source profiles are server
+settings. Configure them in the server's local desktop settings or its
+`config.toml`; the remote client does not edit those secrets or reload the local
+worker configuration. Local model discovery and review-prompt editing are also
+unavailable in remote mode.
+
+SQLite export/import and database file management remain local operations.
+Disconnect a native client to manage its own local files. To manage the server's
+files, stop `serve` and open the same configuration with the local backend on
+that host. Run only one desktop or server process per data directory. Remote
+clients cannot export, import or replace server SQLite files through the API.
+
 ## Web UI over Tailscale
 
 Build the browser client first. Release archives already contain the equivalent
@@ -86,35 +193,37 @@ npm --prefix webui ci
 npm --prefix webui run build
 ```
 
-The easiest way to start the Web UI is in the native desktop: open **Settings >
-Web UI**, keep the default loopback address or enter your Tailscale IP, and click
-**Start**. It is stopped by default and never auto-starts. A blank access token is
-replaced with a securely generated 32-byte random token; use **Copy** and save it
-in your password manager. Bind, port, token and the Web Kimi choice are saved in
-`config.toml` when Start is clicked. The running URL is shown in the tab; Stop
-shuts it down before connection settings can be changed. This embedded server
-uses the desktop's existing data and background worker, not a second process.
+The easiest way to start the Web UI is in the native desktop using the local
+backend: open **Settings > Web UI**, keep the default loopback address or enter
+the server's Tailscale IP, and click **Start**. It is stopped by default and
+never auto-starts. A blank access token is replaced with a securely generated
+32-byte random token; use **Copy** and save it in your password manager. Bind,
+port, token and the Web Kimi choice are saved in `config.toml` when Start is
+clicked. The running URL is shown in the tab; Stop shuts it down before
+connection settings can be changed. This embedded server uses the desktop's
+existing data and background worker, not a second process.
 
-For a headless office Mac mini, install and sign in to Tailscale, then generate a
+For a headless remote server, install and sign in to Tailscale, then generate a
 random access token and save it in your password manager. The CLI remains
 available as an alternative to the desktop controls:
 
 ```sh
 openssl rand -hex 32
-export PR_DESK_WEB_TOKEN='<the-generated-token>'
+export PR_DESK_WEB_TOKEN='<generated-token>'
 export TAILSCALE_IP="$(tailscale ip -4 | head -n 1)"
 cargo run --release -- serve \
-  --config /absolute/path/to/config.toml \
+  --config /path/to/config.toml \
   --bind "$TAILSCALE_IP" --port 8787
 ```
 
-At home, join the same tailnet and open `http://<mac-mini-tailscale-ip>:8787`.
-The server accepts only loopback or Tailscale bind addresses; it deliberately
-rejects wildcard and public addresses. API requests require the token. The
-login cookie is HTTP-only and same-site, and Tailscale encrypts the connection.
+From another machine on the same tailnet, open
+`http://<remote-server-tailscale-ip>:8787`. The server accepts only loopback or
+Tailscale bind addresses; it deliberately rejects wildcard and public addresses.
+API requests require the token. The login cookie is HTTP-only and same-site, and
+Tailscale encrypts the connection.
 
 Add `--enable-web-kimi` to enable the browser terminal. This runs the signed-in
-Kimi CLI on the Mac mini with the same permissions as the native terminal,
+Kimi CLI on the remote server with the same permissions as the native terminal,
 including `--yolo`; it is **remote command execution**, not a restricted chat.
 Keep it disabled unless needed and never expose it outside your tailnet.
 
@@ -122,8 +231,9 @@ For `launchd`, use the same absolute `--config` and `serve` arguments, set the
 working directory to the checkout or unpacked release, and provide
 `PR_DESK_WEB_TOKEN_FILE` as an absolute path to a `chmod 600` token file instead
 of putting the token in the plist. Run only one desktop or server process per
-data directory. Remote secret settings, database file management and arbitrary
-shell access are not part of the Web API.
+data directory. Remote secret settings and database file management are not part
+of the Web API; apart from the explicitly enabled Kimi terminal, neither is
+arbitrary shell access.
 
 For frontend development, run the Rust server and then
 `npm --prefix webui run dev`; Vite proxies `/api`, including WebSockets.

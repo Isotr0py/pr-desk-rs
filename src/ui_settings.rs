@@ -15,9 +15,11 @@ use pr_desk_rs::i18n::{tr, trf};
 use crate::EguiApp;
 use crate::state::*;
 
-/// 打开设置：回填当前配置（LLM 字段可能在别处被改动）+ 重读自定义评审模板。
+/// 打开设置：回填当前配置与后端表单；本地模式同时重读自定义评审模板。
 pub fn open_settings(app: &mut EguiApp) {
     let cfg = app.app.lock_recover().cfg.clone();
+    app.s_backend_url = cfg.remote_backend_url.clone();
+    app.s_backend_token = cfg.remote_backend_token.clone();
     // 首启兜底：default 档未配置且无自定义档案时，编辑目标停在 local 会把
     // 服务器三字段锁死、永远填不了服务器地址 → 自动切到 default 编辑
     if app.settings_profile == "local" && !cfg.has_default_profile() && cfg.profiles.is_empty() {
@@ -55,8 +57,10 @@ pub fn open_settings(app: &mut EguiApp) {
     // 回填竞态防护：先清空 + loading——回填完成前编辑框锁定、保存不回写模板，
     // 防止用户瞬间点保存用旧文本覆盖磁盘新模板
     app.s_review_prompt.clear();
-    app.s_prompt_loading = true;
-    let _ = app.cmd_tx.send(Cmd::LoadReviewPrompt);
+    app.s_prompt_loading = cfg.backend_mode != "remote";
+    if app.s_prompt_loading {
+        let _ = app.cmd_tx.send(Cmd::LoadReviewPrompt);
+    }
     app.settings_open = true;
     app.settings_reset_geometry = true;
 }
@@ -99,6 +103,9 @@ fn save_settings(app: &mut EguiApp) -> bool {
     }
     #[allow(clippy::type_complexity)]
     let (
+        backend_mode,
+        remote_backend_url,
+        remote_backend_token,
         theme,
         language,
         mut profiles,
@@ -118,6 +125,9 @@ fn save_settings(app: &mut EguiApp) -> bool {
         // 曾把它们放在下面 Config 字面量里逐字段 lock_recover()，临时 guard
         // 活到整条 let 语句结束，同线程第二次 lock 即自死锁（一保存设置就卡死）
         (
+            a.cfg.backend_mode.clone(),
+            a.cfg.remote_backend_url.clone(),
+            a.cfg.remote_backend_token.clone(),
             a.cfg.theme.clone(),
             a.cfg.language.clone(),
             a.cfg.profiles.clone(),
@@ -162,6 +172,9 @@ fn save_settings(app: &mut EguiApp) -> bool {
         }
     }
     let new_cfg = pr_desk_rs::config::Config {
+        backend_mode,
+        remote_backend_url,
+        remote_backend_token,
         server_url,
         sync_token,
         astrbot_api_key: ak_s,
@@ -206,7 +219,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
         window_height,
         panel_width,
     };
-    if let Err(e) = new_cfg.save(&app.cfg_path) {
+    if let Err(e) = app.save_config(&new_cfg) {
         dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
         return false;
     }
@@ -231,7 +244,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
     }
     // 自定义评审模板落盘（exe 旁 review_prompt.md；清空 = 删除文件回到默认模板）。
     // 回填竞态：异步回填未完成时跳过（此时表单里是空占位，写盘会覆盖磁盘新模板）
-    if !app.s_prompt_loading {
+    if new_cfg.backend_mode != "remote" && !app.s_prompt_loading {
         let prompt_path = pr_desk_rs::exe_dir().join("review_prompt.md");
         if app.s_review_prompt.trim().is_empty() {
             let _ = std::fs::remove_file(&prompt_path);
@@ -240,9 +253,11 @@ fn save_settings(app: &mut EguiApp) -> bool {
         }
     }
     // 设置页改的是顶层键（= "default" 档）：token 从空变非空时名单要多出 default
-    app.profile_names = new_cfg.profile_names();
+    if new_cfg.backend_mode != "remote" {
+        app.profile_names = new_cfg.profile_names();
+        let _ = app.cmd_tx.send(Cmd::ReloadConfig); // 热生效，不用重启
+    }
     crate::worker::send_msg(Msg::Status(tr(&lang, "cfg_saved").into()));
-    let _ = app.cmd_tx.send(Cmd::ReloadConfig); // 热生效，不用重启
     true
 }
 
@@ -275,7 +290,7 @@ pub(crate) fn profile_add(app: &mut EguiApp) -> bool {
             sync_token: default.sync_token,
             api_key: default.api_key,
         });
-        if let Err(e) = a.cfg.save(&app.cfg_path) {
+        if let Err(e) = app.save_config(&a.cfg) {
             a.cfg.profiles.retain(|p| p.name != name);
             drop(a);
             dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
@@ -304,7 +319,7 @@ fn profile_remove(app: &mut EguiApp) {
         }
         let backup = a.cfg.profiles.clone();
         a.cfg.profiles.retain(|p| p.name != name);
-        if let Err(e) = a.cfg.save(&app.cfg_path) {
+        if let Err(e) = app.save_config(&a.cfg) {
             a.cfg.profiles = backup;
             drop(a);
             dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
@@ -339,6 +354,14 @@ fn settings_profile_focus(app: &mut EguiApp) {
 fn start_web(app: &mut EguiApp) {
     let lang = app.lang();
     app.dialog_error.clear();
+    let local_only = {
+        let a = app.app.lock_recover();
+        a.cfg.backend_mode == "remote" || a.db.is_none()
+    };
+    if local_only {
+        dialog_err(app, tr(&lang, "backend_web_remote").into());
+        return;
+    }
     let bind_text = app.s_web_bind.trim().to_string();
     let bind = match bind_text.parse::<std::net::IpAddr>() {
         Ok(bind) if crate::web::valid_bind(bind) => bind,
@@ -388,7 +411,7 @@ fn start_web(app: &mut EguiApp) {
     cfg.web_port = port;
     cfg.web_token = token.clone();
     cfg.web_kimi_enabled = app.s_web_kimi;
-    if let Err(error) = cfg.save(&app.cfg_path) {
+    if let Err(error) = app.save_config(&cfg) {
         let _ = server.stop();
         dialog_err(app, trf(&lang, "cfg_save_failed", &[&error.to_string()]));
         return;
@@ -433,13 +456,14 @@ pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
             .max_size(default_size);
     }
     window.show(ctx, |ui| {
-        // 功能分 tab：数据源 / 通用 / LLM 预评审 / Web UI
-        ui.horizontal(|ui| {
+        // 功能分 tab：数据源 / 通用 / LLM 预评审 / Web UI / 后端连接
+        ui.horizontal_wrapped(|ui| {
             for (i, t) in [
                 tr(&lang, "settings_tab_source"),
                 tr(&lang, "settings_tab_general"),
                 tr(&lang, "settings_tab_llm"),
                 tr(&lang, "settings_tab_web"),
+                tr(&lang, "settings_tab_backend"),
             ]
             .iter()
             .enumerate()
@@ -457,7 +481,8 @@ pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
                 0 => tab_source(app, ui, &lang),
                 1 => tab_general(app, ui, &lang),
                 2 => tab_llm(app, ui, &lang),
-                _ => tab_web(app, ui, &lang),
+                3 => tab_web(app, ui, &lang),
+                _ => tab_backend(app, ui, ctx, &lang),
             });
         // 弹窗内联错误行
         if !app.dialog_error.is_empty() {
@@ -512,7 +537,70 @@ fn default_import_profile_name(source: &Path) -> String {
     name
 }
 
+fn tab_backend(app: &mut EguiApp, ui: &mut egui::Ui, ctx: &egui::Context, lang: &str) {
+    ui.heading(tr(lang, "backend_title"));
+    ui.weak(tr(lang, "backend_hint"));
+    let (remote, connected) = {
+        let a = app.app.lock_recover();
+        (a.cfg.backend_mode == "remote", a.remote_connected)
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(tr(
+            lang,
+            if !remote {
+                "backend_local"
+            } else if connected {
+                "backend_connected"
+            } else {
+                "backend_reconnecting"
+            },
+        ));
+        if remote {
+            ui.label(app.app.lock_recover().cfg.remote_backend_url.clone());
+        }
+    });
+    field(ui, tr(lang, "backend_url"), |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.s_backend_url)
+                .hint_text("https://backend.example.test")
+                .desired_width(f32::INFINITY),
+        );
+    });
+    field(ui, tr(lang, "backend_token"), |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.s_backend_token)
+                .password(true)
+                .hint_text(tr(lang, "backend_token_hint"))
+                .desired_width(f32::INFINITY),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(tr(
+                lang,
+                if remote {
+                    "backend_retry"
+                } else {
+                    "backend_connect"
+                },
+            ))
+            .clicked()
+        {
+            app.connect_remote(ctx);
+        }
+        if remote && ui.button(tr(lang, "backend_disconnect")).clicked() {
+            app.disconnect_remote(ctx);
+        }
+    });
+    ui.weak(tr(lang, "backend_switch_hint"));
+    ui.weak(tr(lang, "backend_remote_boundary"));
+}
+
 fn tab_source(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
+    if app.app.lock_recover().cfg.backend_mode == "remote" {
+        ui.weak(tr(lang, "backend_source_remote"));
+        return;
+    }
     // ── 档案选择行：服务器地址 / sync_token / AstrBot Key 三字段按档案独立保存 ──
     ui.horizontal(|ui| {
         ui.label(tr(lang, "settings_profile_label"));
@@ -693,45 +781,51 @@ fn database_management(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
 }
 
 fn tab_general(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
-    let gh_label = if app.gh_token_from_env {
-        tr(lang, "settings_gh_token_env")
-    } else {
-        "GitHub token"
-    };
-    field(ui, gh_label, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.s_gh_token)
-                .password(true)
-                .hint_text(if app.gh_token_from_env {
-                    tr(lang, "settings_gh_token_placeholder_env")
-                } else {
-                    tr(lang, "settings_gh_token_placeholder")
-                })
-                .desired_width(f32::INFINITY),
-        );
-    });
-    field(ui, tr(lang, "settings_proxy"), |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.s_proxy)
-                .hint_text("http://127.0.0.1:7890")
-                .desired_width(f32::INFINITY),
-        );
-    });
-    ui.weak(tr(lang, "settings_proxy_hint"));
-    field(ui, tr(lang, "settings_repos"), |ui| {
-        ui.add(
-            egui::TextEdit::multiline(&mut app.s_repos)
-                .hint_text("owner/repo")
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        );
-    });
-    field(ui, tr(lang, "settings_poll_interval"), |ui| {
-        ui.add(
-            egui::DragValue::new(&mut app.s_poll)
-                .range(POLL_INTERVAL_MIN as i64..=POLL_INTERVAL_MAX as i64),
-        );
-    });
+    let local_backend = app.app.lock_recover().cfg.backend_mode != "remote";
+    if !local_backend {
+        ui.weak(tr(lang, "backend_general_remote"));
+    }
+    if local_backend {
+        let gh_label = if app.gh_token_from_env {
+            tr(lang, "settings_gh_token_env")
+        } else {
+            "GitHub token"
+        };
+        field(ui, gh_label, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.s_gh_token)
+                    .password(true)
+                    .hint_text(if app.gh_token_from_env {
+                        tr(lang, "settings_gh_token_placeholder_env")
+                    } else {
+                        tr(lang, "settings_gh_token_placeholder")
+                    })
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        field(ui, tr(lang, "settings_proxy"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.s_proxy)
+                    .hint_text("http://127.0.0.1:7890")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        ui.weak(tr(lang, "settings_proxy_hint"));
+        field(ui, tr(lang, "settings_repos"), |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut app.s_repos)
+                    .hint_text("owner/repo")
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        field(ui, tr(lang, "settings_poll_interval"), |ui| {
+            ui.add(
+                egui::DragValue::new(&mut app.s_poll)
+                    .range(POLL_INTERVAL_MIN as i64..=POLL_INTERVAL_MAX as i64),
+            );
+        });
+    }
     // 主题：四种风格；切换即时生效并持久化
     field(ui, tr(lang, "settings_theme"), |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -890,6 +984,10 @@ fn application_update(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
 }
 
 fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
+    if app.app.lock_recover().cfg.backend_mode == "remote" {
+        ui.weak(tr(lang, "backend_llm_remote"));
+        return;
+    }
     field(ui, tr(lang, "settings_llm_base"), |ui| {
         ui.add(
             egui::TextEdit::singleline(&mut app.s_llm_base)
@@ -1010,6 +1108,10 @@ fn tab_llm(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
 }
 
 fn tab_web(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
+    if app.app.lock_recover().cfg.backend_mode == "remote" {
+        ui.weak(tr(lang, "backend_web_remote"));
+        return;
+    }
     let running = app
         .web_server
         .as_ref()
@@ -1096,7 +1198,10 @@ fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
 
 /// 首启引导：未配置时盖住主区，引导打开设置；「稍后再说」仅本次会话不再弹。
 pub fn onboarding_window(app: &mut EguiApp, ctx: &egui::Context) {
-    let onboarding = app.app.lock_recover().cfg.is_unconfigured();
+    let onboarding = {
+        let a = app.app.lock_recover();
+        a.cfg.backend_mode != "remote" && a.cfg.is_unconfigured()
+    };
     if !onboarding || app.settings_open || app.onboarding_dismissed {
         return;
     }

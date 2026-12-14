@@ -3,8 +3,11 @@
 //! 本文件做装配：窗口/字体/主题/托盘/几何记忆/快捷键/消息落地。
 
 mod avatars;
+mod backend;
+mod kimi_remote;
 mod kimi_terminal;
 mod native_backdrop;
+mod remote;
 mod state;
 mod system_fonts;
 mod theme;
@@ -174,7 +177,7 @@ pub struct EguiApp {
     pub app: Arc<Mutex<App>>,
     pub cmd_tx: UnboundedSender<Cmd>,
     pub msg_rx: mpsc::Receiver<Msg>,
-    pub worker_handle: Option<std::thread::JoinHandle<()>>,
+    pub(crate) backend: backend::BackendSession,
     pub md_cache: egui_commonmark::CommonMarkCache,
     pub last_poll: Instant,
     pub cfg_path: PathBuf,
@@ -226,6 +229,9 @@ pub struct EguiApp {
     pub settings_reset_geometry: bool,
     pub settings_tab: usize,
     pub settings_profile: String,
+    pub s_backend_url: String,
+    pub s_backend_token: String,
+    pub local_active_profile: String,
     pub s_server: String,
     pub s_sync_token: String,
     pub s_ak: String,
@@ -389,12 +395,181 @@ impl EguiApp {
         }
     }
 
+    pub fn save_config(&self, cfg: &Config) -> anyhow::Result<()> {
+        let mut disk = cfg.clone();
+        if disk.backend_mode == "remote" {
+            disk.active_profile = self.local_active_profile.clone();
+        }
+        disk.save(&self.cfg_path)
+    }
+
+    fn backend_failure(&mut self, message: String) -> bool {
+        self.dialog_error = message.clone();
+        self.set_transient_status(message);
+        false
+    }
+
+    fn install_backend(
+        &mut self,
+        app: Arc<Mutex<App>>,
+        backend: backend::BackendSession,
+        msg_rx: mpsc::Receiver<Msg>,
+    ) {
+        self.cmd_tx = backend.cmd_tx();
+        self.app = app;
+        self.backend = backend;
+        self.msg_rx = msg_rx;
+        self.profile_names = self.app.lock_recover().cfg.profile_names();
+        self.filter_buf.clear();
+        self.panel = None;
+        self.diff_files.clear();
+        self.diff_requested = None;
+        self.review_run_started = None;
+        self.agent_confirm = None;
+        self.kimi_terminal = None;
+        self.kimi_terminal_cache.clear();
+        self.kimi_terminal_error.clear();
+        self.kimi_terminal_preparing = false;
+        self.kimi_context = None;
+        self.kimi_key = None;
+        self.inbox_sel_id = None;
+        self.inbox_sel = None;
+        self.inbox_scroll_to = None;
+        self.nd_open = false;
+        self.nd_loading = false;
+        self.clear_notification_content();
+        self.inbox_loading = false;
+        self.delete_confirm = None;
+        self.copy_picker_open = false;
+        self.database_busy = false;
+        self.import_database_source = None;
+        self.last_poll = Instant::now();
+    }
+
+    fn stop_web_for_backend_switch(&mut self) {
+        if let Some(server) = self.web_server.take()
+            && let Err(error) = server.stop()
+        {
+            tracing::warn!("停止 Web UI 以切换后端失败: {error}");
+        }
+    }
+
+    pub fn connect_remote(&mut self, ctx: &egui::Context) -> bool {
+        let url = match pr_desk_rs::config::normalize_remote_backend_url(&self.s_backend_url) {
+            Ok(url) => url,
+            Err(error) => return self.backend_failure(error.to_string()),
+        };
+        let token = self.s_backend_token.trim().to_string();
+        if let Err(error) = pr_desk_rs::config::validate_remote_backend_token(&token) {
+            return self.backend_failure(error.to_string());
+        }
+        let mut candidate_cfg = self.app.lock_recover().cfg.clone();
+        candidate_cfg.backend_mode = "remote".into();
+        candidate_cfg.remote_backend_url = url;
+        candidate_cfg.remote_backend_token = token;
+        candidate_cfg.active_profile = self.local_active_profile.clone();
+        let options = match remote::RemoteOptions::from_config(&candidate_cfg) {
+            Ok(options) => options,
+            Err(error) => return self.backend_failure(error.to_string()),
+        };
+        let candidate_app = Arc::new(Mutex::new(App::new(candidate_cfg.clone(), None)));
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let mut candidate = match backend::BackendSession::remote_candidate(
+            candidate_app.clone(),
+            msg_tx.clone(),
+            ctx.clone(),
+            options,
+        ) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                return self.backend_failure(format!("Remote connection failed: {error:#}"));
+            }
+        };
+        if let Err(error) = self.save_config(&candidate_cfg) {
+            candidate.shutdown();
+            return self.backend_failure(trf(
+                &self.lang(),
+                "cfg_save_failed",
+                &[&error.to_string()],
+            ));
+        }
+
+        self.stop_web_for_backend_switch();
+        self.backend.shutdown();
+        candidate.activate(msg_tx, ctx.clone());
+        self.install_backend(candidate_app, candidate, msg_rx);
+        self.s_backend_url = self.app.lock_recover().cfg.remote_backend_url.clone();
+        self.s_backend_token = self.app.lock_recover().cfg.remote_backend_token.clone();
+        self.dialog_error.clear();
+        self.set_transient_status("Remote backend connected".into());
+        true
+    }
+
+    pub fn disconnect_remote(&mut self, ctx: &egui::Context) -> bool {
+        if self.backend.kind() != backend::BackendKind::Remote {
+            return true;
+        }
+        let mut candidate_cfg = self.app.lock_recover().cfg.clone();
+        candidate_cfg.backend_mode = "local".into();
+        candidate_cfg.active_profile = if candidate_cfg.has_profile(&self.local_active_profile) {
+            self.local_active_profile.clone()
+        } else {
+            "local".into()
+        };
+        let db_path = profile_db_path(&pr_desk_rs::data_dir(), &candidate_cfg.active_profile);
+        if let Some(parent) = db_path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return self.backend_failure(format!("Local database could not be opened: {error}"));
+        }
+        let db = match Db::open(&db_path) {
+            Ok(db) => db,
+            Err(error) => {
+                return self
+                    .backend_failure(format!("Local database could not be opened: {error}"));
+            }
+        };
+        let candidate_app = Arc::new(Mutex::new(App::new(candidate_cfg.clone(), db)));
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let mut candidate = backend::BackendSession::local_candidate(
+            candidate_app.clone(),
+            msg_tx.clone(),
+            ctx.clone(),
+            self.cfg_path.clone(),
+        );
+        if let Err(error) = self.save_config(&candidate_cfg) {
+            candidate.shutdown();
+            return self.backend_failure(trf(
+                &self.lang(),
+                "cfg_save_failed",
+                &[&error.to_string()],
+            ));
+        }
+
+        self.stop_web_for_backend_switch();
+        self.backend.shutdown();
+        candidate.activate(msg_tx, ctx.clone());
+        self.local_active_profile = candidate_cfg.active_profile.clone();
+        self.install_backend(candidate_app, candidate, msg_rx);
+        let _ = self.cmd_tx.send(Cmd::RefreshGithub);
+        let _ = self.cmd_tx.send(Cmd::Sync);
+        self.dialog_error.clear();
+        self.set_transient_status("Local backend connected".into());
+        true
+    }
+
     /// 状态栏三段：同步状态/临时消息 · API 配额 · PR 总数。
     pub fn status_bar_sync_text(&self) -> String {
         let a = self.app.lock_recover();
         let lang = a.cfg.language.as_str();
         if !a.status_msg.is_empty() {
             a.status_msg.clone()
+        } else if self.backend.kind() == backend::BackendKind::Remote {
+            if a.remote_connected {
+                "Remote backend connected".into()
+            } else {
+                "Remote backend reconnecting".into()
+            }
         } else if a.cfg.is_unconfigured() {
             // 未配置：临时消息 6s 自动清除后仍要留住「点右上角设置」的引导提示
             tr(lang, "cfg_unconfigured").into()
@@ -614,6 +789,27 @@ impl EguiApp {
             }
         }
         self.kimi_terminal = None;
+        if self.backend.kind() == backend::BackendKind::Remote {
+            let cfg = self.app.lock_recover().cfg.clone();
+            if !self.app.lock_recover().remote_kimi_enabled {
+                self.kimi_terminal_error =
+                    "Remote Kimi is disabled on the server; enable Web Kimi there first".into();
+                return;
+            }
+            let session = kimi_remote::RemoteSession::new(
+                &cfg.remote_backend_url,
+                &key.repo,
+                key.number,
+                kimi_remote::RemoteCredential::token(cfg.remote_backend_token.clone()),
+            );
+            match session.and_then(|session| {
+                kimi_terminal::KimiTerminal::spawn_remote(key, &cfg, session, ctx)
+            }) {
+                Ok(terminal) => self.kimi_terminal = Some(terminal),
+                Err(error) => self.kimi_terminal_error = error.to_string(),
+            }
+            return;
+        }
         if let Some(context) = self.kimi_context.clone() {
             let cfg = self.app.lock_recover().cfg.clone();
             match kimi_terminal::KimiTerminal::spawn(key, &cfg, &context, ctx, false) {
@@ -672,15 +868,19 @@ impl EguiApp {
         a.inbox_detail = None;
         // 查询失败是错误不是「不存在」：保守按已加入处理（防重复插入）并告警。
         a.inbox_added = preview.kind == "PullRequest" && {
-            a.db.pr_exists(&preview.repo, preview.number)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        "查询 PR 是否已加入失败 {} #{}: {e}",
-                        preview.repo,
-                        preview.number
-                    );
-                    true
-                })
+            if let Some(db) = a.db.as_ref() {
+                db.pr_exists(&preview.repo, preview.number)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(
+                            "查询 PR 是否已加入失败 {} #{}: {e}",
+                            preview.repo,
+                            preview.number
+                        );
+                        true
+                    })
+            } else {
+                find_row(&a, &preview.repo, preview.number).is_some()
+            }
         };
     }
 
@@ -705,9 +905,12 @@ impl EguiApp {
         self.nd_loading = true;
         self.nd_open = true;
         self.sync_inbox_selection();
-        let _ = self
-            .cmd_tx
-            .send(Cmd::FetchNotifDetail { repo, number, kind });
+        let _ = self.cmd_tx.send(Cmd::FetchNotifDetail {
+            thread_id: id.clone(),
+            repo,
+            number,
+            kind,
+        });
         let _ = self.cmd_tx.send(Cmd::MarkNotifRead(id));
     }
 
@@ -842,8 +1045,7 @@ impl EguiApp {
         }
     }
 
-    /// 确认框「删除」：事务删 PR 行 + 评审 + diff 缓存并记墓碑；关被删 PR 的详情面板；
-    /// 清选择集里的被删身份；刷新列表。SQLite 本地操作微秒级，同步做（同 local_update 先例）。
+    /// 确认框「删除」：立即关闭相关面板并清选择，实际删除、墓碑与列表刷新由当前后端完成。
     pub fn confirm_delete(&mut self) {
         let Some(items) = self.delete_confirm.take() else {
             return;
@@ -854,17 +1056,6 @@ impl EguiApp {
                 self.panel = None;
             }
         }
-        let (r, lang) = {
-            let a = self.app.lock_recover();
-            (a.db.delete_prs(&keys), a.cfg.language.clone())
-        };
-        let n = match r {
-            Ok(n) => n,
-            Err(e) => {
-                worker::send_msg(Msg::Status(trf(&lang, "delete_failed", &[&e.to_string()])));
-                return;
-            }
-        };
         {
             let mut a = self.app.lock_recover();
             a.selection.retain(|k| !keys.contains(k));
@@ -872,25 +1063,12 @@ impl EguiApp {
                 a.selected = None;
             }
         }
-        worker::send_msg(Msg::Status(trf(&lang, "delete_done", &[&n.to_string()])));
-        worker::reload_rows_global(&self.app);
+        backend::send_command(Cmd::DeletePrs { keys });
     }
 
-    /// 右键菜单「清空删除记录」（仅 local 且有墓碑时显示）：清掉墓碑，
-    /// 被删 PR 之后刷新/手动加入可正常回库。
+    /// 右键菜单「清空删除记录」：由当前后端清理墓碑。
     pub fn clear_tombstones(&mut self) {
-        let (r, lang) = {
-            let a = self.app.lock_recover();
-            (a.db.clear_tombstones(), a.cfg.language.clone())
-        };
-        match r {
-            Ok(n) => worker::send_msg(Msg::Status(trf(
-                &lang,
-                "tombstones_cleared",
-                &[&n.to_string()],
-            ))),
-            Err(e) => worker::send_msg(Msg::Status(trf(&lang, "delete_failed", &[&e.to_string()]))),
-        }
+        backend::send_command(Cmd::ClearTombstones);
     }
 
     /// 主题切换：即时持久化到 config.toml。
@@ -901,7 +1079,7 @@ impl EguiApp {
             return;
         }
         a.cfg.theme = theme.clone();
-        if let Err(e) = a.cfg.save(&self.cfg_path) {
+        if let Err(e) = self.save_config(&a.cfg) {
             tracing::warn!("主题写入 config.toml 失败: {e}");
         }
         drop(a);
@@ -918,15 +1096,16 @@ impl EguiApp {
                 return; // 同值：不落盘不重算
             }
             a.cfg.language = lang.clone();
-            if let Err(e) = a.cfg.save(&self.cfg_path) {
+            if let Err(e) = self.save_config(&a.cfg) {
                 tracing::warn!("语言写入 config.toml 失败: {e}");
             }
             a.status_msg.clear();
             a.status_msg_at = None;
             recompute_flat(&mut a);
-            let review = panel_key
-                .as_ref()
-                .and_then(|(repo, number)| a.db.get_review(repo, *number).ok().flatten());
+            let review = panel_key.as_ref().and_then(|(repo, number)| {
+                a.db.as_ref()
+                    .and_then(|db| db.get_review(repo, *number).ok().flatten())
+            });
             let row = panel_key
                 .as_ref()
                 .and_then(|(repo, number)| find_row(&a, repo, *number).map(|i| a.rows[i].clone()));
@@ -934,9 +1113,20 @@ impl EguiApp {
         };
         self.dialog_error.clear();
         if let Some(panel) = self.panel.as_mut() {
-            panel.review = review_props(review.as_ref(), &lang);
+            if self.backend.kind() == backend::BackendKind::Local {
+                panel.review = review_props(review.as_ref(), &lang);
+            }
             panel.importance = importance_props(row.as_ref(), &lang);
             panel.review_progress.clear();
+        }
+        if self.backend.kind() == backend::BackendKind::Remote
+            && let Some((repo, number)) = panel_key
+        {
+            let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                repo,
+                number,
+                refetch: false,
+            });
         }
         #[cfg(windows)]
         {
@@ -968,7 +1158,7 @@ impl EguiApp {
                 return;
             }
             a.cfg.font_scale = snapped;
-            if let Err(e) = a.cfg.save(&self.cfg_path) {
+            if let Err(e) = self.save_config(&a.cfg) {
                 tracing::warn!("字号写入 config.toml 失败: {e}");
             }
         }
@@ -1044,7 +1234,7 @@ impl EguiApp {
         if pw >= 320.0 {
             a.cfg.panel_width = Some(pw);
         }
-        if let Err(e) = a.cfg.save(&self.cfg_path) {
+        if let Err(e) = self.save_config(&a.cfg) {
             tracing::warn!("窗口尺寸写入 config.toml 失败: {e}");
         }
     }
@@ -1183,10 +1373,13 @@ impl EguiApp {
                     }
                 }
             }
-            Msg::Profiles { names, active: _ } => {
+            Msg::Profiles { names, active } => {
                 self.profile_names = names;
                 self.agent_confirm = None;
-                // active 已在 worker 写进 app.cfg.active_profile（顶栏现读）
+                self.app.lock_recover().cfg.active_profile = active.clone();
+                if self.backend.kind() == backend::BackendKind::Local {
+                    self.local_active_profile = active;
+                }
             }
             Msg::SettingsProfile(name) => {
                 // 档案名校正：新增档案非法时写回之前的有效值并回填三字段
@@ -1220,9 +1413,20 @@ impl EguiApp {
                 let mut a = self.app.lock_recover();
                 recompute_flat(&mut a);
             }
-            Msg::Rows(_) => {
-                // worker 已把行写进 App 并 recompute_flat；仅已打开的详情需要重建，
-                // 选中/多选/右键/键盘导航本身不应触发面板打开。
+            Msg::Rows(rows) => {
+                let selected_removed = {
+                    let mut a = self.app.lock_recover();
+                    a.total = rows.len();
+                    a.rows = rows;
+                    recompute_flat(&mut a);
+                    a.selected
+                        .as_ref()
+                        .is_some_and(|(repo, number)| find_row(&a, repo, *number).is_none())
+                };
+                if selected_removed {
+                    self.close_pr_panel();
+                    return;
+                }
                 if self.panel.is_some() {
                     let sel = self.app.lock_recover().selected.clone();
                     if let Some((repo, number)) = sel {
@@ -1240,8 +1444,16 @@ impl EguiApp {
                     .panel
                     .as_ref()
                     .is_none_or(|old| old.repo != pd.repo || old.number != pd.number);
-                if reset {
+                let head_changed = self.panel.as_ref().is_some_and(|old| {
+                    old.repo == pd.repo
+                        && old.number == pd.number
+                        && !pd.head_sha.is_empty()
+                        && old.head_sha != pd.head_sha
+                });
+                if reset || head_changed {
                     self.diff_files.clear();
+                }
+                if reset {
                     self.park_kimi_terminal();
                     self.review_run_started = None;
                     self.kimi_terminal_error.clear();
@@ -1279,22 +1491,29 @@ impl EguiApp {
             Msg::ReviewDone { repo, number } => {
                 let lang = self.lang();
                 self.set_transient_status(trf(&lang, "review_done", &[&repo, &number.to_string()]));
-                // 评审分数进列表 Rev 列：重载行；内嵌 Web 已在转发阶段重载，避免重复事件
-                if self.web_server.is_none() {
+                if self.backend.kind() == backend::BackendKind::Local && self.web_server.is_none() {
                     worker::reload_rows_global(&self.app);
                 }
                 if panel_matches(&self.app, &repo, number) {
                     self.review_run_started = None;
-                    let rv = {
-                        self.app
+                    if self.backend.kind() == backend::BackendKind::Remote {
+                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                            repo: repo.clone(),
+                            number,
+                            refetch: false,
+                        });
+                    } else {
+                        let rv = self
+                            .app
                             .lock_recover()
                             .db
-                            .get_review(&repo, number)
-                            .ok()
-                            .flatten()
-                    };
+                            .as_ref()
+                            .and_then(|db| db.get_review(&repo, number).ok().flatten());
+                        if let Some(p) = self.panel.as_mut() {
+                            p.review = review_props(rv.as_ref(), &lang);
+                        }
+                    }
                     if let Some(p) = self.panel.as_mut() {
-                        p.review = review_props(rv.as_ref(), &lang);
                         p.review_status = "done".into();
                         p.review_progress.clear();
                         p.review_log.clear();
@@ -1365,19 +1584,19 @@ impl EguiApp {
                 self.sync_inbox_selection();
             }
             Msg::NotifDetail {
+                thread_id,
                 repo,
                 number,
                 convo,
                 files_json,
                 diff_files,
             } => {
-                // 身份守卫从当前通知 id 的模型行派生，快速连点时旧结果不得上屏。
                 let current = self
                     .nd_open
                     .then(|| self.current_notification())
                     .flatten()
-                    .map(|preview| (preview.repo, preview.number));
-                if current.as_ref() != Some(&(repo, number)) {
+                    .map(|preview| (preview.id, preview.repo, preview.number));
+                if current.as_ref() != Some(&(thread_id, repo, number)) {
                     return;
                 }
                 self.nd_convo = convo;
@@ -1385,14 +1604,18 @@ impl EguiApp {
                 self.nd_diff = diff_files;
                 self.nd_loading = false;
             }
-            Msg::NotifDetailFailed { repo, number, err } => {
-                // 拉取失败：身份匹配时关加载态并给状态栏错误（面板不再永远停在「加载中」）
+            Msg::NotifDetailFailed {
+                thread_id,
+                repo,
+                number,
+                err,
+            } => {
                 let current = self
                     .nd_open
                     .then(|| self.current_notification())
                     .flatten()
-                    .map(|preview| (preview.repo, preview.number));
-                if current.as_ref() != Some(&(repo, number)) {
+                    .map(|preview| (preview.id, preview.repo, preview.number));
+                if current.as_ref() != Some(&(thread_id, repo, number)) {
                     return;
                 }
                 self.nd_loading = false;
@@ -1460,13 +1683,18 @@ impl EguiApp {
             } => {
                 let current_head_matches = {
                     let a = self.app.lock_recover();
+                    let current_head =
+                        a.db.as_ref()
+                            .and_then(|db| db.pr_head_sha(&repo, number).ok().flatten())
+                            .or_else(|| {
+                                find_row(&a, &repo, number).and_then(|index| {
+                                    a.rows[index]["head_sha"].as_str().map(str::to_string)
+                                })
+                            });
                     a.selected
                         .as_ref()
                         .is_some_and(|(r, n)| r == &repo && *n == number)
-                        && head_matches(
-                            a.db.pr_head_sha(&repo, number).ok().flatten().as_deref(),
-                            &head_sha,
-                        )
+                        && head_matches(current_head.as_deref(), &head_sha)
                 };
                 if current_head_matches
                     && self
@@ -1501,7 +1729,7 @@ impl EguiApp {
     fn handle_modal_key(&mut self, esc: bool) -> bool {
         let onboarding = {
             let a = self.app.lock_recover();
-            a.cfg.is_unconfigured() && !self.onboarding_dismissed
+            a.cfg.backend_mode != "remote" && a.cfg.is_unconfigured() && !self.onboarding_dismissed
         };
         let modal = top_modal(
             self.settings_open,
@@ -1775,9 +2003,12 @@ impl EguiApp {
         }
     }
 
-    /// 轮询定时（每轮重读当前间隔，设置页改间隔下轮生效）；
+    /// 本地轮询定时（每轮重读当前间隔，设置页改间隔下轮生效）；远程由服务端调度。
     /// 在途去重：上一轮还没跑完就跳过本轮（不排队堆叠全量同步）。
     fn poll_tick(&mut self, ctx: &egui::Context) {
+        if self.backend.kind() == backend::BackendKind::Remote {
+            return;
+        }
         let interval = {
             let a = self.app.lock_recover();
             poll_interval_for(a.cfg.poll_interval_min)
@@ -1903,13 +2134,10 @@ impl eframe::App for EguiApp {
         if let Some(server) = self.web_server.take() {
             let _ = server.stop();
         }
-        let _ = self.cmd_tx.send(Cmd::Shutdown);
+        self.backend.shutdown();
         #[cfg(windows)]
         if let Some(t) = self.tray.as_mut() {
             t.stop();
-        }
-        if let Some(h) = self.worker_handle.take() {
-            let _ = h.join();
         }
     }
 }
@@ -1942,7 +2170,7 @@ pub fn apply_font_scale(ctx: &egui::Context, scale: f32) {
 
 struct LoadedRuntime {
     cfg: Config,
-    db: Db,
+    db: Option<Db>,
     cfg_path: PathBuf,
 }
 
@@ -1972,11 +2200,15 @@ fn load_runtime(config_override: Option<PathBuf>) -> anyhow::Result<LoadedRuntim
     } else {
         "local".to_string()
     };
-    let db_path = profile_db_path(&data_dir, &active_name);
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let db = Db::open(&db_path)?;
+    let db = if cfg.backend_mode == "remote" {
+        None
+    } else {
+        let db_path = profile_db_path(&data_dir, &active_name);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Some(Db::open(&db_path)?)
+    };
     let cfg = Config {
         active_profile: active_name,
         ..cfg
@@ -2052,6 +2284,7 @@ fn main() -> anyhow::Result<()> {
     if args.get(1).is_some_and(|arg| arg == "serve") {
         let options = parse_serve_options(&args[2..])?;
         let LoadedRuntime { cfg, db, cfg_path } = load_runtime(options.config)?;
+        let db = db.ok_or_else(|| anyhow::anyhow!("serve requires backend_mode = \"local\""))?;
         return web::run(
             cfg,
             db,
@@ -2062,6 +2295,11 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let LoadedRuntime { cfg, db, cfg_path } = load_runtime(None)?;
+    let remote_options = if cfg.backend_mode == "remote" {
+        Some(remote::RemoteOptions::from_config(&cfg)?)
+    } else {
+        None
+    };
 
     // 窗口几何记忆：配置里有记录才应用（首启不覆盖默认值；小于最小值视为垃圾忽略）
     let (w, h) = match (cfg.window_width, cfg.window_height) {
@@ -2091,7 +2329,7 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    let unconfigured = cfg.is_unconfigured();
+    let unconfigured = remote_options.is_none() && cfg.is_unconfigured();
     let gh_token_from_env = std::env::var("GITHUB_TOKEN")
         .map(|t| !t.is_empty())
         .unwrap_or(false);
@@ -2111,12 +2349,22 @@ fn main() -> anyhow::Result<()> {
             let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
             let app = Arc::new(Mutex::new(App::new(cfg.clone(), db)));
             app.lock_recover().status_msg = status_msg;
-            let (cmd_tx, worker_handle) = worker::spawn(
-                app.clone(),
-                msg_tx.clone(),
-                cc.egui_ctx.clone(),
-                cfg_path.clone(),
-            );
+            let backend = match remote_options.clone() {
+                Some(options) => backend::BackendSession::remote(
+                    app.clone(),
+                    msg_tx.clone(),
+                    cc.egui_ctx.clone(),
+                    options,
+                )
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?,
+                None => backend::BackendSession::local(
+                    app.clone(),
+                    msg_tx.clone(),
+                    cc.egui_ctx.clone(),
+                    cfg_path.clone(),
+                ),
+            };
+            let cmd_tx = backend.cmd_tx();
             // Windows 托盘：左键还原 / 右键菜单「显示 / 退出」。
             #[cfg(windows)]
             let tray = {
@@ -2129,16 +2377,16 @@ fn main() -> anyhow::Result<()> {
                 )
             };
 
-            // 启动：初始刷新 + 同步 + 更新检查（开发构建在客户端直接跳过）
-            let _ = cmd_tx.send(Cmd::RefreshGithub);
-            let _ = cmd_tx.send(Cmd::Sync);
-            let _ = cmd_tx.send(Cmd::CheckForUpdate { automatic: true });
+            if backend.kind() == backend::BackendKind::Local {
+                let _ = cmd_tx.send(Cmd::RefreshGithub);
+                let _ = cmd_tx.send(Cmd::Sync);
+            }
 
             let mut egui_app = EguiApp {
                 app,
                 cmd_tx,
                 msg_rx,
-                worker_handle: Some(worker_handle),
+                backend,
                 md_cache: egui_commonmark::CommonMarkCache::default(),
                 last_poll: Instant::now(),
                 cfg_path,
@@ -2187,6 +2435,9 @@ fn main() -> anyhow::Result<()> {
                 settings_reset_geometry: true,
                 settings_tab: 0,
                 settings_profile: "local".into(),
+                s_backend_url: cfg.remote_backend_url.clone(),
+                s_backend_token: cfg.remote_backend_token.clone(),
+                local_active_profile: cfg.active_profile.clone(),
                 s_server: String::new(),
                 s_sync_token: String::new(),
                 s_ak: String::new(),

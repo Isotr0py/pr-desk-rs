@@ -29,6 +29,7 @@ fn decision_answer(
         decision_id: decision.id,
         answer,
         execute,
+        scope: None,
     });
 }
 
@@ -233,6 +234,7 @@ pub fn agent_review_section(app: &mut EguiApp, ui: &mut egui::Ui) {
                                         number,
                                         finding_id: finding.id,
                                         status: status.to_string(),
+                                        scope: None,
                                     });
                                 }
                             }

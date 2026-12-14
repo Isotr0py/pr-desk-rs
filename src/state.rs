@@ -63,6 +63,7 @@ pub enum Cmd {
         url: String,
     }, // Inbox「+ 预评审」入库
     FetchNotifDetail {
+        thread_id: String,
         repo: String,
         number: i64,
         kind: String,
@@ -81,6 +82,14 @@ pub enum Cmd {
         target: String,
         keys: Vec<(String, i64)>,
     },
+    UpdatePrs {
+        keys: Vec<(String, i64)>,
+        fields: Vec<(String, Value)>,
+    },
+    DeletePrs {
+        keys: Vec<(String, i64)>,
+    },
+    ClearTombstones,
     ExportDatabase {
         destination: PathBuf,
     },
@@ -113,6 +122,7 @@ pub enum Cmd {
         decision_id: i64,
         answer: String,
         execute: bool,
+        scope: Option<(String, u64)>,
     },
     AcknowledgeAgentReview {
         repo: String,
@@ -123,6 +133,7 @@ pub enum Cmd {
         number: i64,
         finding_id: i64,
         status: String,
+        scope: Option<(String, u64)>,
     },
     LoadNeedsYou,
     AgentRunSettled {
@@ -166,6 +177,9 @@ pub const PART_CHECKS: u8 = 4; // Checks tab / 打开面板（含 meta：状态�
 /// 状态栏配置状态文本（语言取 cfg.language）。
 pub fn config_status(cfg: &Config) -> String {
     let lang = cfg.language.as_str();
+    if cfg.backend_mode == "remote" {
+        return "Remote backend".into();
+    }
     if cfg.is_unconfigured() {
         return tr(lang, "cfg_unconfigured").into();
     }
@@ -238,9 +252,10 @@ pub enum Msg {
         files: Vec<DiffFileData>,
     },
     InboxRows(Vec<Value>),
-    // Inbox 预览面板：会话条目已在 worker 完成 markdown 解析。携带身份：
-    // apply 前与 app.inbox_detail 比对，快速连点两条通知时旧结果丢弃
+    // Inbox 预览面板：会话条目已在 worker 完成 markdown 解析。thread id 是唯一身份，
+    // 同一 PR 的多个通知线程及多个 Web 客户端不能通过 repo/number 反查归属。
     NotifDetail {
+        thread_id: String,
         repo: String,
         number: i64,
         convo: Vec<PlainConvoEntry>,
@@ -248,6 +263,7 @@ pub enum Msg {
         diff_files: Vec<DiffFileData>,
     },
     NotifDetailFailed {
+        thread_id: String,
         repo: String,
         number: i64,
         err: String,
@@ -593,7 +609,7 @@ pub enum FlatItem {
 
 pub struct App {
     pub cfg: Config,
-    pub db: Db,
+    pub db: Option<Db>,
     pub rows: Vec<Value>,    // 扁平数据行（按身份查找，见 find_row）
     pub flat: Vec<FlatItem>, // 展示序摊平（过滤+排序+分组+折叠后），渲染与点击映射以此为准
     pub view_visible: Vec<(String, i64)>, // 可见行的展示序身份；键盘导航以此为准
@@ -623,8 +639,13 @@ pub struct App {
     pub inbox_detail: Option<(String, i64, String, String)>, // 预览面板当前行（repo, number, kind, url）
     pub inbox_added: bool, // 预览面板当前行「已加入」标记（InboxRows 重发时重算）
     pub total: usize,      // 全部行数（状态栏「共 N 个 PR」）
+    pub tombstone_count: usize,
+    pub remote_avatars: HashMap<(String, String), Arc<Vec<u8>>>,
+    pub remote_github_configured: bool,
+    pub remote_kimi_enabled: bool,
+    pub remote_connected: bool,
     pub rate_limit: Arc<Mutex<Option<u64>>>, // GitHub X-RateLimit-Remaining 共享状态
-    pub last_sync: sync::SharedLastSync, // 最近同步成功时间
+    pub last_sync: sync::SharedLastSync,     // 最近同步成功时间
     pub review_slots: Arc<Mutex<ReviewSlots>>, // 预评审并发槽（worker 与 UI 侧共享）
     pub needs_you: Vec<NeedsYouRow>,
     pub needs_you_loading: bool,
@@ -639,7 +660,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cfg: Config, db: Db) -> Self {
+    pub fn new(cfg: Config, db: impl Into<Option<Db>>) -> Self {
+        let db = db.into();
         let generation_profile = cfg.active_profile.clone();
         let generation_endpoint = cfg
             .active_sync()
@@ -688,6 +710,11 @@ impl App {
             inbox_detail: None,
             inbox_added: false,
             total: 0,
+            tombstone_count: 0,
+            remote_avatars: HashMap::new(),
+            remote_github_configured: false,
+            remote_kimi_enabled: false,
+            remote_connected: false,
             rate_limit: Arc::new(Mutex::new(None)),
             last_sync: sync::shared_last_sync(),
             needs_you: Vec::new(),

@@ -104,7 +104,17 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
         ui.separator();
 
         // ── 空态 / 加载态 / 列表 ──
-        let needs_token = app.app.lock_recover().cfg.token().is_none();
+        let needs_token = {
+            let a = app.app.lock_recover();
+            let local_token = (a.cfg.backend_mode != "remote")
+                .then(|| a.cfg.token())
+                .flatten();
+            inbox_needs_token(
+                &a.cfg.backend_mode,
+                a.remote_github_configured,
+                local_token.as_deref(),
+            )
+        };
         if needs_token {
             ui.vertical_centered(|ui| {
                 ui.add_space(48.0);
@@ -121,7 +131,10 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
             });
             return;
         }
-        let rows = app.app.lock_recover().inbox_view.clone();
+        let (rows, pr_rows) = {
+            let a = app.app.lock_recover();
+            (a.inbox_view.clone(), a.rows.clone())
+        };
         if rows.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(48.0);
@@ -165,7 +178,7 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, n) in rows.iter().enumerate() {
-                    inbox_row(app, ui, n, i, &lang);
+                    inbox_row(app, ui, n, &pr_rows, i, &lang);
                 }
                 // 「加载更多」：进行中或无下一页时隐藏
                 if has_more {
@@ -186,6 +199,18 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
                 }
             });
     });
+}
+
+fn inbox_needs_token(
+    backend_mode: &str,
+    remote_github_configured: bool,
+    local_token: Option<&str>,
+) -> bool {
+    if backend_mode == "remote" {
+        !remote_github_configured
+    } else {
+        local_token.is_none()
+    }
 }
 
 fn set_repo_filter(app: &EguiApp, f: &str) {
@@ -217,7 +242,27 @@ fn inbox_col_layout(total_w: f32) -> [(f32, f32); 7] {
     out
 }
 
-fn inbox_row(app: &mut EguiApp, ui: &mut Ui, n: &serde_json::Value, i: usize, lang: &str) {
+fn notification_added(n: &serde_json::Value, pr_rows: &[serde_json::Value]) -> bool {
+    if n["kind"].as_str() != Some("PullRequest") {
+        return false;
+    }
+    n["added"].as_bool().unwrap_or(false)
+        || notif_url_number(n["url"].as_str().unwrap_or("")).is_some_and(|number| {
+            let repo = n["repo"].as_str().unwrap_or("");
+            pr_rows.iter().any(|row| {
+                row["repo"].as_str() == Some(repo) && row["number"].as_i64() == Some(number)
+            })
+        })
+}
+
+fn inbox_row(
+    app: &mut EguiApp,
+    ui: &mut Ui,
+    n: &serde_json::Value,
+    pr_rows: &[serde_json::Value],
+    i: usize,
+    lang: &str,
+) {
     let repo = n["repo"].as_str().unwrap_or("");
     let title = n["title"].as_str().unwrap_or("");
     let kind = n["kind"].as_str().unwrap_or("");
@@ -291,14 +336,7 @@ fn inbox_row(app: &mut EguiApp, ui: &mut Ui, n: &serde_json::Value, i: usize, la
     }
     // 类型列；「已加入」的 PR 在类型文字后跟一个绿色 ✓（裁在列内）
     let kind_label = notif_kind_label(lang, kind);
-    let added = kind == "PullRequest"
-        && notif_url_number(url).is_some_and(|num| {
-            app.app
-                .lock_recover()
-                .db
-                .pr_exists(repo, num)
-                .unwrap_or(true)
-        });
+    let added = notification_added(n, pr_rows);
     crate::ui_list::paint_cell(ui, cell(4), &kind_label, small.clone(), weak);
     if added {
         let kw = ui.fonts_mut(|f| {
@@ -419,7 +457,12 @@ pub fn notif_preview(app: &mut EguiApp, ui: &mut Ui) {
                 if ui.button(tr(&lang, "inbox_open_browser")).clicked() {
                     app.inbox_open_browser();
                 }
-                let added = app.app.lock_recover().inbox_added;
+                let added = app.inbox_sel.is_some_and(|index| {
+                    let a = app.app.lock_recover();
+                    a.inbox_view
+                        .get(index)
+                        .is_some_and(|row| notification_added(row, &a.rows))
+                });
                 if app.nd_kind == "PullRequest" {
                     if added {
                         ui.weak(tr(&lang, "inbox_added"));
@@ -462,7 +505,7 @@ pub fn notif_preview(app: &mut EguiApp, ui: &mut Ui) {
                                 // horizontal_wrapped：超长作者名/时间戳在行内换行而不是溢出
                                 // （单行溢出会撑大内容 ui 的 max_rect，带歪后续所有换行宽度）
                                 ui.horizontal_wrapped(|ui| {
-                                    ui_detail::avatar_chip(ui, &e.author);
+                                    ui_detail::avatar_chip(app, ui, &e.author);
                                     ui.strong(&e.author);
                                     ui.weak(&e.time);
                                 });
@@ -488,4 +531,17 @@ pub fn notif_preview(app: &mut EguiApp, ui: &mut Ui) {
                     }
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inbox_needs_token;
+
+    #[test]
+    fn inbox_token_requirement_follows_backend() {
+        assert!(inbox_needs_token("remote", false, Some("local-token")));
+        assert!(!inbox_needs_token("remote", true, None));
+        assert!(inbox_needs_token("local", true, None));
+        assert!(!inbox_needs_token("local", false, Some("local-token")));
+    }
 }

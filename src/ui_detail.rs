@@ -409,10 +409,10 @@ fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
     });
     ui.add(egui::Label::new(RichText::new(&title).size(15.0).strong()).wrap());
     ui.horizontal_wrapped(|ui| {
-        // 作者头像（磁盘缓存；miss → 字母降级）
+        // 作者头像（当前后端缓存；miss → 字母降级）
         // horizontal_wrapped：长 repo/作者名行内换行而非溢出（溢出会撑大
         // 内容 ui 的 max_rect，毒化后续所有内容的换行宽度）
-        avatar_chip(ui, &author);
+        avatar_chip(app, ui, &author);
         ui.label(&repo);
         // #编号：可点超链接（浏览器打开 PR；行 url 缺失时兜底拼接）
         let link = ui.add(
@@ -469,10 +469,11 @@ fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
             })
             .clicked()
         {
-            crate::worker::toggle_field(&app.app, &repo, number, "pinned");
-            if let Some(p) = app.panel.as_mut() {
-                p.pinned = !pinned;
-            }
+            crate::ui_list::update_prs(
+                app,
+                vec![(repo.clone(), number)],
+                vec![("pinned", serde_json::json!(i64::from(!pinned)))],
+            );
         }
         if ui
             .button(if on_board {
@@ -482,10 +483,11 @@ fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
             })
             .clicked()
         {
-            crate::worker::toggle_field(&app.app, &repo, number, "on_board");
-            if let Some(p) = app.panel.as_mut() {
-                p.on_board = !on_board;
-            }
+            crate::ui_list::update_prs(
+                app,
+                vec![(repo.clone(), number)],
+                vec![("on_board", serde_json::json!(i64::from(!on_board)))],
+            );
         }
         // 优先级：内部存储 1/2/3，显示层 1→P0（最紧急）2→P1 3→P2；0=未设
         let cur = crate::ui_list::priority_badge(priority.into()).0;
@@ -506,10 +508,11 @@ fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
                         .selectable_label(priority as i64 == v, tr(&lang, key))
                         .clicked()
                     {
-                        crate::worker::local_update(&app.app, &repo, number, "priority", v);
-                        if let Some(p) = app.panel.as_mut() {
-                            p.priority = v as i32;
-                        }
+                        crate::ui_list::update_prs(
+                            app,
+                            vec![(repo.clone(), number)],
+                            vec![("priority", serde_json::json!(v))],
+                        );
                     }
                 }
             });
@@ -584,12 +587,12 @@ fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
 }
 
 /// 作者头像小圆片：缓存命中画纹理，否则字母降级。
-pub fn avatar_chip(ui: &mut Ui, author: &str) {
+pub fn avatar_chip(app: &EguiApp, ui: &mut Ui, author: &str) {
     let size = egui::vec2(20.0, 20.0);
     if author.is_empty() {
         return;
     }
-    if let Some(tex) = avatars::get_avatar(ui.ctx(), author) {
+    if let Some(tex) = avatars::avatar_for_backend(&app.app, ui.ctx(), author) {
         ui.add(egui::Image::from_texture(&tex).fit_to_exact_size(size));
     } else {
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -1182,7 +1185,7 @@ fn convo_tab(app: &mut EguiApp, ui: &mut Ui, convo: &[PlainConvoEntry], lang: &s
     }
     for e in convo {
         ui.horizontal_wrapped(|ui| {
-            avatar_chip(ui, &e.author);
+            avatar_chip(app, ui, &e.author);
             ui.strong(&e.author);
             ui.weak(&e.time);
             let kind_label = match e.kind.as_str() {
