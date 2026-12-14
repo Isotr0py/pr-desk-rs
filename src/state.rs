@@ -3,7 +3,7 @@
 //! 全部从旧 Slint 版 main.rs / model.rs 逐语义移植（竞态守卫、身份匹配、
 //! 锁恢复、节流都保留注释出处）。UI 装配与 egui 绘制在其它模块。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -199,11 +199,12 @@ pub enum Msg {
     StatusBarRefresh, // 只重组状态栏（配额 / 同步时间变化，不改临时消息）
     Panel(Box<PanelData>),
     ClosePanel,
-    // AI 评审进度：状态栏显示 text；若详情面板正打开该 PR，面板置 running 并显示进度
+    // AI 评审进度：状态栏显示 text；详情面板追加显示有界日志快照
     ReviewProgress {
         repo: String,
         number: i64,
         text: String,
+        log: Vec<String>,
     },
     ReviewDone {
         repo: String,
@@ -466,16 +467,21 @@ pub struct PanelData {
     // 评审三态："" = 无活动；"running" / "failed" / "done"
     pub review_status: String,
     pub review_progress: String,
+    pub review_log: Vec<String>,
     pub head_sha: String,
 }
 
 // ── 预评审并发槽 ──
 
+const REVIEW_LOG_LIMIT: usize = 500;
+type ReviewKey = (String, String, i64);
+
 /// 普通预评审并发槽位：同一 PR 禁止重入，总并发受容量限制。
 /// 容量来自配置 review_concurrency（设置页可改，保存即时生效）。
 pub struct ReviewSlots {
     pub capacity: usize,
-    standard_inflight: HashSet<(String, String, i64)>,
+    standard_inflight: HashSet<ReviewKey>,
+    progress: HashMap<ReviewKey, VecDeque<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -489,6 +495,7 @@ impl ReviewSlots {
         Self {
             capacity,
             standard_inflight: HashSet::new(),
+            progress: HashMap::new(),
         }
     }
 
@@ -504,19 +511,47 @@ impl ReviewSlots {
         if self.at_capacity() {
             return Err(SlotError::AtCapacity);
         }
+        self.progress.remove(&key);
         self.standard_inflight.insert(key);
         Ok(())
     }
 
     pub fn release(&mut self, profile: &str, repo: &str, number: i64) {
-        self.standard_inflight
-            .remove(&(profile.to_string(), repo.to_string(), number));
+        let key = (profile.to_string(), repo.to_string(), number);
+        self.standard_inflight.remove(&key);
+        self.progress.remove(&key);
     }
 
     /// 面板打开时查询：该档案的该 PR 是否有评审任务。
     pub fn is_running(&self, profile: &str, repo: &str, number: i64) -> bool {
         self.standard_inflight
             .contains(&(profile.to_string(), repo.to_string(), number))
+    }
+
+    pub fn append_progress(
+        &mut self,
+        profile: &str,
+        repo: &str,
+        number: i64,
+        text: String,
+    ) -> Option<Vec<String>> {
+        let key = (profile.to_string(), repo.to_string(), number);
+        if !self.standard_inflight.contains(&key) {
+            return None;
+        }
+        let log = self.progress.entry(key).or_default();
+        if log.len() == REVIEW_LOG_LIMIT {
+            log.pop_front();
+        }
+        log.push_back(text);
+        Some(log.iter().cloned().collect())
+    }
+
+    pub fn progress(&self, profile: &str, repo: &str, number: i64) -> Vec<String> {
+        self.progress
+            .get(&(profile.to_string(), repo.to_string(), number))
+            .map(|log| log.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// 设置页调整并发数（不影响已占用的槽位）。
@@ -1201,6 +1236,52 @@ mod tests {
         s.release("a", "o/r", 1);
         assert!(!s.is_running("a", "o/r", 1));
         assert!(s.is_running("b", "o/r", 1));
+    }
+
+    #[test]
+    fn review_slots_append_and_restore_scoped_progress() {
+        let mut s = ReviewSlots::new(2);
+        assert_eq!(s.append_progress("a", "o/r", 1, "ignored".into()), None);
+        s.try_acquire("a", "o/r", 1).unwrap();
+        assert_eq!(
+            s.append_progress("a", "o/r", 1, "first".into()),
+            Some(vec!["first".into()])
+        );
+        assert_eq!(
+            s.append_progress("a", "o/r", 1, "second".into()),
+            Some(vec!["first".into(), "second".into()])
+        );
+        assert_eq!(
+            s.progress("a", "o/r", 1),
+            vec!["first".to_string(), "second".to_string()]
+        );
+
+        s.try_acquire("b", "o/r", 1).unwrap();
+        s.append_progress("b", "o/r", 1, "other profile".into());
+        assert_eq!(s.progress("b", "o/r", 1), vec!["other profile"]);
+        assert_eq!(s.progress("a", "o/r", 1).len(), 2);
+
+        s.release("a", "o/r", 1);
+        assert!(s.progress("a", "o/r", 1).is_empty());
+        assert_eq!(s.progress("b", "o/r", 1), vec!["other profile"]);
+        s.try_acquire("a", "o/r", 1).unwrap();
+        assert!(s.progress("a", "o/r", 1).is_empty());
+    }
+
+    #[test]
+    fn review_slots_progress_is_bounded() {
+        let mut s = ReviewSlots::new(1);
+        s.try_acquire("local", "o/r", 1).unwrap();
+        for index in 0..(REVIEW_LOG_LIMIT + 100) {
+            s.append_progress("local", "o/r", 1, index.to_string());
+        }
+        let log = s.progress("local", "o/r", 1);
+        assert_eq!(log.len(), REVIEW_LOG_LIMIT);
+        assert_eq!(log.first().map(String::as_str), Some("100"));
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some((REVIEW_LOG_LIMIT + 99).to_string().as_str())
+        );
     }
 
     #[test]

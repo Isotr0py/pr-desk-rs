@@ -51,6 +51,7 @@ export function makeDetail(overrides: Partial<PrDetail> = {}): PrDetail {
     review: { has: false, score: 0, dimensions: [], summary: '', size_line: '', flagged: [], reviewed_at: '', comments: [], head_sha: 'head-1', scoring_version: '1' },
     review_status: '',
     review_progress: '',
+    review_log: [],
     head_sha: 'head-1',
     has_diff: false,
     ...overrides,

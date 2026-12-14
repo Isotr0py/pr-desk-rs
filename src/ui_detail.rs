@@ -972,10 +972,18 @@ fn quality_provenance_labels(
 fn quality_tab(app: &mut EguiApp, ui: &mut Ui, rv: &ReviewProps, lang: &str) {
     crate::ui_agent::agent_review_section(app, ui);
     ui.separator();
-    let (running, progress) = app
+    let (running, progress, log, repo, number) = app
         .panel
         .as_ref()
-        .map(|p| (p.review_status == "running", p.review_progress.clone()))
+        .map(|p| {
+            (
+                p.review_status == "running",
+                p.review_progress.clone(),
+                p.review_log.clone(),
+                p.repo.clone(),
+                p.number,
+            )
+        })
         .unwrap_or_default();
     if running {
         ui.vertical_centered(|ui| {
@@ -991,6 +999,21 @@ fn quality_tab(app: &mut EguiApp, ui: &mut Ui, rv: &ReviewProps, lang: &str) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(1));
         });
+        if !log.is_empty() {
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical()
+                .id_salt(format!("review-log-{repo}#{number}"))
+                .max_height(280.0)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in log {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(line).monospace().small()).wrap(),
+                        );
+                    }
+                });
+        }
         return;
     }
     if !rv.has {

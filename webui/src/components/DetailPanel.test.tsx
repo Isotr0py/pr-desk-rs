@@ -216,4 +216,16 @@ describe('DetailPanel review quality', () => {
     expect(screen.getByText('src/lib.rs:4')).toBeInTheDocument();
     expect(screen.getByText('Add a regression test')).toBeInTheDocument();
   });
+
+  it('shows every streamed review line in a live log', () => {
+    renderDetail(makeDetail({
+      review_status: 'running',
+      review_progress: 'OCR second',
+      review_log: ['OCR first', 'OCR second'],
+    }), 'review');
+
+    const log = screen.getByRole('log', { name: 'Review live output' });
+    expect(log).toHaveTextContent('OCR first');
+    expect(log).toHaveTextContent('OCR second');
+  });
 });

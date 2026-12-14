@@ -1252,7 +1252,12 @@ impl EguiApp {
                 self.panel = Some(*pd);
             }
             Msg::ClosePanel => self.close_pr_panel(),
-            Msg::ReviewProgress { repo, number, text } => {
+            Msg::ReviewProgress {
+                repo,
+                number,
+                text,
+                log,
+            } => {
                 {
                     // 直写 status_msg 也要推序号，否则在途的 6s 自动清除会误清这条
                     let mut a = self.app.lock_recover();
@@ -1267,6 +1272,7 @@ impl EguiApp {
                     if let Some(p) = self.panel.as_mut() {
                         p.review_status = "running".into();
                         p.review_progress = text;
+                        p.review_log = log;
                     }
                 }
             }
@@ -1291,6 +1297,7 @@ impl EguiApp {
                         p.review = review_props(rv.as_ref(), &lang);
                         p.review_status = "done".into();
                         p.review_progress.clear();
+                        p.review_log.clear();
                     }
                 }
             }

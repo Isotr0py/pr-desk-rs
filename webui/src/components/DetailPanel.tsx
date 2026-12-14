@@ -19,7 +19,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { CheckRun, DetailTab, PrChanges, PrDetail, ReviewComment } from '../types';
 import { formatDateTime, formatMetric, formatRelativeTime, prId, safeExternalUrl, scoreTone } from '../lib/utils';
 import { Avatar } from './Avatar';
@@ -68,6 +68,21 @@ function SeverityIcon({ severity }: { severity: string }) {
   if (['high', 'critical', 'error'].includes(normalized)) return <XCircle size={14} />;
   if (['medium', 'warning', 'warn'].includes(normalized)) return <AlertTriangle size={14} />;
   return <CheckCircle2 size={14} />;
+}
+
+function ReviewLog({ lines }: { lines: string[] }) {
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const element = ref.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [lines]);
+
+  return (
+    <div ref={ref} className="review-log" role="log" aria-label="Review live output">
+      {lines.map((line, index) => <div key={`${index}:${line}`}>{line}</div>)}
+    </div>
+  );
 }
 
 function ReviewCommentCard({ comment }: { comment: ReviewComment }) {
@@ -265,11 +280,12 @@ export function DetailPanel(props: DetailPanelProps) {
                 <div><strong>{detail.review_status || 'Review status'}</strong>{detail.review_progress && <p>{detail.review_progress}</p>}</div>
               </div>
             )}
+            {reviewRunning && detail.review_log?.length > 0 && <ReviewLog lines={detail.review_log} />}
             {!detail.review?.has ? (
               <div className="empty-state empty-state--tab">
                 {reviewRunning ? <RefreshCw size={26} className="spin" /> : <span className="empty-state__icon"><ShieldCheck size={28} /></span>}
                 <h3>{reviewRunning ? 'Pre-review running' : 'No pre-review report'}</h3>
-                <p>{reviewRunning ? detail.review_progress || 'The server is reviewing this head commit.' : 'Start a pre-review to get a quality score, risk flags, and line comments for this head commit.'}</p>
+                <p>{reviewRunning ? 'The server is reviewing this head commit.' : 'Start a pre-review to get a quality score, risk flags, and line comments for this head commit.'}</p>
                 {!reviewRunning && <button className="button button--small" onClick={props.onReview}><Play size={13} /> Start pre-review</button>}
               </div>
             ) : (
