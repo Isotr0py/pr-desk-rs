@@ -100,7 +100,14 @@ fn work_scope(a: &App) -> WorkScope {
     }
 }
 
+// 响应提交与代际切换的线性化点；获取顺序固定为 App -> 此锁。
+// 批量 SQL 在锁外事务中执行，COMMIT 只持读锁，不持 App 锁。
+static SYNC_RESPONSE_COMMIT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn bump_generation(a: &mut App) {
+    let _commit = SYNC_RESPONSE_COMMIT
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     a.profile_generation = a.profile_generation.wrapping_add(1).max(1);
     a.generation_profile = a.cfg.active_profile.clone();
     a.generation_endpoint = endpoint_of(&a.cfg);
@@ -170,9 +177,17 @@ fn lock_for_task<'a>(
     lock_for_scope(app, &identity.scope)
 }
 
+#[cfg(test)]
+static SEND_TEST_HOOK: std::sync::OnceLock<Box<dyn Fn(&WorkScope) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
 fn send_scoped(tx: &mpsc::Sender<Msg>, app: &Arc<Mutex<App>>, scope: &WorkScope, msg: Msg) -> bool {
-    if lock_for_scope(app, scope).is_none() {
+    let Some(_a) = lock_for_scope(app, scope) else {
         return false;
+    };
+    #[cfg(test)]
+    if let Some(hook) = SEND_TEST_HOOK.get() {
+        hook(scope);
     }
     send(tx, msg);
     true
@@ -211,7 +226,10 @@ fn send_task(
         }
         msg => msg,
     };
-    drop(a);
+    #[cfg(test)]
+    if let Some(hook) = SEND_TEST_HOOK.get() {
+        hook(&identity.scope);
+    }
     send(tx, msg);
     true
 }
@@ -371,14 +389,16 @@ pub fn open_pr_url(app: &Arc<Mutex<App>>, repo: &str, number: &i64) {
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| format!("https://github.com/{repo}/pull/{number}"))
     };
-    if let Err(e) = open::that(&url) {
-        let lang = lang_of(app);
-        send_msg(Msg::Status(trf(
-            &lang,
-            "open_browser_failed",
-            &[&e.to_string()],
-        )));
-    }
+    let lang = lang_of(app);
+    std::thread::spawn(move || {
+        if let Err(e) = open::that(&url) {
+            send_msg(Msg::Status(trf(
+                &lang,
+                "open_browser_failed",
+                &[&e.to_string()],
+            )));
+        }
+    });
 }
 
 /// 批量「浏览器打开」：上限 5 个（防快捷键误触一次弹几十个标签页），超出部分状态栏提示。
@@ -423,40 +443,43 @@ pub fn copy_links_text(app: &Arc<Mutex<App>>) -> Option<String> {
 
 /// 本地后端的列表重载入口（内嵌 Web 等 UI 线程调用；远程后端禁止使用）。
 fn reload_rows_global_impl(app: &Arc<Mutex<App>>, emit: impl Fn(Msg)) {
-    let rows = {
-        let a = app.lock_recover();
-        match a
-            .db
-            .as_ref()
-            .expect("local backend database")
-            .list_prs(list_sources(&a.cfg))
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                // 失败时保留旧行并提示——清空成空列表会让用户以为数据全没了
-                tracing::warn!("列表加载失败: {e}");
-                let lang = a.cfg.language.clone();
-                drop(a);
+    let (db, cfg, scope) = {
+        let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        (
+            a.db.clone().expect("local backend database"),
+            a.cfg.clone(),
+            work_scope(&a),
+        )
+    };
+    let rows = match db.list_prs(list_sources(&cfg)) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // 失败时保留旧行并提示——清空成空列表会让用户以为数据全没了
+            tracing::warn!("列表加载失败: {e}");
+            if lock_for_scope(app, &scope).is_some() {
                 emit(Msg::Status(trf(
-                    &lang,
+                    &cfg.language,
                     "list_load_failed",
                     &[&e.to_string()],
                 )));
-                return;
             }
+            return;
         }
     };
+    let tombstone_count = db.tombstone_count().unwrap_or(0) as usize;
     {
-        let mut a = app.lock_recover();
+        let Some(mut a) = lock_for_scope(app, &scope) else {
+            return;
+        };
         a.total = rows.len();
-        a.tombstone_count =
-            a.db.as_ref()
-                .and_then(|db| db.tombstone_count().ok())
-                .unwrap_or(0) as usize;
+        a.tombstone_count = tombstone_count;
         a.rows = rows.clone();
         recompute_flat(&mut a);
     }
-    emit(Msg::Rows(rows));
+    if lock_for_scope(app, &scope).is_some() {
+        emit(Msg::Rows(rows));
+    }
 }
 
 pub fn reload_rows_global(app: &Arc<Mutex<App>>) {
@@ -475,31 +498,26 @@ fn reload_rows(app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>) {
 }
 
 fn reload_rows_scoped(app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>, scope: &WorkScope) {
-    let rows = {
+    let (db, cfg) = {
         let Some(a) = lock_for_scope(app, scope) else {
             return;
         };
-        match a
-            .db
-            .as_ref()
-            .expect("local backend database")
-            .list_prs(list_sources(&a.cfg))
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!("列表加载失败: {e}");
-                let lang = a.cfg.language.clone();
-                drop(a);
-                send_scoped(
-                    msg_tx,
-                    app,
-                    scope,
-                    Msg::Status(trf(&lang, "list_load_failed", &[&e.to_string()])),
-                );
-                return;
-            }
+        (a.db.clone().expect("local backend database"), a.cfg.clone())
+    };
+    let rows = match db.list_prs(list_sources(&cfg)) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("列表加载失败: {e}");
+            send_scoped(
+                msg_tx,
+                app,
+                scope,
+                Msg::Status(trf(&cfg.language, "list_load_failed", &[&e.to_string()])),
+            );
+            return;
         }
     };
+    let tombstone_count = db.tombstone_count().unwrap_or(0) as usize;
     let mut logins = Vec::new();
     let mut orgs = Vec::new();
     for r in &rows {
@@ -513,10 +531,7 @@ fn reload_rows_scoped(app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>, scope: 
             return;
         };
         a.total = rows.len();
-        a.tombstone_count =
-            a.db.as_ref()
-                .and_then(|db| db.tombstone_count().ok())
-                .unwrap_or(0) as usize;
+        a.tombstone_count = tombstone_count;
         a.rows = rows.clone();
         recompute_flat(&mut a);
     }
@@ -550,49 +565,55 @@ fn update_prs(
     keys: Vec<(String, i64)>,
     fields: Vec<(String, Value)>,
 ) {
-    let (updated, failed, first_error, lang) = {
+    let (scope, db, lang) = {
         let mut a = app.lock_recover();
         refresh_generation(&mut a);
-        let endpoint = endpoint_of(&a.cfg);
-        let db = a.db.as_ref().expect("local backend database");
-        let mut updated = 0;
-        let mut failed = 0;
-        let mut first_error = None;
-        for (repo, number) in &keys {
-            for (field, value) in &fields {
-                match db.local_pr_update_scoped(
-                    &endpoint,
-                    SYNC_GENERATION,
-                    repo,
-                    *number,
-                    field,
-                    value,
-                ) {
-                    Ok(()) => updated += 1,
-                    Err(error) => {
-                        failed += 1;
-                        tracing::warn!("字段更新失败 {repo} #{number} {field}: {error}");
-                        if first_error.is_none() {
-                            first_error = Some(format!("{repo} #{number} {field}: {error}"));
-                        }
+        (
+            work_scope(&a),
+            a.db.clone().expect("local backend database"),
+            a.cfg.language.clone(),
+        )
+    };
+    let mut updated = 0;
+    let mut failed = 0;
+    let mut first_error = None;
+    for (repo, number) in &keys {
+        for (field, value) in &fields {
+            match db.local_pr_update_scoped(
+                &scope.endpoint,
+                SYNC_GENERATION,
+                repo,
+                *number,
+                field,
+                value,
+            ) {
+                Ok(()) => updated += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!("字段更新失败 {repo} #{number} {field}: {error}");
+                    if first_error.is_none() {
+                        first_error = Some(format!("{repo} #{number} {field}: {error}"));
                     }
                 }
             }
         }
-        (updated, failed, first_error, a.cfg.language.clone())
-    };
-    reload_rows(app, msg_tx);
+    }
+    reload_rows_scoped(app, msg_tx, &scope);
     if failed > 0 {
         let detail = first_error.unwrap_or_else(|| "unknown database error".into());
-        send(
+        send_scoped(
             msg_tx,
+            app,
+            &scope,
             Msg::Status(format!(
                 "Updated {updated} field(s); {failed} failed: {detail}"
             )),
         );
     } else if updated > 0 {
-        send(
+        send_scoped(
             msg_tx,
+            app,
+            &scope,
             Msg::Status(trf(&lang, "fields_updated", &[&updated.to_string()])),
         );
     }
@@ -1071,21 +1092,22 @@ async fn run_review_task(
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            let ok = lock_for_task(app, identity).is_some_and(|a| {
-                let saved =
-                    a.db.as_ref()
-                        .expect("local backend database")
-                        .upsert_local_review_scoped(&identity.scope.endpoint, SYNC_GENERATION, &v)
-                        .is_ok();
+            let db =
+                lock_for_task(app, identity).map(|a| a.db.clone().expect("local backend database"));
+            let ok = db.is_some_and(|db| {
+                let saved = db
+                    .upsert_local_review_scoped(&identity.scope.endpoint, SYNC_GENERATION, &v)
+                    .is_ok();
                 if saved && v["summary"].as_str().unwrap_or("").trim().is_empty() {
-                    let _ = a.db.as_ref().expect("local backend database").conn.execute(
+                    let _ = db.conn().execute(
                         "UPDATE prs SET review_decision=NULL WHERE repo=?1 AND number=?2",
                         rusqlite::params![repo, number],
                     );
                 }
-                saved
+                saved && lock_for_task(app, identity).is_some()
             });
             if ok {
+                reload_rows_scoped(app, msg_tx, &identity.scope);
                 send_task(
                     msg_tx,
                     app,
@@ -1409,11 +1431,14 @@ async fn execute_agent_run(
         db.supersede_agent_run(run_id, "approved head changed before edit")?;
         anyhow::bail!("批准的 head 已变化，edit_code 未启动");
     }
-    db.put_diff_for_head(&repo, number, &snapshot.head_sha, &snapshot.diff)?;
-    db.conn.execute(
-        "UPDATE prs SET head_sha=?1 WHERE repo=?2 AND number=?3",
-        rusqlite::params![snapshot.head_sha, repo, number],
-    )?;
+    if !db.put_agent_run_snapshot(
+        run_id,
+        &snapshot.base_sha,
+        &snapshot.head_sha,
+        &snapshot.diff,
+    )? {
+        anyhow::bail!("agent run 已失效或 PR head 已被其他任务更新");
+    }
     let git_snapshot = ocr::build_ocr_git_snapshot(
         &cfg,
         &repo,
@@ -1619,26 +1644,27 @@ fn pump_agent_reviews(
     }
 }
 
-fn load_needs_you_rows(app: &Arc<Mutex<App>>) -> Vec<NeedsYouRow> {
-    let a = app.lock_recover();
-    let reviews =
-        a.db.as_ref()
-            .expect("local backend database")
-            .list_needs_you()
-            .unwrap_or_default();
+fn load_needs_you_rows(app: &Arc<Mutex<App>>) -> Option<Vec<NeedsYouRow>> {
+    let (db, scope) = {
+        let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        (
+            a.db.clone().expect("local backend database"),
+            work_scope(&a),
+        )
+    };
+    let reviews = db.list_needs_you().unwrap_or_default();
     let mut rows = Vec::new();
     for review in reviews {
         let repo = review["repo"].as_str().unwrap_or("").to_string();
         let number = review["number"].as_i64().unwrap_or(0);
         let reasons = review["reasons"].as_array().cloned().unwrap_or_default();
         if reasons.iter().any(|reason| reason == "open_decision") {
-            for decision in
-                a.db.as_ref()
-                    .expect("local backend database")
-                    .list_agent_decisions(&repo, number)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|decision| decision["status"].as_str() == Some("open"))
+            for decision in db
+                .list_agent_decisions(&repo, number)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|decision| decision["status"].as_str() == Some("open"))
             {
                 let decision = agent_decision_row(&decision);
                 rows.push(NeedsYouRow {
@@ -1682,7 +1708,8 @@ fn load_needs_you_rows(app: &Arc<Mutex<App>>) -> Vec<NeedsYouRow> {
             });
         }
     }
-    rows
+    drop(lock_for_scope(app, &scope)?);
+    Some(rows)
 }
 
 fn agent_decision_markdown(db: &Db, repo: &str, number: i64) -> String {
@@ -1889,22 +1916,30 @@ async fn poll_agent_watchers(
             let Some(a) = lock_for_scope(app, scope) else {
                 return;
             };
-            let _ = a.db.as_ref().expect("local backend database").conn.execute(
-                "UPDATE prs SET head_sha=?1, ci_status=COALESCE(?2, ci_status), updated_at=?3
+            let _ =
+                a.db.as_ref()
+                    .expect("local backend database")
+                    .conn()
+                    .execute(
+                    "UPDATE prs SET head_sha=?1, ci_status=COALESCE(?2, ci_status), updated_at=?3
                  WHERE repo=?4 AND number=?5",
-                rusqlite::params![
-                    &head,
-                    &checks,
-                    meta["updated_at"].as_str().unwrap_or(""),
-                    repo,
-                    number
-                ],
-            );
-            if closed {
-                let _ = a.db.as_ref().expect("local backend database").conn.execute(
-                    "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3",
-                    rusqlite::params![state, repo, number],
+                    rusqlite::params![
+                        &head,
+                        &checks,
+                        meta["updated_at"].as_str().unwrap_or(""),
+                        repo,
+                        number
+                    ],
                 );
+            if closed {
+                let _ =
+                    a.db.as_ref()
+                        .expect("local backend database")
+                        .conn()
+                        .execute(
+                            "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3",
+                            rusqlite::params![state, repo, number],
+                        );
             }
             if let Err(error) =
                 a.db.as_ref()
@@ -2312,6 +2347,14 @@ async fn sync_assigned_prs(
     }
 }
 
+fn finish_assigned_sync(app: &Arc<Mutex<App>>, msg_tx: &mpsc::Sender<Msg>, scope: &WorkScope) {
+    let Some(mut a) = lock_for_scope(app, scope) else {
+        return;
+    };
+    a.assigned_sync_inflight = false;
+    send(msg_tx, Msg::StatusBarRefresh);
+}
+
 /// 并发刷新在库 PR 的 GitHub 元数据。assignees 总是整体覆盖；只有本地模式回写终态，
 /// sync 模式的工作流状态仍以服务器为准。
 async fn refresh_pr_metadata(
@@ -2368,7 +2411,7 @@ async fn refresh_pr_metadata(
                     if let Some(gh_state) = gh_state
                         && (gh_state == "merged" || gh_state == "closed")
                     {
-                        let _ = a.db.as_ref().expect("local backend database").conn.execute(
+                        let _ = a.db.as_ref().expect("local backend database").conn().execute(
                             "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3 AND status NOT IN ('merged','closed')",
                             rusqlite::params![gh_state, repo, number],
                         );
@@ -2417,19 +2460,25 @@ async fn refresh_from_github(
                 }
             }
         };
-        let sums: Vec<(String, i64, i64, i64)> = cached
+        let sums: Vec<(String, i64, String, i64, i64)> = cached
             .iter()
-            .map(|(repo, number, diff)| {
+            .map(|(repo, number, head_sha, diff)| {
                 let stats = diffview::diff_stats(diff);
-                (repo.clone(), *number, stats.adds as i64, stats.dels as i64)
+                (
+                    repo.clone(),
+                    *number,
+                    head_sha.clone(),
+                    stats.adds as i64,
+                    stats.dels as i64,
+                )
             })
             .collect();
         if let Some(a) = lock_for_scope(app, scope) {
-            for (repo, number, adds, dels) in sums {
+            for (repo, number, head_sha, adds, dels) in sums {
                 let _ =
                     a.db.as_ref()
                         .expect("local backend database")
-                        .fill_diff_sums_if_empty(&repo, number, adds, dels);
+                        .fill_diff_sums_if_empty(&repo, number, &head_sha, adds, dels);
             }
         }
         refresh_pr_metadata(gh, app, msg_tx, scope, true).await;
@@ -2555,30 +2604,51 @@ fn accepted_push_snapshot(outbox: &[(i64, Value)], response: &Value) -> Accepted
     result
 }
 
+#[cfg(test)]
+static SYNC_COMMIT_TEST_HOOK: std::sync::OnceLock<Box<dyn Fn(&WorkScope) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+// pending 持有 DB guard，因此不能在这里等待 App：与 App -> DB 路径会相互死锁。
+// 忙时放弃响应并回滚，未确认的 outbox/游标留给下一次同步重试。
+fn commit_sync_response<T>(
+    app: &Arc<Mutex<App>>,
+    scope: &WorkScope,
+    pending: db::PendingSyncResponse<'_, T>,
+) -> anyhow::Result<Option<T>> {
+    let a = match app.try_lock() {
+        Ok(a) => a,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+    };
+    if !scope_matches(&a, scope) {
+        return Ok(None);
+    }
+    let _commit = SYNC_RESPONSE_COMMIT
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    drop(a);
+    #[cfg(test)]
+    if let Some(hook) = SYNC_COMMIT_TEST_HOOK.get() {
+        hook(scope);
+    }
+    Ok(Some(pending.commit()?))
+}
+
 async fn do_sync_once(
     app: &Arc<Mutex<App>>,
     sync_client: &sync::SyncClient,
     scope: &WorkScope,
 ) -> anyhow::Result<Option<(sync::PullSummary, sync::PushSummary, Vec<(String, i64)>)>> {
-    let (since, outbox, reviews_new) = {
+    let db = {
         let Some(a) = lock_for_scope(app, scope) else {
             return Ok(None);
         };
-        a.db.as_ref()
-            .expect("local backend database")
-            .claim_unscoped_pending(&scope.endpoint)?;
-        (
-            a.db.as_ref()
-                .expect("local backend database")
-                .get_cursor_scoped(&scope.endpoint, SYNC_GENERATION)?,
-            a.db.as_ref()
-                .expect("local backend database")
-                .outbox_drain_for_sync(&scope.endpoint)?,
-            a.db.as_ref()
-                .expect("local backend database")
-                .unpushed_reviews_for_sync(&scope.endpoint)?,
-        )
+        a.db.clone().expect("local backend database")
     };
+    db.claim_unscoped_pending(&scope.endpoint)?;
+    let since = db.get_cursor_scoped(&scope.endpoint, SYNC_GENERATION)?;
+    let outbox = db.outbox_drain_for_sync(&scope.endpoint)?;
+    let reviews_new = db.unpushed_reviews_for_sync(&scope.endpoint)?;
     let (updates, _) = sync::merge_outbox(&outbox);
     let mut pushed = sync::PushSummary::default();
     let mut accepted = Vec::new();
@@ -2597,54 +2667,34 @@ async fn do_sync_once(
             })
             .collect();
         let response = sync_client.push_body(updates, reviews_new).await?;
-        let Some(a) = lock_for_scope(app, scope) else {
+        if lock_for_scope(app, scope).is_none() {
+            return Ok(None);
+        }
+        let acknowledgements = accepted_push_snapshot(&outbox, &response);
+        accepted = acknowledgements.replay;
+        let pending = db.begin_sync_push_response(
+            &scope.endpoint,
+            &response,
+            &review_keys,
+            &acknowledgements.remove,
+            &acknowledgements.rewrite,
+        )?;
+        let Some(summary) = commit_sync_response(app, scope, pending)? else {
             return Ok(None);
         };
-        pushed =
-            sync::apply_push_result(a.db.as_ref().expect("local backend database"), &response)?;
-        let acknowledgements = accepted_push_snapshot(&outbox, &response);
-        for id in acknowledgements.remove {
-            a.db.as_ref()
-                .expect("local backend database")
-                .outbox_remove_for_sync(&scope.endpoint, id)?;
-        }
-        for (id, payload) in acknowledgements.rewrite {
-            a.db.as_ref()
-                .expect("local backend database")
-                .conn
-                .execute(
-                    "UPDATE outbox SET payload=?1 WHERE id=?2 AND endpoint=?3",
-                    rusqlite::params![serde_json::to_string(&payload)?, id, scope.endpoint],
-                )?;
-        }
-        accepted = acknowledgements.replay;
-        a.db.as_ref()
-            .expect("local backend database")
-            .mark_reviews_pushed_for_sync(&scope.endpoint, &review_keys)?;
+        pushed = summary;
     }
 
     let body = sync_client.pull_body(since).await?;
-    let (pulled, auto_review_keys) = {
-        let Some(a) = lock_for_scope(app, scope) else {
-            return Ok(None);
-        };
-        let pulled = sync::apply_pull_scoped(
-            a.db.as_ref().expect("local backend database"),
-            &scope.endpoint,
-            SYNC_GENERATION,
-            &body,
-        )?;
-        let pending =
-            a.db.as_ref()
-                .expect("local backend database")
-                .outbox_drain_for_sync(&scope.endpoint)?;
-        accepted.extend(pending);
-        a.db.as_ref()
-            .expect("local backend database")
-            .reapply_pending_pr_updates(&accepted)?;
-        let auto_review_keys = pulled.new_pr_keys.clone();
-        (pulled, auto_review_keys)
+    if lock_for_scope(app, scope).is_none() {
+        return Ok(None);
+    }
+    let pending =
+        db.begin_sync_pull_response(&scope.endpoint, SYNC_GENERATION, &body, &accepted)?;
+    let Some(pulled) = commit_sync_response(app, scope, pending)? else {
+        return Ok(None);
     };
+    let auto_review_keys = pulled.new_pr_keys.clone();
     Ok(Some((pulled, pushed, auto_review_keys)))
 }
 
@@ -2763,58 +2813,41 @@ pub(crate) fn assemble_detail(
     repo: &str,
     number: i64,
 ) -> anyhow::Result<Option<DetailSnapshot>> {
-    let (row, review, diff, running, review_log, lang, agent_review) = {
-        let a = app.lock_recover();
-        let row =
-            a.db.as_ref()
-                .expect("local backend database")
-                .get_pr_full(repo, number)?
-                .or_else(|| find_row(&a, repo, number).map(|index| a.rows[index].clone()))
-                .unwrap_or(Value::Null);
-        let review =
-            a.db.as_ref()
-                .expect("local backend database")
-                .get_review(repo, number)?;
-        let diff =
-            a.db.as_ref()
-                .expect("local backend database")
-                .get_diff(repo, number)?;
-        let (running, review_log) = {
-            let slots = a.review_slots.lock_recover();
-            let running = slots.is_running(&a.cfg.active_profile, repo, number);
-            let log = running
-                .then(|| slots.progress(&a.cfg.active_profile, repo, number))
-                .unwrap_or_default();
-            (running, log)
-        };
-        let agent =
-            a.db.as_ref()
-                .expect("local backend database")
-                .load_agent_review(repo, number)?;
-        let findings =
-            a.db.as_ref()
-                .expect("local backend database")
-                .list_agent_findings(repo, number)?;
-        let decisions =
-            a.db.as_ref()
-                .expect("local backend database")
-                .list_agent_decisions(repo, number)?;
-        let agent_review = agent_review_props(
-            agent.as_ref(),
-            &findings,
-            &decisions,
-            row["head_sha"].as_str().unwrap_or(""),
-        );
+    let (db, scope, lang, fallback_row, review_slots) = {
+        let mut a = app.lock_recover();
+        refresh_generation(&mut a);
+        let fallback_row = find_row(&a, repo, number).map(|index| a.rows[index].clone());
         (
-            row,
-            review,
-            diff,
-            running,
-            review_log,
+            a.db.clone().expect("local backend database"),
+            work_scope(&a),
             a.cfg.language.clone(),
-            agent_review,
+            fallback_row,
+            a.review_slots.clone(),
         )
     };
+    let db::DetailData {
+        row,
+        review,
+        diff,
+        agent,
+        findings,
+        decisions,
+    } = db.detail_data(repo, number)?;
+    let row = row.or(fallback_row).unwrap_or(Value::Null);
+    let (running, review_log) = {
+        let slots = review_slots.lock_recover();
+        let running = slots.is_running(&scope.profile, repo, number);
+        let log = running
+            .then(|| slots.progress(&scope.profile, repo, number))
+            .unwrap_or_default();
+        (running, log)
+    };
+    let agent_review = agent_review_props(
+        agent.as_ref(),
+        &findings,
+        &decisions,
+        row["head_sha"].as_str().unwrap_or(""),
+    );
     let head_sha = row["head_sha"].as_str().unwrap_or("").to_string();
     let (convo_json, checks_json) = drawer_extras_json(&row);
     let convo =
@@ -2829,15 +2862,7 @@ pub(crate) fn assemble_detail(
                         dd + f["dels"].as_i64().unwrap_or(0),
                     )
                 });
-                app.lock_recover()
-                    .db
-                    .as_ref()
-                    .expect("local backend database")
-                    .conn
-                    .execute(
-                        "UPDATE prs SET additions=?1, deletions=?2 WHERE repo=?3 AND number=?4",
-                        rusqlite::params![adds, dels, repo, number],
-                    )?;
+                db.set_diff_sums_for_head(repo, number, &head_sha, adds, dels, false)?;
             }
             json
         }
@@ -2860,6 +2885,9 @@ pub(crate) fn assemble_detail(
     } else {
         String::new()
     };
+    if lock_for_scope(app, &scope).is_none() {
+        return Ok(None);
+    }
     Ok(Some(DetailSnapshot {
         panel: PanelData {
             repo: repo.to_string(),
@@ -3033,14 +3061,16 @@ pub(crate) async fn prepare_kimi_context(
     app: &Arc<Mutex<App>>,
     key: crate::kimi_terminal::KimiKey,
 ) -> anyhow::Result<crate::kimi_terminal::PrContext> {
-    prepare_kimi_context_with_pending(app, key, |_| {}).await
+    prepare_kimi_context_with_pending(app, key, |_| {})
+        .await
+        .map(|prepared| prepared.context)
 }
 
 async fn prepare_kimi_context_with_pending(
     app: &Arc<Mutex<App>>,
     key: crate::kimi_terminal::KimiKey,
-    on_pending: impl FnOnce(crate::kimi_terminal::PrContext) + Send,
-) -> anyhow::Result<crate::kimi_terminal::PrContext> {
+    on_pending: impl FnOnce(crate::kimi_terminal::PreparedKimiContext) + Send,
+) -> anyhow::Result<crate::kimi_terminal::PreparedKimiContext> {
     let identity = task_identity(app, &key.repo, key.number);
     let cfg = app.lock_recover().cfg.clone();
     anyhow::ensure!(
@@ -3072,7 +3102,7 @@ async fn prepare_kimi_context_with_pending(
     let cancel = register_cancel(app, &identity.scope);
     let stable =
         fetch_stable_pr_snapshot(&gh, &key.repo, key.number, Some(&cancel), &cfg.language).await?;
-    let context = build_kimi_context_from_stable(
+    let prepared = build_kimi_context_from_stable(
         &cfg,
         &key.repo,
         key.number,
@@ -3087,7 +3117,7 @@ async fn prepare_kimi_context_with_pending(
         lock_for_task(app, &identity).is_some(),
         "Kimi context became stale"
     );
-    Ok(context)
+    Ok(prepared)
 }
 
 async fn build_kimi_context_from_stable(
@@ -3098,9 +3128,9 @@ async fn build_kimi_context_from_stable(
     agent_session_id: Option<String>,
     root: &Path,
     cancel: Arc<AtomicBool>,
-    on_pending: impl FnOnce(crate::kimi_terminal::PrContext) + Send,
-) -> anyhow::Result<crate::kimi_terminal::PrContext> {
-    on_pending(crate::kimi_terminal::PrContext {
+    on_pending: impl FnOnce(crate::kimi_terminal::PreparedKimiContext) + Send,
+) -> anyhow::Result<crate::kimi_terminal::PreparedKimiContext> {
+    let context = crate::kimi_terminal::PrContext {
         repo: repo.to_string(),
         number,
         base_repo: stable.meta["base"]["repo"]["full_name"]
@@ -3117,6 +3147,11 @@ async fn build_kimi_context_from_stable(
         diff: stable.diff.clone(),
         agent_session_id: agent_session_id.clone(),
         git_ready: false,
+    };
+    let repository = crate::kimi_terminal::prepare_pending_context_dir(&context, root)?;
+    on_pending(crate::kimi_terminal::PreparedKimiContext {
+        context,
+        repository,
     });
     let snapshot = ocr::build_ocr_git_snapshot(
         cfg,
@@ -3132,7 +3167,11 @@ async fn build_kimi_context_from_stable(
     let mut context =
         crate::kimi_terminal::PrContext::from_snapshot(&snapshot, &stable.meta, stable.diff);
     context.agent_session_id = agent_session_id;
-    Ok(context)
+    let repository = crate::kimi_terminal::prepare_context_dir(&context, root)?;
+    Ok(crate::kimi_terminal::PreparedKimiContext {
+        context,
+        repository,
+    })
 }
 
 // ── 应用更新 ──
@@ -3251,8 +3290,9 @@ async fn worker(
     {
         tracing::warn!("恢复 agent 队列失败: {error}");
     }
-    let needs_you = load_needs_you_rows(&app);
-    send(&msg_tx, Msg::NeedsYouLoaded(needs_you));
+    if let Some(needs_you) = load_needs_you_rows(&app) {
+        send(&msg_tx, Msg::NeedsYouLoaded(needs_you));
+    }
     pump_agent_reviews(&app, &msg_tx, &cmd_tx, &mut agent_running);
 
     // unbounded channel + recv().await：不在 tokio 工作线程上做 std 阻塞 recv；
@@ -3359,20 +3399,24 @@ async fn worker(
                     (work_scope(&a), a.cfg.token().is_some())
                 };
                 if !has_token {
-                    app.lock_recover().assigned_sync_inflight = false;
-                    send(
+                    send_scoped(
                         &msg_tx,
+                        &app,
+                        &scope,
                         Msg::Status(tr(&lang, "assigned_sync_token_required").into()),
                     );
+                    finish_assigned_sync(&app, &msg_tx, &scope);
                     continue;
                 }
                 let Some(g) = gh.clone() else {
-                    app.lock_recover().assigned_sync_inflight = false;
                     let detail = tr(&lang, "cfg_unconfigured");
-                    send(
+                    send_scoped(
                         &msg_tx,
+                        &app,
+                        &scope,
                         Msg::Status(trf(&lang, "assigned_sync_failed", &[detail])),
                     );
+                    finish_assigned_sync(&app, &msg_tx, &scope);
                     continue;
                 };
                 let app2 = app.clone();
@@ -3380,11 +3424,7 @@ async fn worker(
                 let cmd2 = cmd_tx.clone();
                 tokio::spawn(async move {
                     sync_assigned_prs(&g, &app2, &tx, &cmd2, &scope).await;
-                    if let Some(mut a) = lock_for_scope(&app2, &scope) {
-                        a.assigned_sync_inflight = false;
-                        drop(a);
-                        send_scoped(&tx, &app2, &scope, Msg::StatusBarRefresh);
-                    }
+                    finish_assigned_sync(&app2, &tx, &scope);
                 });
             }
             Cmd::FetchDiff { repo, number } => {
@@ -3662,28 +3702,30 @@ async fn worker(
             Cmd::CopyToProfile { target, keys } => {
                 // 跨档案复制：目标库文件本进程未持有，外部占用由 busy_timeout(3s) 兜底。
                 // 本地 SQLite 微秒级；源档案列表无需刷新（复制不改源）。
-                let result = {
-                    let a = app.lock_recover();
+                let copy = {
+                    let mut a = app.lock_recover();
+                    refresh_generation(&mut a);
                     if target == a.cfg.active_profile {
                         None // UI 名单已排除当前档案，双保险
                     } else {
-                        let dst_path = profile_db_path(&pr_desk_rs::data_dir(), &target);
-                        // 与 SwitchProfile 换库同款：profiles/ 子目录可能尚不存在
-                        if let Some(parent) = dst_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let endpoint = endpoint_for_profile(&a.cfg, &target);
-                        Some(Db::open(&dst_path).and_then(|dst| {
-                            Db::copy_prs_to_scoped(
-                                a.db.as_ref().expect("local backend database"),
-                                &dst,
-                                &endpoint,
-                                &keys,
-                            )
-                        }))
+                        Some((
+                            a.db.clone().expect("local backend database"),
+                            endpoint_for_profile(&a.cfg, &target),
+                            work_scope(&a),
+                        ))
                     }
                 };
-                if let Some(r) = result {
+                let result = copy.map(|(src, endpoint, scope)| {
+                    let dst_path = profile_db_path(&pr_desk_rs::data_dir(), &target);
+                    // 与 SwitchProfile 换库同款：profiles/ 子目录可能尚不存在
+                    if let Some(parent) = dst_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let result = Db::open(&dst_path)
+                        .and_then(|dst| Db::copy_prs_to_scoped(&src, &dst, &endpoint, &keys));
+                    (scope, result)
+                });
+                if let Some((scope, r)) = result {
                     match r {
                         Ok((inserted, skipped, n_reviews)) => {
                             let msg = if skipped > 0 {
@@ -3704,11 +3746,13 @@ async fn worker(
                                     &[&inserted.to_string(), &target, &n_reviews.to_string()],
                                 )
                             };
-                            send(&msg_tx, Msg::Status(msg));
+                            send_scoped(&msg_tx, &app, &scope, Msg::Status(msg));
                         }
                         Err(e) => {
-                            send(
+                            send_scoped(
                                 &msg_tx,
+                                &app,
+                                &scope,
                                 Msg::Status(trf(&lang, "copy_failed", &[&e.to_string()])),
                             );
                         }
@@ -4028,12 +4072,20 @@ async fn worker(
                 }
             }
             Cmd::LoadNeedsYou => {
-                let rows = load_needs_you_rows(&app);
-                send(&msg_tx, Msg::NeedsYouLoaded(rows));
+                if let Some(rows) = load_needs_you_rows(&app) {
+                    send(&msg_tx, Msg::NeedsYouLoaded(rows));
+                }
             }
             Cmd::AgentRunSettled { profile, run_id } => {
                 if let Some(tasks) = agent_running.get_mut(&profile) {
                     tasks.remove(&run_id);
+                }
+                let scope = {
+                    let a = app.lock_recover();
+                    (a.cfg.active_profile == profile).then(|| work_scope(&a))
+                };
+                if let Some(scope) = scope {
+                    reload_rows_scoped(&app, &msg_tx, &scope);
                 }
             }
             Cmd::QueueAutoReviews {
@@ -4586,14 +4638,14 @@ async fn worker(
                                     tracing::warn!("回写 PR 指派人失败 {repo} #{number}: {e}");
                                 }
                                 if !sha.is_empty() {
-                                    let _ = a.db.as_ref().expect("local backend database").conn.execute(
+                                    let _ = a.db.as_ref().expect("local backend database").conn().execute(
                                         "UPDATE prs SET head_sha=?1 WHERE repo=?2 AND number=?3",
                                         rusqlite::params![sha, repo, number],
                                     );
                                     head_sha_out = Some(sha.clone());
                                 }
                                 if gh_state == "merged" || gh_state == "closed" {
-                                    let _ = a.db.as_ref().expect("local backend database").conn.execute(
+                                    let _ = a.db.as_ref().expect("local backend database").conn().execute(
                                     "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3 AND status NOT IN ('merged','closed')",
                                     rusqlite::params![gh_state, repo, number],
                                 );
@@ -4626,7 +4678,7 @@ async fn worker(
                                     }
                                     None => {
                                         if let Some(updated) = updated {
-                                            let _ = a.db.as_ref().expect("local backend database").conn.execute(
+                                            let _ = a.db.as_ref().expect("local backend database").conn().execute(
                                                 "UPDATE prs SET updated_at=?1 WHERE repo=?2 AND number=?3",
                                                 rusqlite::params![updated, repo, number],
                                             );
@@ -4664,7 +4716,7 @@ async fn worker(
                                     return;
                                 };
                                 let decision = derive_review_decision(reviews);
-                                let _ = a.db.as_ref().expect("local backend database").conn.execute(
+                                let _ = a.db.as_ref().expect("local backend database").conn().execute(
                                     "UPDATE prs SET review_decision=?1 WHERE repo=?2 AND number=?3",
                                     rusqlite::params![decision, repo, number],
                                 );
@@ -4705,14 +4757,16 @@ async fn worker(
                                     d + f["dels"].as_i64().unwrap_or(0),
                                 )
                             });
-                            {
+                            if let Some(head_sha) = requested_head.as_deref() {
                                 let Some(a) = lock_for_task(&app, &identity) else {
                                     return;
                                 };
-                                let _ = a.db.as_ref().expect("local backend database").conn.execute(
-                                "UPDATE prs SET additions=?1, deletions=?2 WHERE repo=?3 AND number=?4",
-                                rusqlite::params![adds, dels, repo, number],
-                            );
+                                let _ =
+                                    a.db.as_ref()
+                                        .expect("local backend database")
+                                        .set_diff_sums_for_head(
+                                            &repo, number, head_sha, adds, dels, false,
+                                        );
                             }
                             files_json_out =
                                 Some(serde_json::to_string(files).unwrap_or_else(|_| "[]".into()));
@@ -4977,8 +5031,9 @@ async fn worker(
                     },
                 );
                 send(&msg_tx, Msg::ClosePanel);
-                let needs_you = load_needs_you_rows(&app);
-                send(&msg_tx, Msg::NeedsYouLoaded(needs_you));
+                if let Some(needs_you) = load_needs_you_rows(&app) {
+                    send(&msg_tx, Msg::NeedsYouLoaded(needs_you));
+                }
                 send(
                     &msg_tx,
                     Msg::Status(trf(&lang, "profile_switched", &[&name])),
@@ -5164,7 +5219,9 @@ mod tests {
         };
         let events = Arc::new(Mutex::new(Vec::new()));
         let pending_events = events.clone();
-        let context = build_kimi_context_from_stable(
+        let pending_repository = Arc::new(Mutex::new(None));
+        let pending_repository_out = pending_repository.clone();
+        let prepared = build_kimi_context_from_stable(
             &Config::default(),
             "owner/repo",
             7,
@@ -5173,9 +5230,25 @@ mod tests {
             &workspace,
             Arc::new(AtomicBool::new(false)),
             move |pending| {
-                assert!(!pending.git_ready);
-                assert_eq!(pending.head_sha, head_sha);
-                assert_eq!(pending.agent_session_id.as_deref(), Some("session-42"));
+                assert!(!pending.context.git_ready);
+                assert_eq!(pending.context.head_sha, head_sha);
+                assert_eq!(
+                    pending.context.agent_session_id.as_deref(),
+                    Some("session-42")
+                );
+                assert!(!pending.repository.join(".git").exists());
+                assert_eq!(
+                    std::fs::read_to_string(pending.repository.join("pr-body.md")).unwrap(),
+                    "PR body"
+                );
+                assert!(pending.repository.join("pr.diff").is_file());
+                assert!(pending.repository.join("pr.json").is_file());
+                assert!(
+                    std::fs::read_to_string(pending.repository.join("AGENTS.md"))
+                        .unwrap()
+                        .contains("Git objects are still being prepared")
+                );
+                *pending_repository_out.lock_recover() = Some(pending.repository);
                 pending_events.lock_recover().push("pending");
             },
         )
@@ -5183,20 +5256,33 @@ mod tests {
         .unwrap();
         events.lock_recover().push("ready");
         assert_eq!(events.lock_recover().as_slice(), ["pending", "ready"]);
-        assert!(context.git_ready);
-        let repository = pr_desk_rs::ocr::context_dir_for(
-            "owner/repo",
-            7,
-            &context.base_sha,
-            &context.head_sha,
-            &workspace,
-        )
-        .join("repository");
+        assert!(prepared.context.git_ready);
+        let repository = prepared.repository;
+        assert_eq!(
+            pending_repository.lock_recover().as_deref(),
+            Some(repository.as_path())
+        );
+        assert_eq!(
+            repository,
+            pr_desk_rs::ocr::context_dir_for(
+                "owner/repo",
+                7,
+                &prepared.context.base_sha,
+                &prepared.context.head_sha,
+                &workspace,
+            )
+            .join("repository")
+        );
         assert!(repository.join(".git").is_file());
+        assert!(
+            !std::fs::read_to_string(repository.join("AGENTS.md"))
+                .unwrap()
+                .contains("Git objects are still being prepared")
+        );
         assert_eq!(
             git(
                 &repository,
-                &["show", &format!("{}:file.txt", context.head_sha)]
+                &["show", &format!("{}:file.txt", prepared.context.head_sha)]
             ),
             "head"
         );
@@ -5308,6 +5394,38 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn assigned_early_failure_clears_busy_and_invalidates_bootstrap() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        app.lock_recover().assigned_sync_inflight = true;
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, handle) = spawn_headless(app.clone(), msg_tx, PathBuf::new());
+        cmd_tx.send(Cmd::SyncAssigned).unwrap();
+        let mut saw_status = false;
+        let mut saw_refresh = false;
+        for _ in 0..4 {
+            match msg_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+            {
+                Msg::Status(_) => saw_status = true,
+                Msg::StatusBarRefresh => {
+                    saw_refresh = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_status);
+        assert!(saw_refresh);
+        assert!(!app.lock_recover().assigned_sync_inflight);
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
@@ -5577,6 +5695,56 @@ mod tests {
     }
 
     #[test]
+    fn scoped_sends_hold_the_generation_guard_until_enqueue() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        app.lock_recover().cfg.active_profile = "send-atomic-test".into();
+        let identity = task_identity(&app, "o/r", 1);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        SEND_TEST_HOOK
+            .set(Box::new(move |scope| {
+                if scope.profile == "send-atomic-test" {
+                    entered_tx.send(()).unwrap();
+                    release_rx.lock_recover().recv().unwrap();
+                }
+            }))
+            .ok();
+
+        for task_message in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let handle = {
+                let app = app.clone();
+                let identity = identity.clone();
+                std::thread::spawn(move || {
+                    if task_message {
+                        send_task(&tx, &app, &identity, Msg::StatusBarRefresh)
+                    } else {
+                        send_scoped(
+                            &tx,
+                            &app,
+                            &identity.scope,
+                            Msg::Rows(vec![serde_json::json!({"head_sha": "old"})]),
+                        )
+                    }
+                })
+            };
+            entered_rx.recv().unwrap();
+            assert!(app.try_lock().is_err());
+            release_tx.send(()).unwrap();
+            assert!(handle.join().unwrap());
+            if task_message {
+                assert!(matches!(rx.recv().unwrap(), Msg::StatusBarRefresh));
+            } else {
+                assert!(matches!(rx.recv().unwrap(), Msg::Rows(_)));
+            }
+        }
+    }
+
+    #[test]
     fn auto_review_pump_discards_stale_generation_completely() {
         let app = Arc::new(Mutex::new(App::new(
             Config::default(),
@@ -5683,7 +5851,7 @@ mod tests {
         assert_eq!(
             a.db.as_ref()
                 .expect("local backend database")
-                .conn
+                .conn()
                 .query_row(
                     "SELECT COUNT(*) FROM outbox WHERE generation<>0",
                     [],
@@ -5847,6 +6015,170 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert!(!requests[0].contains("since="));
         assert!(requests[1].contains("since=cursor-1"));
+    }
+
+    #[test]
+    fn sync_push_and_pull_roll_back_after_profile_aba() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        app.lock_recover().cfg.active_profile = "sync-aba-test".into();
+        let scope = work_scope(&app.lock_recover());
+        let db = app.lock_recover().db.clone().unwrap();
+        db.upsert_pr(&serde_json::json!({
+            "repo": "o/r", "number": 1, "status": "pending", "head_sha": "h1"
+        }))
+        .unwrap();
+        db.local_pr_update_scoped(
+            &scope.endpoint,
+            SYNC_GENERATION,
+            "o/r",
+            1,
+            "pinned",
+            &serde_json::json!(1),
+        )
+        .unwrap();
+        let outbox = db.outbox_drain_for_sync(&scope.endpoint).unwrap();
+        let response = serde_json::json!({
+            "applied": [],
+            "conflicts": [{
+                "repo": "o/r", "number": 1,
+                "server_values": {"status": "reviewed"}
+            }]
+        });
+        let pending = db
+            .begin_sync_push_response(&scope.endpoint, &response, &[], &[outbox[0].0], &[])
+            .unwrap();
+        {
+            let mut a = app.lock_recover();
+            a.cfg.active_profile = "other".into();
+            bump_generation(&mut a);
+            a.cfg.active_profile = "sync-aba-test".into();
+            bump_generation(&mut a);
+        }
+        assert!(
+            commit_sync_response(&app, &scope, pending)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.get_pr_full("o/r", 1).unwrap().unwrap()["status"],
+            "pending"
+        );
+        assert_eq!(db.outbox_drain_for_sync(&scope.endpoint).unwrap().len(), 1);
+
+        let body = serde_json::json!({
+            "prs": [{"repo": "o/r", "number": 2, "title": "stale", "head_sha": "h2"}],
+            "reviews": [], "todos": [], "server_time": "stale-cursor"
+        });
+        let pending = db
+            .begin_sync_pull_response(&scope.endpoint, SYNC_GENERATION, &body, &[])
+            .unwrap();
+        assert!(
+            commit_sync_response(&app, &scope, pending)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!db.pr_exists("o/r", 2).unwrap());
+        assert!(
+            db.get_cursor_scoped(&scope.endpoint, SYNC_GENERATION)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sync_commit_rolls_back_instead_of_waiting_for_busy_app() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        let scope = work_scope(&app.lock_recover());
+        let db = app.lock_recover().db.clone().unwrap();
+        let body = serde_json::json!({
+            "prs": [{"repo": "o/r", "number": 3, "title": "retry", "head_sha": "h3"}],
+            "reviews": [], "todos": [], "server_time": "cursor-3"
+        });
+        let pending = db
+            .begin_sync_pull_response(&scope.endpoint, SYNC_GENERATION, &body, &[])
+            .unwrap();
+        let a = app.lock_recover();
+        assert!(
+            commit_sync_response(&app, &scope, pending)
+                .unwrap()
+                .is_none()
+        );
+        drop(a);
+        assert!(!db.pr_exists("o/r", 3).unwrap());
+    }
+
+    #[test]
+    fn sync_commit_is_ordered_before_a_later_generation_change() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        app.lock_recover().cfg.active_profile = "sync-commit-order-test".into();
+        let scope = work_scope(&app.lock_recover());
+        let db = app.lock_recover().db.clone().unwrap();
+        let body = serde_json::json!({
+            "prs": [{"repo": "o/r", "number": 1, "title": "committed", "head_sha": "h1"}],
+            "reviews": [], "todos": [], "server_time": "cursor-1"
+        });
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        SYNC_COMMIT_TEST_HOOK
+            .set(Box::new(move |scope| {
+                if scope.profile == "sync-commit-order-test" {
+                    entered_tx.send(()).unwrap();
+                    release_rx.lock_recover().recv().unwrap();
+                }
+            }))
+            .ok();
+        let commit = {
+            let app = app.clone();
+            let scope = scope.clone();
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let pending = db
+                    .begin_sync_pull_response(&scope.endpoint, SYNC_GENERATION, &body, &[])
+                    .unwrap();
+                commit_sync_response(&app, &scope, pending).unwrap()
+            })
+        };
+        entered_rx.recv().unwrap();
+        assert!(app.try_lock().is_ok());
+        assert!(SYNC_RESPONSE_COMMIT.try_write().is_err());
+
+        let (switch_started_tx, switch_started_rx) = mpsc::channel();
+        let (switch_done_tx, switch_done_rx) = mpsc::channel();
+        let switch = {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                switch_started_tx.send(()).unwrap();
+                let mut a = app.lock_recover();
+                a.cfg.active_profile = "other".into();
+                bump_generation(&mut a);
+                a.cfg.active_profile = "sync-commit-order-test".into();
+                bump_generation(&mut a);
+                drop(a);
+                switch_done_tx.send(()).unwrap();
+            })
+        };
+        switch_started_rx.recv().unwrap();
+        assert!(switch_done_rx.try_recv().is_err());
+        release_tx.send(()).unwrap();
+        assert!(commit.join().unwrap().is_some());
+        switch.join().unwrap();
+        switch_done_rx.recv().unwrap();
+        assert!(db.pr_exists("o/r", 1).unwrap());
+        assert_ne!(
+            scope.generation,
+            app.lock_recover().profile_generation,
+            "the ABA switch must complete after the already-validated commit"
+        );
     }
 
     #[test]
@@ -6142,6 +6474,84 @@ mod tests {
         assert!(matches!(msg_rx.try_recv().unwrap(), Msg::DiffParsed { .. }));
     }
 
+    fn while_db_locked_assert_app_lock_free<T>(
+        app: &Arc<Mutex<App>>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T
+    where
+        T: Send + 'static,
+    {
+        let db = app
+            .lock_recover()
+            .db
+            .clone()
+            .expect("local backend database");
+        let connection = db.conn();
+        let (started_tx, started_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            work()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let app_lock_free = app.try_lock().is_ok();
+        drop(connection);
+        let result = handle.join().unwrap();
+        assert!(app_lock_free, "DB wait must not hold the App mutex");
+        result
+    }
+
+    #[test]
+    fn db_reads_wait_without_holding_app_lock() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        app.lock_recover()
+            .db
+            .as_ref()
+            .expect("local backend database")
+            .upsert_pr(&serde_json::json!({
+                "repo": "o/r", "number": 7, "title": "cached", "author": "a",
+                "head_sha": "h1", "priority": 3, "status": "pending"
+            }))
+            .unwrap();
+
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let app2 = app.clone();
+        while_db_locked_assert_app_lock_free(&app, move || {
+            reload_rows_global_impl(&app2, move |msg| msg_tx.send(msg).unwrap());
+        });
+        assert!(matches!(msg_rx.try_recv().unwrap(), Msg::Rows(_)));
+
+        let app2 = app.clone();
+        let snapshot = while_db_locked_assert_app_lock_free(&app, move || {
+            assemble_detail(&app2, "o/r", 7).unwrap().unwrap()
+        });
+        assert_eq!(snapshot.panel.title, "cached");
+        assert_eq!(snapshot.panel.priority, 3);
+    }
+
+    #[test]
+    fn sync_response_sql_waits_without_holding_app_lock() {
+        let app = Arc::new(Mutex::new(App::new(
+            Config::default(),
+            Db::open_memory().unwrap(),
+        )));
+        let app2 = app.clone();
+        while_db_locked_assert_app_lock_free(&app, move || {
+            let db = app2.lock_recover().db.clone().unwrap();
+            let body = serde_json::json!({
+                "prs": [{"repo": "o/r", "number": 9, "title": "rollback", "head_sha": "h1"}],
+                "reviews": [], "todos": [], "server_time": "cursor"
+            });
+            let pending = db.begin_sync_pull_response("", 0, &body, &[]).unwrap();
+            drop(pending);
+        });
+        let db = app.lock_recover().db.clone().unwrap();
+        assert!(!db.pr_exists("o/r", 9).unwrap());
+    }
+
     #[test]
     fn needs_you_preserves_clarification_kind() {
         let app = Arc::new(Mutex::new(App::new(
@@ -6176,7 +6586,7 @@ mod tests {
             .unwrap();
         assert!(db.apply_agent_report(run_id, &report).unwrap());
         drop(guard);
-        let rows = load_needs_you_rows(&app);
+        let rows = load_needs_you_rows(&app).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "decision");
         assert_eq!(rows[0].decision_kind, "clarification");
@@ -6222,7 +6632,7 @@ mod tests {
     }
 
     fn insert_agent_command_records(db: &Db, number: i64) -> (i64, i64) {
-        db.conn
+        db.conn()
             .execute(
                 "INSERT INTO agent_findings(
                     repo, number, fingerprint, severity, path, title, status, human_status
@@ -6230,8 +6640,8 @@ mod tests {
                 rusqlite::params![number],
             )
             .unwrap();
-        let finding_id = db.conn.last_insert_rowid();
-        db.conn
+        let finding_id = db.conn().last_insert_rowid();
+        db.conn()
             .execute(
                 "INSERT INTO agent_decisions(
                     repo, number, kind, title, context, options_json, status
@@ -6239,7 +6649,7 @@ mod tests {
                 rusqlite::params![number],
             )
             .unwrap();
-        (finding_id, db.conn.last_insert_rowid())
+        (finding_id, db.conn().last_insert_rowid())
     }
 
     #[test]

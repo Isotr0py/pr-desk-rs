@@ -18,6 +18,7 @@ use crate::state::*;
 /// 打开设置：回填当前配置与后端表单；本地模式同时重读自定义评审模板。
 pub fn open_settings(app: &mut EguiApp) {
     let cfg = app.app.lock_recover().cfg.clone();
+    app.s_backend_name = cfg.remote_backend_name.clone();
     app.s_backend_url = cfg.remote_backend_url.clone();
     app.s_backend_token = cfg.remote_backend_token.clone();
     // 首启兜底：default 档未配置且无自定义档案时，编辑目标停在 local 会把
@@ -71,6 +72,25 @@ fn dialog_err(app: &mut EguiApp, msg: String) {
     app.dialog_error = msg;
 }
 
+fn preserve_active_remote_backend(
+    active: Option<&pr_desk_rs::config::RemoteBackend>,
+    candidate: &mut pr_desk_rs::config::Config,
+) -> Result<(), &'static str> {
+    let Some(active) = active else {
+        return Ok(());
+    };
+    if candidate.remote_backend_name == active.name
+        && (candidate.remote_backend_url != active.url
+            || candidate.remote_backend_token != active.token)
+    {
+        return Err("backend_active_save_requires_retry");
+    }
+    candidate.remote_backend_name = active.name.clone();
+    candidate.remote_backend_url = active.url.clone();
+    candidate.remote_backend_token = active.token.clone();
+    Ok(())
+}
+
 /// 保存设置。返回 true = 成功（调用方关弹窗）；false = 失败（错误已落内联行）。
 fn save_settings(app: &mut EguiApp) -> bool {
     let repos: Vec<String> = app
@@ -101,11 +121,24 @@ fn save_settings(app: &mut EguiApp) -> bool {
             return false;
         }
     }
+    let remote_backend_name = app.s_backend_name.trim().to_string();
+    let remote_backend_url = app.s_backend_url.trim().to_string();
+    let remote_backend_token = app.s_backend_token.trim().to_string();
+    if !pr_desk_rs::config::valid_profile_name(&remote_backend_name) {
+        let key = if remote_backend_name.is_empty() {
+            "backend_name_required"
+        } else {
+            "backend_name_invalid"
+        };
+        dialog_err(app, tr(&lang, key).into());
+        return false;
+    }
     #[allow(clippy::type_complexity)]
     let (
         backend_mode,
-        remote_backend_url,
-        remote_backend_token,
+        remote_backends,
+        saved_backend_name,
+        active_remote_backend,
         theme,
         language,
         mut profiles,
@@ -126,8 +159,15 @@ fn save_settings(app: &mut EguiApp) -> bool {
         // 活到整条 let 语句结束，同线程第二次 lock 即自死锁（一保存设置就卡死）
         (
             a.cfg.backend_mode.clone(),
-            a.cfg.remote_backend_url.clone(),
-            a.cfg.remote_backend_token.clone(),
+            a.cfg.remote_backends.clone(),
+            a.cfg.remote_backend_name.clone(),
+            app.remote_backend_active_name
+                .as_ref()
+                .map(|name| pr_desk_rs::config::RemoteBackend {
+                    name: name.clone(),
+                    url: a.cfg.remote_backend_url.clone(),
+                    token: a.cfg.remote_backend_token.clone(),
+                }),
             a.cfg.theme.clone(),
             a.cfg.language.clone(),
             a.cfg.profiles.clone(),
@@ -171,10 +211,12 @@ fn save_settings(app: &mut EguiApp) -> bool {
             }
         }
     }
-    let new_cfg = pr_desk_rs::config::Config {
+    let mut new_cfg = pr_desk_rs::config::Config {
         backend_mode,
-        remote_backend_url,
-        remote_backend_token,
+        remote_backend_url: remote_backend_url.clone(),
+        remote_backend_token: remote_backend_token.clone(),
+        remote_backends,
+        remote_backend_name: saved_backend_name,
         server_url,
         sync_token,
         astrbot_api_key: ak_s,
@@ -219,6 +261,18 @@ fn save_settings(app: &mut EguiApp) -> bool {
         window_height,
         panel_width,
     };
+    if let Err(e) = new_cfg.upsert_remote_backend(
+        &remote_backend_name,
+        &remote_backend_url,
+        &remote_backend_token,
+    ) {
+        dialog_err(app, e.to_string());
+        return false;
+    }
+    if let Err(key) = preserve_active_remote_backend(active_remote_backend.as_ref(), &mut new_cfg) {
+        dialog_err(app, tr(&lang, key).into());
+        return false;
+    }
     if let Err(e) = app.save_config(&new_cfg) {
         dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
         return false;
@@ -265,7 +319,7 @@ fn save_settings(app: &mut EguiApp) -> bool {
 pub(crate) fn profile_add(app: &mut EguiApp) -> bool {
     let name = app.add_profile_name.trim().to_string();
     let lang = app.lang();
-    {
+    let cfg = {
         let mut a = app.app.lock_recover();
         if !pr_desk_rs::config::valid_profile_name(&name) {
             drop(a);
@@ -290,14 +344,18 @@ pub(crate) fn profile_add(app: &mut EguiApp) -> bool {
             sync_token: default.sync_token,
             api_key: default.api_key,
         });
-        if let Err(e) = app.save_config(&a.cfg) {
-            a.cfg.profiles.retain(|p| p.name != name);
-            drop(a);
-            dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
-            return false;
-        }
-        app.profile_names = a.cfg.profile_names();
+        a.cfg.clone()
+    };
+    if let Err(e) = app.save_config(&cfg) {
+        app.app
+            .lock_recover()
+            .cfg
+            .profiles
+            .retain(|p| p.name != name);
+        dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
+        return false;
     }
+    app.profile_names = cfg.profile_names();
     app.dialog_error.clear(); // 成功：清掉之前的内联错误
     crate::worker::send_msg(Msg::Status(trf(&lang, "profile_added", &[&name])));
     true
@@ -307,7 +365,7 @@ pub(crate) fn profile_add(app: &mut EguiApp) -> bool {
 fn profile_remove(app: &mut EguiApp) {
     let name = app.settings_profile.trim().to_string();
     let lang = app.lang();
-    {
+    let (cfg, backup) = {
         let mut a = app.app.lock_recover();
         let removable = !pr_desk_rs::config::is_reserved_profile_name(&name)
             && a.cfg.profiles.iter().any(|p| p.name == name)
@@ -319,14 +377,14 @@ fn profile_remove(app: &mut EguiApp) {
         }
         let backup = a.cfg.profiles.clone();
         a.cfg.profiles.retain(|p| p.name != name);
-        if let Err(e) = app.save_config(&a.cfg) {
-            a.cfg.profiles = backup;
-            drop(a);
-            dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
-            return;
-        }
-        app.profile_names = a.cfg.profile_names();
+        (a.cfg.clone(), backup)
+    };
+    if let Err(e) = app.save_config(&cfg) {
+        app.app.lock_recover().cfg.profiles = backup;
+        dialog_err(app, trf(&lang, "cfg_save_failed", &[&e.to_string()]));
+        return;
     }
+    app.profile_names = cfg.profile_names();
     // 被删的正是设置页在编辑的档案：编辑目标回到 local（回填三字段）
     app.settings_profile = "local".into();
     let (s, t, ak) = {
@@ -351,7 +409,10 @@ fn settings_profile_focus(app: &mut EguiApp) {
     app.s_ak = ak;
 }
 
-fn start_web(app: &mut EguiApp) {
+fn start_web(app: &mut EguiApp, ctx: &egui::Context) {
+    if app.web_stopping() {
+        return;
+    }
     let lang = app.lang();
     app.dialog_error.clear();
     let local_only = {
@@ -390,7 +451,8 @@ fn start_web(app: &mut EguiApp) {
         return;
     }
     if let Some(server) = app.web_server.take() {
-        let _ = server.stop();
+        app.stop_web_server(server, Some(ctx));
+        return;
     }
     let server = match crate::web::start_embedded(
         app.app.clone(),
@@ -412,7 +474,7 @@ fn start_web(app: &mut EguiApp) {
     cfg.web_token = token.clone();
     cfg.web_kimi_enabled = app.s_web_kimi;
     if let Err(error) = app.save_config(&cfg) {
-        let _ = server.stop();
+        app.stop_web_server(server, Some(ctx));
         dialog_err(app, trf(&lang, "cfg_save_failed", &[&error.to_string()]));
         return;
     }
@@ -423,14 +485,9 @@ fn start_web(app: &mut EguiApp) {
     app.dialog_error.clear();
 }
 
-fn stop_web(app: &mut EguiApp) {
-    let lang = app.lang();
+fn stop_web(app: &mut EguiApp, ctx: &egui::Context) {
     app.dialog_error.clear();
-    if let Some(server) = app.web_server.take()
-        && let Err(error) = server.stop()
-    {
-        dialog_err(app, trf(&lang, "web_stop_failed", &[&error.to_string()]));
-    }
+    app.stop_web(ctx);
 }
 
 pub fn settings_window(app: &mut EguiApp, ctx: &egui::Context) {
@@ -537,12 +594,146 @@ fn default_import_profile_name(source: &Path) -> String {
     name
 }
 
+fn fill_backend_form(app: &mut EguiApp, backend: Option<pr_desk_rs::config::RemoteBackend>) {
+    if let Some(backend) = backend {
+        app.s_backend_name = backend.name;
+        app.s_backend_url = backend.url;
+        app.s_backend_token = backend.token;
+    } else {
+        app.s_backend_name.clear();
+        app.s_backend_url.clear();
+        app.s_backend_token.clear();
+    }
+}
+
+fn select_backend_connection(app: &mut EguiApp, name: &str) {
+    let mut cfg = app.app.lock_recover().cfg.clone();
+    if cfg.select_remote_backend(name).is_ok() {
+        fill_backend_form(
+            app,
+            Some(pr_desk_rs::config::RemoteBackend {
+                name: cfg.remote_backend_name,
+                url: cfg.remote_backend_url,
+                token: cfg.remote_backend_token,
+            }),
+        );
+        app.dialog_error.clear();
+    }
+}
+
+fn save_backend_connection(app: &mut EguiApp) {
+    let lang = app.lang();
+    let name = app.s_backend_name.trim().to_string();
+    let url = app.s_backend_url.trim().to_string();
+    let token = app.s_backend_token.trim().to_string();
+    if !pr_desk_rs::config::valid_profile_name(&name) {
+        let key = if name.is_empty() {
+            "backend_name_required"
+        } else {
+            "backend_name_invalid"
+        };
+        dialog_err(app, tr(&lang, key).into());
+        return;
+    }
+    let mut cfg = app.app.lock_recover().cfg.clone();
+    let active_remote_backend =
+        app.remote_backend_active_name
+            .as_ref()
+            .map(|name| pr_desk_rs::config::RemoteBackend {
+                name: name.clone(),
+                url: cfg.remote_backend_url.clone(),
+                token: cfg.remote_backend_token.clone(),
+            });
+    if let Err(error) = cfg.upsert_remote_backend(&name, &url, &token) {
+        dialog_err(app, error.to_string());
+        return;
+    }
+    if let Err(key) = preserve_active_remote_backend(active_remote_backend.as_ref(), &mut cfg) {
+        dialog_err(app, tr(&lang, key).into());
+        return;
+    }
+    if let Err(error) = app.save_config(&cfg) {
+        dialog_err(app, trf(&lang, "cfg_save_failed", &[&error.to_string()]));
+        return;
+    }
+    app.app.lock_recover().cfg = cfg;
+    fill_backend_form(
+        app,
+        Some(pr_desk_rs::config::RemoteBackend {
+            name: name.clone(),
+            url,
+            token,
+        }),
+    );
+    app.dialog_error.clear();
+    crate::worker::send_msg(Msg::Status(trf(
+        &lang,
+        "backend_connection_saved",
+        &[&name],
+    )));
+}
+
+fn next_backend_after_removal(
+    backends: &[pr_desk_rs::config::RemoteBackend],
+    removed_index: usize,
+) -> Option<pr_desk_rs::config::RemoteBackend> {
+    (!backends.is_empty()).then(|| backends[removed_index.min(backends.len() - 1)].clone())
+}
+
+fn backend_connection_in_use(active_name: Option<&str>, name: &str) -> bool {
+    active_name == Some(name)
+}
+
+fn remove_backend_connection(app: &mut EguiApp) {
+    let lang = app.lang();
+    let name = app.s_backend_name.trim().to_string();
+    let mut cfg = app.app.lock_recover().cfg.clone();
+    let Some(removed_index) = cfg
+        .remote_backends
+        .iter()
+        .position(|backend| backend.name == name)
+    else {
+        return;
+    };
+    let selected_was_current = cfg.remote_backend_name == name;
+    if backend_connection_in_use(app.remote_backend_active_name.as_deref(), &name) {
+        dialog_err(app, tr(&lang, "backend_delete_active").into());
+        return;
+    }
+    if let Err(error) = cfg.remove_remote_backend(&name) {
+        dialog_err(app, error.to_string());
+        return;
+    }
+    let next = if selected_was_current {
+        (!cfg.remote_backend_name.is_empty()).then(|| pr_desk_rs::config::RemoteBackend {
+            name: cfg.remote_backend_name.clone(),
+            url: cfg.remote_backend_url.clone(),
+            token: cfg.remote_backend_token.clone(),
+        })
+    } else {
+        next_backend_after_removal(&cfg.remote_backends, removed_index)
+    };
+    if let Err(error) = app.save_config(&cfg) {
+        dialog_err(app, trf(&lang, "cfg_save_failed", &[&error.to_string()]));
+        return;
+    }
+    app.app.lock_recover().cfg = cfg;
+    fill_backend_form(app, next);
+    app.del_confirm = None;
+    app.dialog_error.clear();
+    crate::worker::send_msg(Msg::Status(trf(&lang, "backend_removed", &[&name])));
+}
+
 fn tab_backend(app: &mut EguiApp, ui: &mut egui::Ui, ctx: &egui::Context, lang: &str) {
     ui.heading(tr(lang, "backend_title"));
     ui.weak(tr(lang, "backend_hint"));
-    let (remote, connected) = {
+    let (remote, connected, backends) = {
         let a = app.app.lock_recover();
-        (a.cfg.backend_mode == "remote", a.remote_connected)
+        (
+            a.cfg.backend_mode == "remote",
+            a.remote_connected,
+            a.cfg.remote_backends.clone(),
+        )
     };
     ui.horizontal_wrapped(|ui| {
         ui.strong(tr(
@@ -559,36 +750,104 @@ fn tab_backend(app: &mut EguiApp, ui: &mut egui::Ui, ctx: &egui::Context, lang: 
             ui.label(app.app.lock_recover().cfg.remote_backend_url.clone());
         }
     });
-    field(ui, tr(lang, "backend_url"), |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.s_backend_url)
-                .hint_text("https://backend.example.test")
-                .desired_width(f32::INFINITY),
-        );
-    });
-    field(ui, tr(lang, "backend_token"), |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.s_backend_token)
-                .password(true)
-                .hint_text(tr(lang, "backend_token_hint"))
-                .desired_width(f32::INFINITY),
-        );
+    let connecting = app.remote_connection_in_progress();
+    ui.add_enabled_ui(!connecting, |ui| {
+        field(ui, tr(lang, "backend_saved_servers"), |ui| {
+            egui::ComboBox::from_id_salt("saved-remote-backends")
+                .selected_text(app.s_backend_name.clone())
+                .show_ui(ui, |ui| {
+                    for backend in &backends {
+                        if ui
+                            .selectable_label(app.s_backend_name == backend.name, &backend.name)
+                            .clicked()
+                        {
+                            select_backend_connection(app, &backend.name);
+                        }
+                    }
+                });
+        });
+        field(ui, tr(lang, "backend_name"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.s_backend_name)
+                    .hint_text(tr(lang, "backend_name_hint"))
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        field(ui, tr(lang, "backend_url"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.s_backend_url)
+                    .hint_text("https://backend.example.test")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        field(ui, tr(lang, "backend_token"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.s_backend_token)
+                    .password(true)
+                    .hint_text(tr(lang, "backend_token_hint"))
+                    .desired_width(f32::INFINITY),
+            );
+        });
     });
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button(tr(
-                lang,
-                if remote {
-                    "backend_retry"
-                } else {
-                    "backend_connect"
-                },
-            ))
+            .add_enabled(
+                !connecting,
+                egui::Button::new(tr(lang, "backend_save_connection")),
+            )
+            .clicked()
+        {
+            save_backend_connection(app);
+        }
+        let name = app.s_backend_name.trim().to_string();
+        let saved = backends.iter().any(|backend| backend.name == name);
+        let confirm_key = format!("backend:{name}");
+        let confirming = matches!(&app.del_confirm, Some((key, at)) if *key == confirm_key && at.elapsed().as_secs() < 3);
+        let label = if confirming {
+            tr(lang, "backend_delete_confirm")
+        } else {
+            tr(lang, "backend_delete")
+        };
+        if ui
+            .add_enabled(saved && !connecting, egui::Button::new(label))
+            .clicked()
+        {
+            if confirming {
+                remove_backend_connection(app);
+            } else {
+                app.del_confirm = Some((confirm_key, Instant::now()));
+            }
+        }
+        if confirming {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    });
+    ui.weak(tr(lang, "backend_save_connection_hint"));
+    if connecting {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tr(lang, "backend_connecting"));
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !connecting,
+                egui::Button::new(tr(
+                    lang,
+                    if remote {
+                        "backend_retry"
+                    } else {
+                        "backend_connect"
+                    },
+                )),
+            )
             .clicked()
         {
             app.connect_remote(ctx);
         }
-        if remote && ui.button(tr(lang, "backend_disconnect")).clicked() {
+        if (remote || connecting) && ui.button(tr(lang, "backend_disconnect")).clicked() {
             app.disconnect_remote(ctx);
         }
     });
@@ -1116,18 +1375,28 @@ fn tab_web(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
         .web_server
         .as_ref()
         .is_some_and(|server| server.is_running());
+    let stopping = app.web_stopping();
     let url = app.web_server.as_ref().map(|server| server.url());
     let runtime_error = app.web_server.as_ref().and_then(|server| server.error());
     ui.weak(tr(lang, "web_hint"));
     ui.horizontal(|ui| {
-        ui.strong(tr(
-            lang,
-            if running {
-                "web_running"
+        if stopping {
+            ui.spinner();
+            ui.strong(if lang == "zh" {
+                "正在停止"
             } else {
-                "web_stopped"
-            },
-        ));
+                "Stopping"
+            });
+        } else {
+            ui.strong(tr(
+                lang,
+                if running {
+                    "web_running"
+                } else {
+                    "web_stopped"
+                },
+            ));
+        }
         if running && let Some(url) = url {
             ui.hyperlink(url);
         }
@@ -1135,7 +1404,7 @@ fn tab_web(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
     if let Some(error) = runtime_error {
         ui.colored_label(egui::Color32::from_rgb(209, 36, 47), error);
     }
-    ui.add_enabled_ui(!running, |ui| {
+    ui.add_enabled_ui(!running && !stopping, |ui| {
         field(ui, tr(lang, "web_bind"), |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut app.s_web_bind)
@@ -1163,7 +1432,7 @@ fn tab_web(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
                     ui.ctx().copy_text(app.s_web_token.clone());
                 }
                 ui.add_enabled(
-                    !running,
+                    !running && !stopping,
                     egui::TextEdit::singleline(&mut app.s_web_token)
                         .password(true)
                         .hint_text(tr(lang, "web_token_placeholder"))
@@ -1173,19 +1442,22 @@ fn tab_web(app: &mut EguiApp, ui: &mut egui::Ui, lang: &str) {
         );
     });
     ui.weak(tr(lang, "web_token_hint"));
-    ui.add_enabled_ui(!running, |ui| {
+    ui.add_enabled_ui(!running && !stopping, |ui| {
         ui.checkbox(&mut app.s_web_kimi, tr(lang, "web_enable_kimi"));
     });
     ui.weak(tr(lang, "web_kimi_warning"));
     ui.add_space(6.0);
     if ui
-        .button(tr(lang, if running { "web_stop" } else { "web_start" }))
+        .add_enabled(
+            !stopping,
+            egui::Button::new(tr(lang, if running { "web_stop" } else { "web_start" })),
+        )
         .clicked()
     {
         if running {
-            stop_web(app);
+            stop_web(app, ui.ctx());
         } else {
-            start_web(app);
+            start_web(app, ui.ctx());
         }
     }
 }
@@ -1223,4 +1495,109 @@ pub fn onboarding_window(app: &mut EguiApp, ctx: &egui::Context) {
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend(name: &str) -> pr_desk_rs::config::RemoteBackend {
+        pr_desk_rs::config::RemoteBackend {
+            name: name.into(),
+            url: "https://backend.example.test".into(),
+            token: String::new(),
+        }
+    }
+
+    #[test]
+    fn backend_removal_selects_neighbor_or_clears_form() {
+        let remaining = vec![backend("alpha"), backend("gamma")];
+        assert_eq!(
+            next_backend_after_removal(&remaining, 1).map(|backend| backend.name),
+            Some("gamma".into())
+        );
+
+        let remaining = vec![backend("alpha"), backend("beta")];
+        assert_eq!(
+            next_backend_after_removal(&remaining, 2).map(|backend| backend.name),
+            Some("beta".into())
+        );
+        assert_eq!(next_backend_after_removal(&[], 0), None);
+    }
+
+    #[test]
+    fn backend_removal_tracks_active_session_not_saved_selection() {
+        assert!(backend_connection_in_use(Some("alpha"), "alpha"));
+        assert!(!backend_connection_in_use(Some("alpha"), "beta"));
+        assert!(!backend_connection_in_use(None, "alpha"));
+    }
+
+    #[test]
+    fn saving_other_backend_preserves_active_remote_mirror() {
+        let active = pr_desk_rs::config::RemoteBackend {
+            name: "alpha".into(),
+            url: "https://alpha.example.test".into(),
+            token: "alpha-token".into(),
+        };
+        let mut candidate = pr_desk_rs::config::Config::default();
+        candidate.remote_backends.push(active.clone());
+        candidate.select_remote_backend("alpha").unwrap();
+        candidate
+            .upsert_remote_backend("beta", "https://beta.example.test", "beta-token")
+            .unwrap();
+
+        preserve_active_remote_backend(Some(&active), &mut candidate).unwrap();
+
+        assert_eq!(candidate.remote_backend_name, active.name);
+        assert_eq!(candidate.remote_backend_url, active.url);
+        assert_eq!(candidate.remote_backend_token, active.token);
+        assert_eq!(candidate.remote_backends[0], active);
+        assert_eq!(
+            candidate.remote_backends[1],
+            pr_desk_rs::config::RemoteBackend {
+                name: "beta".into(),
+                url: "https://beta.example.test".into(),
+                token: "beta-token".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn saving_modified_active_backend_requires_retry() {
+        let active = pr_desk_rs::config::RemoteBackend {
+            name: "alpha".into(),
+            url: "https://alpha.example.test".into(),
+            token: "alpha-token".into(),
+        };
+        for (url, token) in [
+            ("https://changed.example.test", "alpha-token"),
+            ("https://alpha.example.test", "changed-token"),
+        ] {
+            let mut candidate = pr_desk_rs::config::Config::default();
+            candidate
+                .upsert_remote_backend(&active.name, url, token)
+                .unwrap();
+
+            assert_eq!(
+                preserve_active_remote_backend(Some(&active), &mut candidate),
+                Err("backend_active_save_requires_retry")
+            );
+            assert_eq!(candidate.remote_backend_url, url);
+            assert_eq!(candidate.remote_backend_token, token);
+        }
+    }
+
+    #[test]
+    fn saving_backend_without_active_remote_keeps_candidate_mirror() {
+        let mut candidate = pr_desk_rs::config::Config::default();
+        candidate
+            .upsert_remote_backend("alpha", "https://alpha.example.test", "alpha-token")
+            .unwrap();
+
+        preserve_active_remote_backend(None, &mut candidate).unwrap();
+
+        assert_eq!(candidate.remote_backend_name, "alpha");
+        assert_eq!(candidate.remote_backend_url, "https://alpha.example.test");
+        assert_eq!(candidate.remote_backend_token, "alpha-token");
+    }
 }

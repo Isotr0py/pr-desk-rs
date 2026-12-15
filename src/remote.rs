@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -171,9 +171,24 @@ struct Runtime {
     generation: u64,
     last_sequence: u64,
     panel_heads: HashMap<(String, i64), String>,
+    diff_heads: HashMap<(String, i64), String>,
     avatar_inflight: Arc<Mutex<HashSet<(String, String)>>>,
     update_check_inflight: Arc<AtomicBool>,
     update_preparation_inflight: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct EventBatch {
+    resync: bool,
+    close_panel: bool,
+    bootstrap: bool,
+    rows: bool,
+    inbox: bool,
+    needs_you: bool,
+    panels: HashMap<(String, i64), Option<String>>,
+    diffs: HashMap<(String, i64), Option<String>>,
+    avatars: HashSet<(String, i64)>,
+    notifications: HashSet<String>,
 }
 
 pub(crate) fn spawn(
@@ -276,6 +291,7 @@ async fn run(
         generation: 0,
         last_sequence: 0,
         panel_heads: HashMap::new(),
+        diff_heads: HashMap::new(),
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
         update_check_inflight: Arc::new(AtomicBool::new(false)),
         update_preparation_inflight: Arc::new(AtomicBool::new(false)),
@@ -400,6 +416,7 @@ impl Runtime {
             app.remote_avatars.clear();
         }
         self.panel_heads.clear();
+        self.diff_heads.clear();
         self.avatar_inflight.lock_recover().clear();
         worker::send(&self.tx, Msg::Rows(Vec::new()));
         worker::send(&self.tx, Msg::InboxRows(Vec::new()));
@@ -475,19 +492,42 @@ impl Runtime {
                 event = socket.next() => {
                     match event {
                         Some(Ok(Message::Text(text))) => {
+                            let mut events = Vec::new();
                             match serde_json::from_str::<Value>(&text) {
-                                Ok(event) => {
-                                    let mut pending = std::mem::take(&mut self.pending);
-                                    let result = wait_for_operation(self.event(event), rx, &mut pending).await;
-                                    self.pending = pending;
-                                    let Some(result) = result else {
-                                        return Ok(true);
-                                    };
-                                    if let Err(error) = result {
-                                        self.status(format!("Remote event refresh failed: {error:#}"));
-                                    }
-                                }
+                                Ok(event) => events.push(event),
                                 Err(error) => tracing::warn!("invalid remote event: {error}"),
+                            }
+                            let mut disconnected = false;
+                            for _ in 0..64 {
+                                match socket.next().now_or_never() {
+                                    Some(Some(Ok(Message::Text(text)))) => {
+                                        match serde_json::from_str::<Value>(&text) {
+                                            Ok(event) => events.push(event),
+                                            Err(error) => tracing::warn!("invalid remote event: {error}"),
+                                        }
+                                    }
+                                    Some(Some(Ok(Message::Close(_)))) | Some(None) | Some(Some(Err(_))) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                    Some(Some(Ok(_))) => {}
+                                    None => break,
+                                }
+                            }
+                            if !events.is_empty() {
+                                let mut pending = std::mem::take(&mut self.pending);
+                                let result = wait_for_operation(self.events(events), rx, &mut pending).await;
+                                self.pending = pending;
+                                let Some(result) = result else {
+                                    return Ok(true);
+                                };
+                                if let Err(error) = result {
+                                    self.status(format!("Remote event refresh failed: {error:#}"));
+                                    return Ok(false);
+                                }
+                            }
+                            if disconnected {
+                                return Ok(false);
                             }
                         }
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(false),
@@ -589,34 +629,116 @@ impl Runtime {
     }
 
     async fn event(&mut self, event: Value) -> Result<()> {
-        let sequence = event["seq"].as_u64().unwrap_or(0);
-        if sequence != 0 && sequence <= self.last_sequence {
-            return Ok(());
+        self.events(vec![event]).await
+    }
+
+    async fn events(&mut self, events: Vec<Value>) -> Result<()> {
+        let previous_sequence = self.last_sequence;
+        let mut batch = EventBatch::default();
+        for event in events {
+            self.merge_event(&mut batch, event);
         }
-        self.last_sequence = self.last_sequence.max(sequence);
+        let result = self.apply_event_batch(batch).await;
+        if result.is_err() {
+            self.last_sequence = previous_sequence;
+        }
+        result
+    }
+
+    async fn apply_event_batch(&mut self, mut batch: EventBatch) -> Result<()> {
+        if batch.close_panel {
+            self.panel_heads.clear();
+            self.diff_heads.clear();
+            worker::send(&self.tx, Msg::ClosePanel);
+        }
+        if batch.resync {
+            return self.resync().await;
+        }
+        if batch.bootstrap {
+            self.load_bootstrap().await?;
+        }
+        if batch.rows {
+            self.load_rows().await?;
+        }
+        if batch.inbox {
+            self.load_inbox().await?;
+        }
+        if batch.needs_you {
+            self.load_needs_you().await?;
+        }
+        for thread in batch.notifications {
+            self.load_notification(&thread).await?;
+        }
+        let selected = { self.app.lock_recover().selected.clone() };
+        if let Some((repo, number)) = selected {
+            let key = (repo.clone(), number);
+            if batch.panels.contains_key(&key) {
+                self.load_panel(&repo, number, true).await?;
+                batch.diffs.remove(&key);
+                batch.avatars.remove(&key);
+            }
+            if let Some(head) = batch.diffs.remove(&key) {
+                self.load_diff_event(&repo, number, head).await?;
+            }
+            if batch.avatars.remove(&key) {
+                self.load_panel_avatars(&repo, number).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_event(&mut self, batch: &mut EventBatch, event: Value) {
+        let sequence = event["seq"].as_u64().unwrap_or(0);
+        if sequence != 0 {
+            if sequence <= self.last_sequence {
+                return;
+            }
+            if self.last_sequence != 0 && sequence > self.last_sequence + 1 {
+                batch.resync = true;
+            }
+            self.last_sequence = sequence;
+        }
         let kind = event["type"]
             .as_str()
             .or_else(|| event["kind"].as_str())
             .unwrap_or("");
         match kind {
-            "resync" | "bootstrap_changed" => self.resync().await?,
+            "resync" => batch.resync = true,
             "profile_changed" => {
-                self.panel_heads.clear();
-                self.resync().await?;
-                worker::send(&self.tx, Msg::ClosePanel);
+                batch.resync = true;
+                batch.close_panel = true;
             }
-            "rows_changed" => self.load_rows().await?,
-            "inbox_changed" => self.load_inbox().await?,
-            "needs_you_changed" => self.load_needs_you().await?,
+            "bootstrap_changed" => batch.bootstrap = true,
+            "rows_changed" => batch.rows = true,
+            "inbox_changed" => batch.inbox = true,
+            "needs_you_changed" => batch.needs_you = true,
             "pr_changed" => {
-                self.load_rows().await?;
-                self.load_needs_you().await?;
+                batch.rows = true;
+                batch.needs_you = true;
                 if let (Some(repo), Some(number)) =
                     (event["repo"].as_str(), event["number"].as_i64())
                 {
-                    if self.selected(repo, number) {
-                        self.load_panel(repo, number, true).await?;
-                    }
+                    batch.panels.insert(
+                        (repo.into(), number),
+                        event["head_sha"].as_str().map(str::to_string),
+                    );
+                }
+            }
+            "diff_changed" => {
+                if let (Some(repo), Some(number)) =
+                    (event["repo"].as_str(), event["number"].as_i64())
+                {
+                    batch.diffs.insert(
+                        (repo.into(), number),
+                        event["head_sha"].as_str().map(str::to_string),
+                    );
+                }
+            }
+            "avatars_changed" => {
+                if let (Some(repo), Some(number)) =
+                    (event["repo"].as_str(), event["number"].as_i64())
+                {
+                    batch.avatars.insert((repo.into(), number));
                 }
             }
             "review_progress" => {
@@ -665,7 +787,7 @@ impl Runtime {
                             },
                         );
                     }
-                    self.load_rows().await?;
+                    batch.rows = true;
                 }
             }
             "operation_status" => {
@@ -676,19 +798,21 @@ impl Runtime {
                         Msg::RefreshDone(event["open_count"].as_u64().unwrap_or(0) as usize),
                     ),
                     "sync_done" => worker::send(&self.tx, Msg::SyncFinished),
-                    "message" => self.status(event["text"].as_str().unwrap_or("").into()),
+                    "message" => {
+                        self.status(event["text"].as_str().unwrap_or("").into());
+                        return;
+                    }
                     _ => {}
                 }
-                self.load_bootstrap().await?;
+                batch.bootstrap = true;
             }
             "notif_detail_changed" if event["status"].as_str() != Some("loading") => {
                 if let Some(thread) = event["thread_id"].as_str() {
-                    self.load_notification(thread).await?;
+                    batch.notifications.insert(thread.into());
                 }
             }
             _ => {}
         }
-        Ok(())
     }
 
     async fn execute(&mut self, command: Cmd) -> Result<()> {
@@ -1024,14 +1148,17 @@ impl Runtime {
         let head = detail["head_sha"].as_str().unwrap_or("").to_string();
         let key = (repo.to_string(), number);
         let head_changed = self.panel_heads.get(&key).is_some_and(|old| old != &head);
-        self.panel_heads.insert(key, head.clone());
+        if head_changed {
+            self.diff_heads.remove(&key);
+        }
+        self.panel_heads.insert(key, head);
         let panel = panel_data(&detail)?;
         worker::send(&self.tx, Msg::Panel(Box::new(panel)));
         if head_changed {
             worker::send(&self.tx, Msg::StatusBarRefresh);
         }
         if load_diff && detail["has_diff"].as_bool().unwrap_or(false) {
-            self.load_diff(repo, number).await?;
+            self.load_diff_detail(repo, number, &detail, false).await?;
         }
         self.prefetch_avatars(
             detail["convo"].as_array().cloned().unwrap_or_default(),
@@ -1041,8 +1168,79 @@ impl Runtime {
         Ok(())
     }
 
+    async fn load_panel_avatars(&mut self, repo: &str, number: i64) -> Result<()> {
+        if !self.selected(repo, number) {
+            return Ok(());
+        }
+        let detail = self.client.get(&pr_path(repo, number, "")).await?;
+        if !self.selected(repo, number) {
+            return Ok(());
+        }
+        self.prefetch_avatars(
+            detail["convo"].as_array().cloned().unwrap_or_default(),
+            self.generation,
+            self.app.lock_recover().cfg.active_profile.clone(),
+        );
+        Ok(())
+    }
+
+    fn diff_head_accepted(&self, repo: &str, number: i64, head_sha: &str) -> bool {
+        let key = (repo.to_string(), number);
+        if self.panel_heads.get(&key).map(String::as_str) != Some(head_sha) {
+            return false;
+        }
+        let app = self.app.lock_recover();
+        let row_head = app
+            .rows
+            .iter()
+            .find(|row| {
+                row["repo"].as_str() == Some(repo) && row["number"].as_i64() == Some(number)
+            })
+            .and_then(|row| row["head_sha"].as_str());
+        app.selected
+            .as_ref()
+            .is_some_and(|(selected_repo, selected_number)| {
+                selected_repo == repo && *selected_number == number
+            })
+            && head_matches(row_head, head_sha)
+    }
+
+    async fn load_diff_event(
+        &mut self,
+        repo: &str,
+        number: i64,
+        event_head: Option<String>,
+    ) -> Result<()> {
+        if !self.selected(repo, number) {
+            return Ok(());
+        }
+        let key = (repo.to_string(), number);
+        if event_head.as_ref().is_some_and(|head| {
+            !head.is_empty()
+                && self
+                    .diff_heads
+                    .get(&key)
+                    .is_some_and(|cached| cached == head)
+                && self.diff_head_accepted(repo, number, head)
+        }) {
+            return Ok(());
+        }
+        let detail = self.client.get(&pr_path(repo, number, "")).await?;
+        self.load_diff_detail(repo, number, &detail, false).await
+    }
+
     async fn load_diff(&mut self, repo: &str, number: i64) -> Result<()> {
         let detail = self.client.get(&pr_path(repo, number, "")).await?;
+        self.load_diff_detail(repo, number, &detail, true).await
+    }
+
+    async fn load_diff_detail(
+        &mut self,
+        repo: &str,
+        number: i64,
+        detail: &Value,
+        force: bool,
+    ) -> Result<()> {
         if !detail["has_diff"].as_bool().unwrap_or(false) {
             self.client
                 .command(
@@ -1054,6 +1252,17 @@ impl Runtime {
             return Ok(());
         }
         let head_sha = detail["head_sha"].as_str().unwrap_or("").to_string();
+        let key = (repo.to_string(), number);
+        if !force
+            && !head_sha.is_empty()
+            && self
+                .diff_heads
+                .get(&key)
+                .is_some_and(|cached| cached == &head_sha)
+            && self.diff_head_accepted(repo, number, &head_sha)
+        {
+            return Ok(());
+        }
         let file_count = detail["files"].as_array().map_or(0, Vec::len);
         let generation = self.generation;
         let mut files = Vec::new();
@@ -1093,6 +1302,9 @@ impl Runtime {
             });
         }
         if generation == self.generation && self.selected(repo, number) {
+            if self.diff_head_accepted(repo, number, &head_sha) {
+                self.diff_heads.insert(key, head_sha.clone());
+            }
             worker::send(
                 &self.tx,
                 Msg::DiffParsed {
@@ -1581,6 +1793,7 @@ mod tests {
                 generation: 1,
                 last_sequence: 0,
                 panel_heads: HashMap::new(),
+                diff_heads: HashMap::new(),
                 avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
                 update_check_inflight: Arc::new(AtomicBool::new(false)),
                 update_preparation_inflight: Arc::new(AtomicBool::new(false)),
@@ -1939,6 +2152,7 @@ mod tests {
             generation: 0,
             last_sequence: 0,
             panel_heads: HashMap::new(),
+            diff_heads: HashMap::new(),
             avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
             update_check_inflight: Arc::new(AtomicBool::new(false)),
             update_preparation_inflight: Arc::new(AtomicBool::new(false)),
@@ -2012,6 +2226,522 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_refreshes_are_scoped_merged_and_deduplicated() {
+        use axum::{
+            Router,
+            extract::State,
+            http::{Method as HttpMethod, Uri},
+            routing::any,
+        };
+
+        fn drain_requests(
+            requests: &mut tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+        ) -> Vec<String> {
+            std::iter::from_fn(|| requests.try_recv().ok())
+                .map(|(method, path)| format!("{method} {path}"))
+                .collect()
+        }
+
+        let record =
+            |State(requests): State<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
+             method: HttpMethod,
+             uri: Uri| async move {
+                requests
+                    .send((method.to_string(), uri.path().to_string()))
+                    .unwrap();
+                let response = match (method.as_str(), uri.path()) {
+                    ("GET", "/api/v1/bootstrap") => json!({
+                        "protocol_version": 1,
+                        "profiles": ["local"],
+                        "active_profile": "local"
+                    }),
+                    ("GET", "/api/v1/prs") => json!([]),
+                    ("GET", "/api/v1/inbox") => json!({"rows": []}),
+                    ("GET", "/api/v1/needs-you") => json!([]),
+                    ("GET", "/api/v1/prs/owner/repo/7") => json!({
+                        "repo": "owner/repo",
+                        "number": 7,
+                        "head_sha": "head-1",
+                        "has_diff": true,
+                        "files": [{"path": "src/lib.rs"}],
+                        "convo": []
+                    }),
+                    ("GET", "/api/v1/prs/owner/repo/7/diff/0") => json!({
+                        "head_sha": "head-1",
+                        "path": "src/lib.rs",
+                        "lines": [],
+                        "total": 0
+                    }),
+                    _ => json!({"ok": true}),
+                };
+                axum::Json(response)
+            };
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(any(record)).with_state(requests_tx);
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut runtime, app, _messages) = test_runtime(address);
+        {
+            let mut app = app.lock_recover();
+            app.selected = Some(("owner/repo".into(), 7));
+            app.rows = vec![json!({
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "head-1"
+            })];
+        }
+        runtime
+            .panel_heads
+            .insert(("owner/repo".into(), 7), "head-1".into());
+
+        runtime
+            .event(json!({
+                "seq": 1,
+                "type": "operation_status",
+                "status": "message",
+                "text": "status only"
+            }))
+            .await
+            .unwrap();
+        assert!(drain_requests(&mut requests_rx).is_empty());
+
+        runtime
+            .event(json!({
+                "seq": 2,
+                "type": "avatars_changed",
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "head-1"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_requests(&mut requests_rx),
+            ["GET /api/v1/prs/owner/repo/7"]
+        );
+        runtime
+            .event(json!({
+                "seq": 3,
+                "type": "avatars_changed",
+                "repo": "owner/repo",
+                "number": 8
+            }))
+            .await
+            .unwrap();
+        assert!(drain_requests(&mut requests_rx).is_empty());
+
+        runtime
+            .event(json!({
+                "seq": 4,
+                "type": "diff_changed",
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "head-1"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_requests(&mut requests_rx),
+            [
+                "GET /api/v1/prs/owner/repo/7",
+                "GET /api/v1/prs/owner/repo/7/diff/0"
+            ]
+        );
+        runtime
+            .event(json!({
+                "seq": 5,
+                "type": "diff_changed",
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "head-1"
+            }))
+            .await
+            .unwrap();
+        assert!(drain_requests(&mut requests_rx).is_empty());
+        runtime
+            .event(json!({
+                "seq": 6,
+                "type": "diff_changed",
+                "repo": "owner/repo",
+                "number": 8,
+                "head_sha": "other-head"
+            }))
+            .await
+            .unwrap();
+        assert!(drain_requests(&mut requests_rx).is_empty());
+
+        runtime
+            .event(json!({"seq": 7, "type": "bootstrap_changed"}))
+            .await
+            .unwrap();
+        assert_eq!(drain_requests(&mut requests_rx), ["GET /api/v1/bootstrap"]);
+
+        runtime
+            .events(vec![
+                json!({
+                    "seq": 8,
+                    "type": "pr_changed",
+                    "repo": "owner/repo",
+                    "number": 7,
+                    "head_sha": "head-1"
+                }),
+                json!({
+                    "seq": 9,
+                    "type": "pr_changed",
+                    "repo": "owner/repo",
+                    "number": 7,
+                    "head_sha": "head-1"
+                }),
+                json!({"seq": 10, "type": "rows_changed"}),
+                json!({"seq": 11, "type": "needs_you_changed"}),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_requests(&mut requests_rx),
+            [
+                "GET /api/v1/prs",
+                "GET /api/v1/needs-you",
+                "GET /api/v1/prs/owner/repo/7"
+            ]
+        );
+
+        runtime
+            .event(json!({"seq": 13, "type": "rows_changed"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_requests(&mut requests_rx),
+            [
+                "GET /api/v1/bootstrap",
+                "GET /api/v1/prs",
+                "GET /api/v1/inbox",
+                "GET /api/v1/needs-you"
+            ]
+        );
+        runtime
+            .event(json!({
+                "seq": 14,
+                "type": "operation_status",
+                "status": "message",
+                "text": "status only"
+            }))
+            .await
+            .unwrap();
+        assert!(drain_requests(&mut requests_rx).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_event_refresh_reconnects_resyncs_and_replays_sequence() {
+        use axum::{
+            Router,
+            extract::{
+                State,
+                ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+            },
+            http::{Method as HttpMethod, Uri},
+            response::IntoResponse,
+            routing::{any, get},
+        };
+
+        type TestState = (
+            tokio::sync::mpsc::UnboundedSender<(String, String)>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        );
+
+        let events = |State(_): State<TestState>, upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(|mut socket: WebSocket| async move {
+                let event = json!({"seq": 1, "type": "rows_changed"}).to_string();
+                let _ = socket.send(WsMessage::Text(event.into())).await;
+                while let Some(Ok(message)) = socket.next().await {
+                    if matches!(message, WsMessage::Close(_)) {
+                        break;
+                    }
+                }
+            })
+        };
+        let record = |State((requests, prs_attempts)): State<TestState>,
+                      method: HttpMethod,
+                      uri: Uri| async move {
+            requests
+                .send((method.to_string(), uri.path().to_string()))
+                .unwrap();
+            if method == HttpMethod::GET
+                && uri.path() == "/api/v1/prs"
+                && prs_attempts.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error": "event refresh failed"})),
+                )
+                    .into_response();
+            }
+            let response = match (method.as_str(), uri.path()) {
+                ("GET", "/api/v1/bootstrap") => json!({
+                    "protocol_version": 1,
+                    "profiles": ["local"],
+                    "active_profile": "local"
+                }),
+                ("GET", "/api/v1/prs") => json!([]),
+                ("GET", "/api/v1/inbox") => json!({"rows": []}),
+                ("GET", "/api/v1/needs-you") => json!([]),
+                _ => json!({"ok": true}),
+            };
+            axum::Json(response).into_response()
+        };
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let prs_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/api/v1/events", get(events))
+            .fallback(any(record))
+            .with_state((requests_tx, prs_attempts));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (runtime, app, _messages) = test_runtime(address);
+        let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
+        let task = tokio::spawn(run(
+            app,
+            command_rx,
+            runtime.tx.clone(),
+            runtime.client.clone(),
+            ready_tx,
+            false,
+        ));
+
+        let expected = [
+            "POST /api/v1/session",
+            "GET /api/v1/bootstrap",
+            "GET /api/v1/prs",
+            "GET /api/v1/inbox",
+            "GET /api/v1/needs-you",
+            "GET /api/v1/prs",
+            "POST /api/v1/session",
+            "GET /api/v1/bootstrap",
+            "GET /api/v1/prs",
+            "GET /api/v1/inbox",
+            "GET /api/v1/needs-you",
+            "GET /api/v1/prs",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let mut observed = Vec::new();
+        while observed.len() < expected.len() {
+            let (method, path) = tokio::time::timeout(Duration::from_secs(6), requests_rx.recv())
+                .await
+                .expect("failed event should reconnect, resync, and accept the replayed sequence")
+                .unwrap();
+            observed.push(format!("{method} {path}"));
+        }
+        commands.send(Cmd::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("remote runtime should shut down")
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, expected);
+        assert!(requests_rx.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn profile_change_closes_panel_and_rolls_back_sequence_when_resync_fails() {
+        use axum::{Router, routing::any};
+
+        let app = Router::new().fallback(any(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error": "snapshot unavailable"})),
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut runtime, app, messages) = test_runtime(address);
+        {
+            let mut app = app.lock_recover();
+            app.selected = Some(("owner/repo".into(), 7));
+            app.rows = vec![json!({
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "old-head"
+            })];
+        }
+        let key = ("owner/repo".to_string(), 7);
+        runtime.panel_heads.insert(key.clone(), "old-head".into());
+        runtime.diff_heads.insert(key, "old-head".into());
+
+        let error = runtime
+            .event(json!({"seq": 1, "type": "profile_changed"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("snapshot unavailable"));
+        assert_eq!(runtime.last_sequence, 0);
+        assert!(runtime.panel_heads.is_empty());
+        assert!(runtime.diff_heads.is_empty());
+        assert!(matches!(messages.try_recv(), Ok(Msg::ClosePanel)));
+        assert!(messages.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn forced_future_head_diff_is_not_cached_and_event_replay_refetches() {
+        use axum::{
+            Router,
+            extract::State,
+            http::{Method as HttpMethod, Uri},
+            routing::any,
+        };
+
+        fn drain_requests(
+            requests: &mut tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+        ) -> Vec<String> {
+            std::iter::from_fn(|| requests.try_recv().ok())
+                .map(|(method, path)| format!("{method} {path}"))
+                .collect()
+        }
+
+        let record = |State((requests, clear_head)): State<(
+            tokio::sync::mpsc::UnboundedSender<(String, String)>,
+            Arc<AtomicBool>,
+        )>,
+                      method: HttpMethod,
+                      uri: Uri| async move {
+            requests
+                .send((method.to_string(), uri.path().to_string()))
+                .unwrap();
+            let clear_head = clear_head.load(Ordering::SeqCst);
+            let response = match (method.as_str(), uri.path()) {
+                ("GET", "/api/v1/prs/owner/repo/7") => {
+                    let (head_sha, files) = if clear_head {
+                        ("head-c", Vec::new())
+                    } else {
+                        ("head-b", vec![json!({"path": "src/lib.rs"})])
+                    };
+                    json!({
+                        "repo": "owner/repo",
+                        "number": 7,
+                        "head_sha": head_sha,
+                        "has_diff": !clear_head,
+                        "files": files,
+                        "convo": []
+                    })
+                }
+                ("GET", "/api/v1/prs/owner/repo/7/diff/0") => json!({
+                    "head_sha": "head-b",
+                    "path": "src/lib.rs",
+                    "lines": [],
+                    "total": 0
+                }),
+                _ => json!({"ok": true}),
+            };
+            axum::Json(response)
+        };
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let clear_head = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .fallback(any(record))
+            .with_state((requests_tx, clear_head.clone()));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut runtime, app, messages) = test_runtime(address);
+        {
+            let mut app = app.lock_recover();
+            app.selected = Some(("owner/repo".into(), 7));
+            app.rows = vec![json!({
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "head-a"
+            })];
+        }
+        let key = ("owner/repo".to_string(), 7);
+        runtime.panel_heads.insert(key.clone(), "head-a".into());
+
+        runtime.load_diff("owner/repo", 7).await.unwrap();
+        assert_eq!(
+            drain_requests(&mut requests_rx),
+            [
+                "GET /api/v1/prs/owner/repo/7",
+                "GET /api/v1/prs/owner/repo/7/diff/0"
+            ]
+        );
+        assert!(!runtime.diff_heads.contains_key(&key));
+        assert!(messages.try_iter().any(|message| matches!(
+            message,
+            Msg::DiffParsed { head_sha, .. } if head_sha == "head-b"
+        )));
+
+        app.lock_recover().rows[0]["head_sha"] = json!("head-b");
+        runtime.panel_heads.insert(key.clone(), "head-b".into());
+        runtime
+            .event(json!({
+                "seq": 1,
+                "type": "diff_changed",
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "head-b"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_requests(&mut requests_rx),
+            [
+                "GET /api/v1/prs/owner/repo/7",
+                "GET /api/v1/prs/owner/repo/7/diff/0"
+            ]
+        );
+        assert_eq!(
+            runtime.diff_heads.get(&key).map(String::as_str),
+            Some("head-b")
+        );
+        runtime
+            .event(json!({
+                "seq": 2,
+                "type": "diff_changed",
+                "repo": "owner/repo",
+                "number": 7,
+                "head_sha": "head-b"
+            }))
+            .await
+            .unwrap();
+        assert!(drain_requests(&mut requests_rx).is_empty());
+
+        clear_head.store(true, Ordering::SeqCst);
+        app.lock_recover().rows[0]["head_sha"] = json!("head-c");
+        runtime.load_panel("owner/repo", 7, false).await.unwrap();
+        assert_eq!(
+            drain_requests(&mut requests_rx),
+            ["GET /api/v1/prs/owner/repo/7"]
+        );
+        assert!(!runtime.diff_heads.contains_key(&key));
+        assert_eq!(
+            runtime.panel_heads.get(&key).map(String::as_str),
+            Some("head-c")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn avatar_prefetch_stores_user_and_org_bytes_in_app_cache() {
         use axum::{Router, routing::get};
 
@@ -2070,6 +2800,7 @@ mod tests {
             generation: 1,
             last_sequence: 0,
             panel_heads: HashMap::new(),
+            diff_heads: HashMap::new(),
             avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
             update_check_inflight: Arc::new(AtomicBool::new(false)),
             update_preparation_inflight: Arc::new(AtomicBool::new(false)),

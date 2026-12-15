@@ -417,7 +417,6 @@ fn process_worker_message(state: &WebState, msg: Msg) {
                     log: Vec::new(),
                 },
             );
-            worker::reload_rows_global(&state.app);
             let head_sha = current_head(&state.app, &repo, number);
             state.events.emit(
                 "review_done",
@@ -529,11 +528,16 @@ fn process_worker_message(state: &WebState, msg: Msg) {
     }
 }
 
-fn current_head(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> Option<String> {
+fn cloned_db(app: &Arc<Mutex<App>>) -> Db {
     app.lock_recover()
         .db
         .as_ref()
         .expect("local web server requires a database")
+        .clone()
+}
+
+fn current_head(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> Option<String> {
+    cloned_db(app)
         .pr_head_sha(repo, number)
         .ok()
         .flatten()
@@ -785,9 +789,6 @@ async fn api_not_found() -> ApiError {
 }
 
 async fn bootstrap(State(state): State<WebState>) -> Json<Value> {
-    let app = state.app.lock_recover();
-    let last_sync = (*app.last_sync.lock_recover())
-        .map(|value| value.format("%Y-%m-%dT%H:%M:%S%.3f").to_string());
     let mut capabilities = vec![
         "prs",
         "pr_live",
@@ -804,42 +805,52 @@ async fn bootstrap(State(state): State<WebState>) -> Json<Value> {
     if state.kimi_enabled {
         capabilities.push("kimi");
     }
-    let tombstone_count = app
-        .db
-        .as_ref()
-        .expect("local web server requires a database")
-        .tombstone_count()
-        .unwrap_or(0);
-    Json(json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "capabilities": capabilities,
-        "github_configured": app.cfg.token().is_some(),
-        "profile_generation": app.profile_generation,
-        "last_sync": last_sync,
-        "tombstone_count": tombstone_count,
-        "language": app.cfg.language,
-        "active_profile": app.cfg.active_profile,
-        "profiles": app.cfg.profile_names(),
-        "total": app.total,
-        "rate_limit": *app.rate_limit.lock_recover(),
-        "gh_refreshing": app.gh_refreshing,
-        "sync_inflight": app.sync_inflight,
-        "assigned_sync_inflight": app.assigned_sync_inflight,
-        "kimi_enabled": state.kimi_enabled,
-        "version": env!("CARGO_PKG_VERSION"),
-        "repos_count": app.cfg.repos.len(),
-        "sync_enabled": app.cfg.active_sync().is_some(),
-    }))
+    let (mut response, db) = {
+        let app = state.app.lock_recover();
+        let last_sync = (*app.last_sync.lock_recover())
+            .map(|value| value.format("%Y-%m-%dT%H:%M:%S%.3f").to_string());
+        (
+            json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "capabilities": capabilities,
+                "github_configured": app.cfg.token().is_some(),
+                "profile_generation": app.profile_generation,
+                "last_sync": last_sync,
+                "language": app.cfg.language,
+                "active_profile": app.cfg.active_profile,
+                "profiles": app.cfg.profile_names(),
+                "total": app.total,
+                "rate_limit": *app.rate_limit.lock_recover(),
+                "gh_refreshing": app.gh_refreshing,
+                "sync_inflight": app.sync_inflight,
+                "assigned_sync_inflight": app.assigned_sync_inflight,
+                "kimi_enabled": state.kimi_enabled,
+                "version": env!("CARGO_PKG_VERSION"),
+                "repos_count": app.cfg.repos.len(),
+                "sync_enabled": app.cfg.active_sync().is_some(),
+            }),
+            app.db
+                .as_ref()
+                .expect("local web server requires a database")
+                .clone(),
+        )
+    };
+    response["tombstone_count"] = json!(db.tombstone_count().unwrap_or(0));
+    Json(response)
 }
 
 async fn list_prs(State(state): State<WebState>) -> ApiResult<Json<Vec<Value>>> {
-    let app = state.app.lock_recover();
-    let rows = app
-        .db
-        .as_ref()
-        .expect("local web server requires a database")
-        .list_prs(list_sources(&app.cfg))
-        .map_err(ApiError::internal)?;
+    let (db, sources) = {
+        let app = state.app.lock_recover();
+        (
+            app.db
+                .as_ref()
+                .expect("local web server requires a database")
+                .clone(),
+            list_sources(&app.cfg),
+        )
+    };
+    let rows = db.list_prs(sources).map_err(ApiError::internal)?;
     Ok(Json(rows))
 }
 
@@ -865,11 +876,7 @@ fn ensure_pr_exists(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> ApiResult
     if number <= 0 {
         return Err(ApiError::bad_request("invalid pull request number"));
     }
-    let exists = app
-        .lock_recover()
-        .db
-        .as_ref()
-        .expect("local web server requires a database")
+    let exists = cloned_db(app)
         .pr_exists(repo, number)
         .map_err(ApiError::internal)?;
     if exists {
@@ -1035,12 +1042,7 @@ async fn pr_detail(
     let snapshot = worker::assemble_detail(&state.app, &repo, number)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("pull request not found"))?;
-    let review_raw = state
-        .app
-        .lock_recover()
-        .db
-        .as_ref()
-        .expect("local web server requires a database")
+    let review_raw = cloned_db(&state.app)
         .get_review(&repo, number)
         .map_err(ApiError::internal)?;
     let mut detail = detail_json(&state, snapshot);
@@ -1112,23 +1114,12 @@ async fn pr_diff(
     let file_index = file_index
         .parse::<usize>()
         .map_err(|_| ApiError::not_found("diff file not found"))?;
-    let (head_sha, diff) = {
-        let app = state.app.lock_recover();
-        let head_sha = app
-            .db
-            .as_ref()
-            .expect("local web server requires a database")
-            .pr_head_sha(&repo, number)
-            .map_err(ApiError::internal)?
-            .unwrap_or_default();
-        let diff = app
-            .db
-            .as_ref()
-            .expect("local web server requires a database")
-            .get_diff(&repo, number)
-            .map_err(ApiError::internal)?;
-        (head_sha, diff)
-    };
+    let db = cloned_db(&state.app);
+    let head_sha = db
+        .pr_head_sha(&repo, number)
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let diff = db.get_diff(&repo, number).map_err(ApiError::internal)?;
     let Some(diff) = diff else {
         return Err(ApiError::not_found("diff file not found"));
     };
@@ -1212,55 +1203,48 @@ impl PrChanges {
 
 fn apply_changes(state: &WebState, keys: &[(String, i64)], changes: &PrChanges) -> ApiResult<()> {
     let fields = changes.fields()?;
-    {
+    let (db, endpoint) = {
         let app = state.app.lock_recover();
-        for (repo, number) in keys {
-            if *number <= 0 {
-                return Err(ApiError::bad_request("invalid pull request number"));
-            }
-            let exists = app
-                .db
-                .as_ref()
-                .expect("local web server requires a database")
-                .pr_exists(repo, *number)
-                .map_err(ApiError::internal)?;
-            if !exists {
-                return Err(ApiError::not_found(format!(
-                    "pull request {repo} #{number} not found"
-                )));
-            }
-        }
         let endpoint = app
             .cfg
             .active_sync()
             .map(|profile| profile.server_url.trim_end_matches('/').to_string())
             .unwrap_or_default();
-        for (repo, number) in keys {
-            for (field, value) in &fields {
-                app.db
-                    .as_ref()
-                    .expect("local web server requires a database")
-                    .local_pr_update_scoped(
-                        &endpoint,
-                        LOCAL_SYNC_GENERATION,
-                        repo,
-                        *number,
-                        field,
-                        value,
-                    )
-                    .map_err(ApiError::internal)?;
-            }
+        (
+            app.db
+                .as_ref()
+                .expect("local web server requires a database")
+                .clone(),
+            endpoint,
+        )
+    };
+    for (repo, number) in keys {
+        if *number <= 0 {
+            return Err(ApiError::bad_request("invalid pull request number"));
+        }
+        let exists = db.pr_exists(repo, *number).map_err(ApiError::internal)?;
+        if !exists {
+            return Err(ApiError::not_found(format!(
+                "pull request {repo} #{number} not found"
+            )));
+        }
+    }
+    for (repo, number) in keys {
+        for (field, value) in &fields {
+            db.local_pr_update_scoped(
+                &endpoint,
+                LOCAL_SYNC_GENERATION,
+                repo,
+                *number,
+                field,
+                value,
+            )
+            .map_err(ApiError::internal)?;
         }
     }
     worker::reload_rows_global(&state.app);
-    for (repo, number) in keys {
-        state.events.pr(
-            "pr_changed",
-            repo.clone(),
-            *number,
-            current_head(&state.app, repo, *number),
-        );
-    }
+    state.events.simple("rows_changed");
+    state.events.simple("needs_you_changed");
     Ok(())
 }
 
@@ -1330,25 +1314,26 @@ async fn delete_local_prs(
     Json(body): Json<BatchKeys>,
 ) -> ApiResult<Json<Value>> {
     let keys = parse_pr_keys(body.keys)?;
-    let deleted = {
-        let mut app = state.app.lock_recover();
+    let db = {
+        let app = state.app.lock_recover();
         if app.cfg.active_profile != "local" {
             return Err(ApiError::forbidden(
                 "local deletion requires the local profile",
             ));
         }
-        let deleted = app
-            .db
+        app.db
             .as_ref()
             .expect("local web server requires a database")
-            .delete_prs(&keys)
-            .map_err(ApiError::internal)?;
+            .clone()
+    };
+    let deleted = db.delete_prs(&keys).map_err(ApiError::internal)?;
+    {
+        let mut app = state.app.lock_recover();
         app.selection.retain(|key| !keys.contains(key));
         if app.selected.as_ref().is_some_and(|key| keys.contains(key)) {
             app.selected = None;
         }
-        deleted
-    };
+    }
     worker::reload_rows_global(&state.app);
     state.events.simple("rows_changed");
     state.events.simple("bootstrap_changed");
@@ -1356,7 +1341,7 @@ async fn delete_local_prs(
 }
 
 async fn clear_tombstones(State(state): State<WebState>) -> ApiResult<Json<Value>> {
-    let cleared = {
+    let db = {
         let app = state.app.lock_recover();
         if app.cfg.active_profile != "local" {
             return Err(ApiError::forbidden(
@@ -1366,9 +1351,9 @@ async fn clear_tombstones(State(state): State<WebState>) -> ApiResult<Json<Value
         app.db
             .as_ref()
             .expect("local web server requires a database")
-            .clear_tombstones()
-            .map_err(ApiError::internal)?
+            .clone()
     };
+    let cleared = db.clear_tombstones().map_err(ApiError::internal)?;
     state.events.simple("bootstrap_changed");
     Ok(Json(json!({"cleared": cleared})))
 }
@@ -1385,7 +1370,7 @@ async fn copy_to_profile(
     Json(body): Json<CopyToProfile>,
 ) -> ApiResult<StatusCode> {
     let keys = parse_pr_keys(body.keys)?;
-    {
+    let db = {
         let app = state.app.lock_recover();
         let valid_target = app.cfg.has_profile(&body.target)
             && (body.target == "local" || pr_desk_rs::config::valid_profile_name(&body.target));
@@ -1397,16 +1382,16 @@ async fn copy_to_profile(
                 "target profile must differ from the active profile",
             ));
         }
-        let db = app
-            .db
+        app.db
             .as_ref()
-            .expect("local web server requires a database");
-        for (repo, number) in &keys {
-            if !db.pr_exists(repo, *number).map_err(ApiError::internal)? {
-                return Err(ApiError::not_found(format!(
-                    "pull request {repo} #{number} not found"
-                )));
-            }
+            .expect("local web server requires a database")
+            .clone()
+    };
+    for (repo, number) in &keys {
+        if !db.pr_exists(repo, *number).map_err(ApiError::internal)? {
+            return Err(ApiError::not_found(format!(
+                "pull request {repo} #{number} not found"
+            )));
         }
     }
     send_command(
@@ -1587,18 +1572,12 @@ async fn answer_agent_decision(
             "answer must be nonempty and at most 16384 bytes",
         ));
     }
-    let decision = {
-        let app = state.app.lock_recover();
-        let db = app
-            .db
-            .as_ref()
-            .expect("local web server requires a database");
-        db.list_agent_decisions(&repo, number)
-            .map_err(ApiError::internal)?
-            .into_iter()
-            .find(|decision| decision["id"].as_i64() == Some(decision_id))
-    }
-    .ok_or_else(|| ApiError::not_found("agent decision not found for this pull request"))?;
+    let decision = cloned_db(&state.app)
+        .list_agent_decisions(&repo, number)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find(|decision| decision["id"].as_i64() == Some(decision_id))
+        .ok_or_else(|| ApiError::not_found("agent decision not found for this pull request"))?;
     if decision["status"].as_str() != Some("open") {
         return Err(ApiError::conflict("agent decision is not open"));
     }
@@ -1642,17 +1621,11 @@ async fn set_agent_finding_status(
     ) {
         return Err(ApiError::bad_request("invalid finding human status"));
     }
-    let exists = {
-        let app = state.app.lock_recover();
-        let db = app
-            .db
-            .as_ref()
-            .expect("local web server requires a database");
-        db.list_agent_findings(&repo, number)
-            .map_err(ApiError::internal)?
-            .iter()
-            .any(|finding| finding["id"].as_i64() == Some(finding_id))
-    };
+    let exists = cloned_db(&state.app)
+        .list_agent_findings(&repo, number)
+        .map_err(ApiError::internal)?
+        .iter()
+        .any(|finding| finding["id"].as_i64() == Some(finding_id));
     if !exists {
         return Err(ApiError::not_found(
             "agent finding not found for this pull request",
@@ -1692,11 +1665,7 @@ fn needs_you_json(row: &NeedsYouRow) -> Value {
     })
 }
 
-fn load_needs_you(app: &App) -> anyhow::Result<Vec<NeedsYouRow>> {
-    let db = app
-        .db
-        .as_ref()
-        .expect("local web server requires a database");
+fn load_needs_you(db: &Db) -> anyhow::Result<Vec<NeedsYouRow>> {
     let mut rows = Vec::new();
     for review in db.list_needs_you()? {
         let repo = review["repo"].as_str().unwrap_or("").to_string();
@@ -1754,8 +1723,7 @@ fn load_needs_you(app: &App) -> anyhow::Result<Vec<NeedsYouRow>> {
 }
 
 async fn needs_you(State(state): State<WebState>) -> ApiResult<Json<Vec<Value>>> {
-    let app = state.app.lock_recover();
-    let rows = load_needs_you(&app).map_err(ApiError::internal)?;
+    let rows = load_needs_you(&cloned_db(&state.app)).map_err(ApiError::internal)?;
     Ok(Json(rows.iter().map(needs_you_json).collect()))
 }
 
@@ -2874,11 +2842,146 @@ where
     result
 }
 
+enum EmbeddedEvent {
+    Worker(Msg),
+    InboxChanged,
+    NeedsYouChanged,
+}
+
+impl EmbeddedEvent {
+    fn from_worker(msg: &Msg) -> Option<Self> {
+        let lightweight = match msg {
+            Msg::Rows(_) => Msg::Rows(Vec::new()),
+            Msg::Panel(panel) => Msg::PanelLive {
+                repo: panel.repo.clone(),
+                number: panel.number,
+                ci: None,
+                state: None,
+                updated: None,
+                head_sha: Some(panel.head_sha.clone()),
+                convo: None,
+                checks_json: None,
+                files_json: None,
+            },
+            Msg::PanelLive {
+                repo,
+                number,
+                head_sha,
+                ..
+            } => Msg::PanelLive {
+                repo: repo.clone(),
+                number: *number,
+                ci: None,
+                state: None,
+                updated: None,
+                head_sha: head_sha.clone(),
+                convo: None,
+                checks_json: None,
+                files_json: None,
+            },
+            Msg::DiffParsed {
+                repo,
+                number,
+                head_sha,
+                ..
+            } => Msg::DiffParsed {
+                repo: repo.clone(),
+                number: *number,
+                head_sha: head_sha.clone(),
+                files: Vec::new(),
+            },
+            Msg::InboxRows(_) => return Some(Self::InboxChanged),
+            Msg::ReviewProgress {
+                repo,
+                number,
+                text,
+                log,
+            } => Msg::ReviewProgress {
+                repo: repo.clone(),
+                number: *number,
+                text: text.clone(),
+                log: log.clone(),
+            },
+            Msg::ReviewDone { repo, number } => Msg::ReviewDone {
+                repo: repo.clone(),
+                number: *number,
+            },
+            Msg::ReviewFailed { repo, number, err } => Msg::ReviewFailed {
+                repo: repo.clone(),
+                number: *number,
+                err: err.clone(),
+            },
+            Msg::Status(text) => Msg::Status(text.clone()),
+            Msg::RefreshDone(open_count) => Msg::RefreshDone(*open_count),
+            Msg::SyncFinished => Msg::SyncFinished,
+            Msg::AgentReviewUpdated {
+                profile,
+                repo,
+                number,
+            } => Msg::AgentReviewUpdated {
+                profile: profile.clone(),
+                repo: repo.clone(),
+                number: *number,
+            },
+            Msg::NeedsYouLoaded(_) => return Some(Self::NeedsYouChanged),
+            Msg::ConvoAvatars { repo, number } => Msg::ConvoAvatars {
+                repo: repo.clone(),
+                number: *number,
+            },
+            Msg::NotifDetail {
+                thread_id,
+                repo,
+                number,
+                convo,
+                files_json,
+                diff_files,
+            } => Msg::NotifDetail {
+                thread_id: thread_id.clone(),
+                repo: repo.clone(),
+                number: *number,
+                convo: convo.clone(),
+                files_json: files_json.clone(),
+                diff_files: diff_files.clone(),
+            },
+            Msg::NotifDetailFailed {
+                thread_id,
+                repo,
+                number,
+                err,
+            } => Msg::NotifDetailFailed {
+                thread_id: thread_id.clone(),
+                repo: repo.clone(),
+                number: *number,
+                err: err.clone(),
+            },
+            Msg::Profiles { active, .. } => Msg::Profiles {
+                names: Vec::new(),
+                active: active.clone(),
+            },
+            Msg::ClosePanel => Msg::ClosePanel,
+            Msg::InboxLoading(_) => Msg::InboxLoading(false),
+            Msg::StatusBarRefresh => Msg::StatusBarRefresh,
+            _ => return None,
+        };
+        Some(Self::Worker(lightweight))
+    }
+
+    fn process(self, state: &WebState) {
+        match self {
+            Self::Worker(msg) => process_worker_message(state, msg),
+            Self::InboxChanged => state.events.simple("inbox_changed"),
+            Self::NeedsYouChanged => state.events.simple("needs_you_changed"),
+        }
+    }
+}
+
 pub(crate) struct EmbeddedServer {
     state: WebState,
     address: SocketAddr,
     error: Arc<Mutex<Option<String>>>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    event_tx: Option<std_mpsc::Sender<EmbeddedEvent>>,
+    event_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl EmbeddedServer {
@@ -2896,8 +2999,14 @@ impl EmbeddedServer {
         self.error.lock_recover().clone()
     }
 
-    pub(crate) fn forward(&self, msg: Msg) {
-        process_worker_message(&self.state, msg);
+    pub(crate) fn forward(&self, msg: &Msg) {
+        let Some(tx) = self.event_tx.as_ref() else {
+            return;
+        };
+        let Some(event) = EmbeddedEvent::from_worker(msg) else {
+            return;
+        };
+        let _ = tx.send(event);
     }
 
     pub(crate) fn stop(mut self) -> anyhow::Result<()> {
@@ -2905,6 +3014,11 @@ impl EmbeddedServer {
     }
 
     fn stop_inner(&mut self) -> anyhow::Result<()> {
+        self.event_tx = None;
+        let event_panicked = self
+            .event_thread
+            .take()
+            .is_some_and(|thread| thread.join().is_err());
         let _ = self.state.shutdown_tx.send(true);
         self.state.kimi.shutdown();
         if let Some(thread) = self.thread.take() {
@@ -2913,6 +3027,7 @@ impl EmbeddedServer {
                 Err(_) => anyhow::bail!("embedded web server thread panicked"),
             }
         }
+        anyhow::ensure!(!event_panicked, "embedded web event thread panicked");
         Ok(())
     }
 }
@@ -2920,6 +3035,22 @@ impl EmbeddedServer {
 impl Drop for EmbeddedServer {
     fn drop(&mut self) {
         let _ = self.stop_inner();
+    }
+}
+
+fn join_failed_start_in_background(
+    thread: std::thread::JoinHandle<std::io::Result<()>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    match std::thread::Builder::new()
+        .name("pr-desk-web-start-cleanup".into())
+        .spawn(move || {
+            let _ = thread.join();
+        }) {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            tracing::warn!("无法创建 Web UI 启动清理线程: {error}");
+            None
+        }
     }
 }
 
@@ -2979,11 +3110,29 @@ pub(crate) fn start_embedded_with_dist(
                 result
             })
         })?;
+    let (event_tx, event_rx) = std_mpsc::channel::<EmbeddedEvent>();
+    let event_state = state.clone();
+    let event_thread = match std::thread::Builder::new()
+        .name("pr-desk-web-events".into())
+        .spawn(move || {
+            while let Ok(event) = event_rx.recv() {
+                event.process(&event_state);
+            }
+        }) {
+        Ok(thread) => thread,
+        Err(error) => {
+            let _ = state.shutdown_tx.send(true);
+            let _ = join_failed_start_in_background(thread);
+            return Err(error.into());
+        }
+    };
     Ok(EmbeddedServer {
         state,
         address,
         error,
         thread: Some(thread),
+        event_tx: Some(event_tx),
+        event_thread: Some(event_thread),
     })
 }
 
@@ -3005,13 +3154,20 @@ pub(crate) fn run(
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
         let app = Arc::new(Mutex::new(App::new(cfg, db)));
+        let (db, sources) = {
+            let app_guard = app.lock_recover();
+            (
+                app_guard
+                    .db
+                    .as_ref()
+                    .expect("local web server requires a database")
+                    .clone(),
+                list_sources(&app_guard.cfg),
+            )
+        };
+        let rows = db.list_prs(sources)?;
         {
             let mut app_guard = app.lock_recover();
-            let rows = app_guard
-                .db
-                .as_ref()
-                .expect("local web server requires a database")
-                .list_prs(list_sources(&app_guard.cfg))?;
             app_guard.total = rows.len();
             app_guard.rows = rows;
             crate::state::recompute_flat(&mut app_guard);
@@ -3153,32 +3309,30 @@ mod tests {
             .db
             .as_ref()
             .expect("local web server requires a database");
-        db.conn
-            .execute(
-                "INSERT INTO agent_reviews(
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO agent_reviews(
                     repo, number, reviewed_head_sha, status, verdict, summary, validation, updated_at
                  ) VALUES ('o/r', ?1, 'head-1', 'waiting_decision', 'comment', 'agent summary', 'checked', '2026-01-02T00:00:00Z')",
-                rusqlite::params![number],
-            )
-            .unwrap();
-        db.conn
-            .execute(
-                "INSERT INTO agent_findings(
+            rusqlite::params![number],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_findings(
                     repo, number, fingerprint, severity, path, title, status, human_status
                  ) VALUES ('o/r', ?1, 'finding-key', 'warning', 'src/lib.rs', 'finding title', 'open', 'undecided')",
-                rusqlite::params![number],
-            )
-            .unwrap();
-        let finding_id = db.conn.last_insert_rowid();
-        db.conn
-            .execute(
-                "INSERT INTO agent_decisions(
+            rusqlite::params![number],
+        )
+        .unwrap();
+        let finding_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO agent_decisions(
                     repo, number, kind, title, context, options_json, status
                  ) VALUES ('o/r', ?1, 'clarification', 'decision title', 'decision context', '[{\"id\":\"yes\",\"label\":\"Yes\"}]', 'open')",
-                rusqlite::params![number],
-            )
-            .unwrap();
-        (finding_id, db.conn.last_insert_rowid())
+            rusqlite::params![number],
+        )
+        .unwrap();
+        (finding_id, conn.last_insert_rowid())
     }
 
     #[tokio::test]
@@ -3620,7 +3774,7 @@ mod tests {
             app.db
                 .as_ref()
                 .expect("local web server requires a database")
-                .conn
+                .conn()
                 .execute(
                     "UPDATE prs SET extras_detail=?1, ci_status='success', ci_head_sha='head-1', importance_score=7.5, importance_method='rules', importance_factors='[]' WHERE repo='o/r' AND number=7",
                     rusqlite::params![extras],
@@ -3776,6 +3930,7 @@ mod tests {
         let fixture = test_fixture();
         insert_pr(&fixture, 1);
         insert_pr(&fixture, 2);
+        insert_pr(&fixture, 3);
         let mut events = fixture.state.events.tx.subscribe();
         let app = router(fixture.state.clone(), None);
         let changed = app
@@ -3818,14 +3973,15 @@ mod tests {
             );
         }
         let first = events.try_recv().unwrap();
-        assert_eq!(first.kind, "pr_changed");
-        assert_eq!(first.repo.as_deref(), Some("o/r"));
+        assert_eq!(first.kind, "rows_changed");
+        let second = events.try_recv().unwrap();
+        assert_eq!(second.kind, "needs_you_changed");
         assert!(events.try_recv().is_err());
         let rows = fixture.state.app.lock_recover().rows.clone();
         process_worker_message(&fixture.state, Msg::Rows(rows));
-        let second = events.try_recv().unwrap();
-        assert_eq!(second.kind, "rows_changed");
-        assert!(second.seq > first.seq);
+        let reloaded = events.try_recv().unwrap();
+        assert_eq!(reloaded.kind, "rows_changed");
+        assert!(reloaded.seq > second.seq);
 
         let batch = app
             .clone()
@@ -3834,7 +3990,11 @@ mod tests {
                 Method::PATCH,
                 "/api/v1/prs",
                 json!({
-                    "keys": [{"repo": "o/r", "number": 1}, {"repo": "o/r", "number": 2}],
+                    "keys": [
+                        {"repo": "o/r", "number": 1},
+                        {"repo": "o/r", "number": 2},
+                        {"repo": "o/r", "number": 3}
+                    ],
                     "changes": {"status": "rejected"}
                 }),
             ))
@@ -3860,9 +4020,12 @@ mod tests {
                 .outbox_drain_for_sync("")
                 .unwrap()
                 .len(),
-            6
+            7
         );
         drop(app_state);
+        assert_eq!(events.try_recv().unwrap().kind, "rows_changed");
+        assert_eq!(events.try_recv().unwrap().kind, "needs_you_changed");
+        assert!(events.try_recv().is_err());
 
         let missing = app
             .clone()
@@ -3886,7 +4049,7 @@ mod tests {
                 .outbox_drain_for_sync("")
                 .unwrap()
                 .len(),
-            6
+            7
         );
         let invalid = app
             .clone()
@@ -4793,6 +4956,28 @@ mod tests {
     }
 
     #[test]
+    fn failed_start_cleanup_joins_off_the_calling_thread() {
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let server = std::thread::spawn(move || {
+            release_rx.recv().unwrap();
+            Ok(())
+        });
+        let (returned_tx, returned_rx) = std_mpsc::sync_channel(1);
+        let caller = std::thread::spawn(move || {
+            let cleanup = join_failed_start_in_background(server).unwrap();
+            returned_tx.send(cleanup).unwrap();
+        });
+
+        let cleanup = returned_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failed-start cleanup must not join on the caller thread");
+        caller.join().unwrap();
+        assert!(!cleanup.is_finished());
+        release_tx.send(()).unwrap();
+        cleanup.join().unwrap();
+    }
+
+    #[test]
     fn generated_web_tokens_contain_32_secure_random_bytes() {
         let first = generate_token().unwrap();
         let second = generate_token().unwrap();
@@ -4840,14 +5025,10 @@ mod tests {
             }));
 
             let mut events = server.state.events.tx.subscribe();
-            server.forward(Msg::InboxRows(vec![json!({
+            server.forward(&Msg::InboxRows(vec![json!({
                 "id": format!("thread-{number}"), "repo": "o/r", "kind": "PullRequest"
             })]));
-            assert_eq!(events.try_recv().unwrap().kind, "inbox_changed");
-            assert_eq!(
-                app.lock_recover().inbox[0]["id"].as_str(),
-                Some(format!("thread-{number}").as_str())
-            );
+            assert_eq!(events.blocking_recv().unwrap().kind, "inbox_changed");
             let kimi = server.state.kimi.clone();
             kimi.sessions
                 .lock_recover()
