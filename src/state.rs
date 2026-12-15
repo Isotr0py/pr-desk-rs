@@ -239,12 +239,12 @@ pub enum Msg {
     KimiContextPending {
         key: crate::kimi_terminal::KimiKey,
         attempt_id: u64,
-        context: Box<crate::kimi_terminal::PrContext>,
+        context: Box<crate::kimi_terminal::PreparedKimiContext>,
     },
     KimiContextReady {
         key: crate::kimi_terminal::KimiKey,
         attempt_id: u64,
-        context: Box<crate::kimi_terminal::PrContext>,
+        context: Box<crate::kimi_terminal::PreparedKimiContext>,
     },
     KimiContextFailed {
         key: crate::kimi_terminal::KimiKey,
@@ -331,11 +331,118 @@ pub use pr_desk_rs::review_view::{
 /// diff 文件的结构化解析结果（纯 Rust 数据可跨线程）。
 /// lines 的 i32 是真实行号（0 = 无行号，见 diffview::numbered_lines）。
 /// expanded：折叠状态，翻转后由 UI 缓存重建（前 3 个文件默认展开）。
-#[derive(Clone)]
 pub struct DiffFileData {
     pub path: String,
     pub lines: Vec<(diffview::LineKind, String, i32)>,
     pub expanded: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffFileStats {
+    pub adds: usize,
+    pub dels: usize,
+    pub max_disp: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DiffFileCacheKey {
+    path_ptr: usize,
+    path_len: usize,
+    lines_ptr: usize,
+    lines_len: usize,
+    first_text_ptr: usize,
+    first_text_len: usize,
+    last_text_ptr: usize,
+    last_text_len: usize,
+}
+
+impl DiffFileCacheKey {
+    fn new(file: &DiffFileData) -> Self {
+        let text_identity = |line: Option<&(diffview::LineKind, String, i32)>| {
+            line.map_or((0, 0), |(_, text, _)| (text.as_ptr() as usize, text.len()))
+        };
+        let (first_text_ptr, first_text_len) = text_identity(file.lines.first());
+        let (last_text_ptr, last_text_len) = text_identity(file.lines.last());
+        Self {
+            path_ptr: file.path.as_ptr() as usize,
+            path_len: file.path.len(),
+            lines_ptr: file.lines.as_ptr() as usize,
+            lines_len: file.lines.len(),
+            first_text_ptr,
+            first_text_len,
+            last_text_ptr,
+            last_text_len,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiffStatsCache {
+    entries: HashMap<DiffFileCacheKey, DiffFileStats>,
+}
+
+impl DiffStatsCache {
+    fn get_or_compute_with(
+        &mut self,
+        file: &DiffFileData,
+        compute: impl FnOnce(&DiffFileData) -> DiffFileStats,
+    ) -> DiffFileStats {
+        *self
+            .entries
+            .entry(DiffFileCacheKey::new(file))
+            .or_insert_with(|| compute(file))
+    }
+
+    fn insert(&mut self, file: &DiffFileData, stats: DiffFileStats) {
+        self.entries.insert(DiffFileCacheKey::new(file), stats);
+    }
+}
+
+fn compute_diff_file_stats(file: &DiffFileData) -> DiffFileStats {
+    let mut stats = DiffFileStats::default();
+    for (kind, text, _) in &file.lines {
+        match kind {
+            diffview::LineKind::Add => stats.adds += 1,
+            diffview::LineKind::Del => stats.dels += 1,
+            _ => {}
+        }
+        let display_width = text
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>();
+        stats.max_disp = stats.max_disp.max(display_width);
+    }
+    stats
+}
+
+fn diff_stats_cache() -> &'static Mutex<DiffStatsCache> {
+    static CACHE: std::sync::OnceLock<Mutex<DiffStatsCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DiffStatsCache::default()))
+}
+
+impl DiffFileData {
+    pub fn stats(&self) -> DiffFileStats {
+        diff_stats_cache()
+            .lock_recover()
+            .get_or_compute_with(self, compute_diff_file_stats)
+    }
+
+    fn prime_stats(&self) -> DiffFileStats {
+        self.stats()
+    }
+}
+
+impl Clone for DiffFileData {
+    fn clone(&self) -> Self {
+        let stats = self.stats();
+        let cloned = Self {
+            path: self.path.clone(),
+            lines: self.lines.clone(),
+            expanded: self.expanded,
+        };
+        diff_stats_cache().lock_recover().insert(&cloned, stats);
+        cloned
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1123,10 +1230,14 @@ pub fn parse_diff(diff: &str) -> Vec<DiffFileData> {
     diffview::split_files(diff)
         .into_iter()
         .enumerate()
-        .map(|(i, (path, text))| DiffFileData {
-            path,
-            lines: diffview::numbered_lines(&text),
-            expanded: i < 3,
+        .map(|(i, (path, text))| {
+            let file = DiffFileData {
+                path,
+                lines: diffview::numbered_lines(&text),
+                expanded: i < 3,
+            };
+            file.prime_stats();
+            file
         })
         .collect()
 }
@@ -1437,6 +1548,37 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0]["adds"], 1);
         assert_eq!(files[0]["dels"], 1);
+    }
+
+    #[test]
+    fn diff_stats_are_computed_once_and_reused() {
+        let file = DiffFileData {
+            path: "a.rs".into(),
+            lines: vec![
+                (diffview::LineKind::Add, "+new".into(), 1),
+                (diffview::LineKind::Del, "-旧".into(), 1),
+                (diffview::LineKind::Ctx, "中文".into(), 2),
+            ],
+            expanded: true,
+        };
+        let mut cache = DiffStatsCache::default();
+        let mut computations = 0;
+        for _ in 0..3 {
+            let stats = cache.get_or_compute_with(&file, |file| {
+                computations += 1;
+                compute_diff_file_stats(file)
+            });
+            assert_eq!(stats.adds, 1);
+            assert_eq!(stats.dels, 1);
+            assert_eq!(stats.max_disp, 4);
+        }
+        assert_eq!(computations, 1);
+
+        let parsed = parse_diff(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        assert_eq!(parsed[0].stats().adds, 1);
+        assert_eq!(parsed[0].stats().dels, 1);
     }
 
     #[test]

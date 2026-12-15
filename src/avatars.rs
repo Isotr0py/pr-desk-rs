@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const METADATA_CHECK_TTL: Duration = Duration::from_secs(1);
+
+fn metadata_check_due(last_check: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(last_check) >= METADATA_CHECK_TTL
+}
 
 /// login/org 名为 URL 路径片段，落盘前过滤掉非 [a-z0-9-] 字符并小写化。
 fn key(name: &str) -> String {
@@ -102,9 +107,54 @@ pub fn get_org_icon(ctx: &egui::Context, org: &str) -> Option<egui::TextureHandl
     load_cached(ctx, &org_icon_path(org))
 }
 
+enum RemoteTextureIdentity {
+    Hash(u64),
+    Bytes(std::sync::Arc<Vec<u8>>),
+}
+
+struct RemoteTextureCacheEntry {
+    identity: RemoteTextureIdentity,
+    texture: Option<egui::TextureHandle>,
+}
+
 thread_local! {
-    static REMOTE_TEX_CACHE: RefCell<HashMap<(String, String), (u64, Option<egui::TextureHandle>)>> =
+    static REMOTE_TEX_CACHE: RefCell<HashMap<(String, String), RemoteTextureCacheEntry>> =
         RefCell::new(HashMap::new());
+}
+
+fn load_remote_cached_with_identity(
+    ctx: &egui::Context,
+    kind: &str,
+    name: &str,
+    bytes: &[u8],
+    circle: bool,
+    identity: RemoteTextureIdentity,
+    is_hit: impl Fn(&RemoteTextureIdentity) -> bool,
+) -> Option<egui::TextureHandle> {
+    let key = (kind.to_string(), name.to_string());
+    REMOTE_TEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.get(&key) {
+            if is_hit(&entry.identity) {
+                return entry.texture.clone();
+            }
+        }
+        let texture = decode_remote_rgba(bytes, circle).map(|image| {
+            ctx.load_texture(
+                format!("avatar:remote:{kind}:{name}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        cache.insert(
+            key,
+            RemoteTextureCacheEntry {
+                identity,
+                texture: texture.clone(),
+            },
+        );
+        texture
+    })
 }
 
 fn load_remote_cached(
@@ -119,24 +169,33 @@ fn load_remote_cached(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     let hash = hasher.finish();
-    let key = (kind.to_string(), name.to_string());
-    REMOTE_TEX_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some((cached_hash, texture)) = cache.get(&key) {
-            if *cached_hash == hash {
-                return texture.clone();
-            }
-        }
-        let texture = decode_remote_rgba(bytes, circle).map(|image| {
-            ctx.load_texture(
-                format!("avatar:remote:{kind}:{name}"),
-                image,
-                egui::TextureOptions::LINEAR,
-            )
-        });
-        cache.insert(key, (hash, texture.clone()));
-        texture
-    })
+    load_remote_cached_with_identity(
+        ctx,
+        kind,
+        name,
+        bytes,
+        circle,
+        RemoteTextureIdentity::Hash(hash),
+        |cached| matches!(cached, RemoteTextureIdentity::Hash(cached) if *cached == hash),
+    )
+}
+
+fn load_remote_shared(
+    ctx: &egui::Context,
+    kind: &str,
+    name: &str,
+    bytes: &std::sync::Arc<Vec<u8>>,
+    circle: bool,
+) -> Option<egui::TextureHandle> {
+    load_remote_cached_with_identity(
+        ctx,
+        kind,
+        name,
+        bytes,
+        circle,
+        RemoteTextureIdentity::Bytes(bytes.clone()),
+        |cached| matches!(cached, RemoteTextureIdentity::Bytes(cached) if std::sync::Arc::ptr_eq(cached, bytes)),
+    )
 }
 
 fn decode_remote_rgba(bytes: &[u8], circle: bool) -> Option<egui::ColorImage> {
@@ -174,6 +233,22 @@ pub fn get_org_icon_bytes(
     load_remote_cached(ctx, "org", org, bytes, false)
 }
 
+fn get_avatar_bytes_shared(
+    ctx: &egui::Context,
+    login: &str,
+    bytes: &std::sync::Arc<Vec<u8>>,
+) -> Option<egui::TextureHandle> {
+    load_remote_shared(ctx, "user", login, bytes, true)
+}
+
+fn get_org_icon_bytes_shared(
+    ctx: &egui::Context,
+    org: &str,
+    bytes: &std::sync::Arc<Vec<u8>>,
+) -> Option<egui::TextureHandle> {
+    load_remote_shared(ctx, "org", org, bytes, false)
+}
+
 fn backend_texture(
     app: &std::sync::Arc<std::sync::Mutex<crate::state::App>>,
     ctx: &egui::Context,
@@ -194,8 +269,8 @@ fn backend_texture(
     if remote {
         let bytes = bytes?;
         return match kind {
-            "user" => get_avatar_bytes(ctx, name, &bytes),
-            _ => get_org_icon_bytes(ctx, name, &bytes),
+            "user" => get_avatar_bytes_shared(ctx, name, &bytes),
+            _ => get_org_icon_bytes_shared(ctx, name, &bytes),
         };
     }
     match kind {
@@ -222,34 +297,58 @@ pub fn org_icon_for_backend(
 
 // 进程内纹理缓存：列表每次重建（刷新/过滤/切档案）都会为每行取头像 + 组织图标，
 // 没有它每次重建 = 全量文件读盘 + PNG 解码（实测 108 行 600ms+）。
-// 以文件 mtime + TTL 做一致性校验：prefetch 写入（tmp+rename）或坏缓存被删都会使
-// mtime 变化/消失，下次访问自动重载；mtime 不变但超过 TTL 的纹理也不会继续命中。
+// 稳定帧在短 TTL 内直接复用；到期后以文件 mtime + 缓存 TTL 做一致性校验：
+// prefetch 写入（tmp+rename）或坏缓存被删都会使 mtime 变化/消失，下次检查自动重载。
 // 负缓存（文件缺席 → None）同样成立，prefetch 补拉落盘后 mtime 从 None 变 Some，
-// 自动命中新图。调用点都在 UI 线程（渲染时取纹理），thread_local 即可，无需 Send。
+// 下次检查命中新图。调用点都在 UI 线程（渲染时取纹理），thread_local 即可，无需 Send。
+struct LocalTextureCacheEntry {
+    mtime: Option<std::time::SystemTime>,
+    checked_at: std::time::Instant,
+    texture: Option<egui::TextureHandle>,
+}
+
 thread_local! {
-    static TEX_CACHE: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Option<egui::TextureHandle>)>> =
+    static TEX_CACHE: RefCell<HashMap<PathBuf, LocalTextureCacheEntry>> =
         RefCell::new(HashMap::new());
 }
 
 fn load_cached(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let now = std::time::SystemTime::now();
+    let instant_now = std::time::Instant::now();
+    let system_now = std::time::SystemTime::now();
     TEX_CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some((mt, tex)) = c.get(path) {
-            if cache_hit(*mt, mtime, now) {
-                return tex.clone();
+        if let Some(entry) = c.get(path) {
+            if !metadata_check_due(entry.checked_at, instant_now) {
+                return if cache_hit(entry.mtime, entry.mtime, system_now) {
+                    entry.texture.clone()
+                } else {
+                    None
+                };
             }
         }
-        let tex = load_rgba(path).map(|img| {
+        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Some(entry) = c.get_mut(path) {
+            if cache_hit(entry.mtime, mtime, system_now) {
+                entry.checked_at = instant_now;
+                return entry.texture.clone();
+            }
+        }
+        let texture = load_rgba(path).map(|img| {
             ctx.load_texture(
                 format!("avatar:{}", path.display()),
                 img,
                 egui::TextureOptions::LINEAR,
             )
         });
-        c.insert(path.to_path_buf(), (mtime, tex.clone()));
-        tex
+        c.insert(
+            path.to_path_buf(),
+            LocalTextureCacheEntry {
+                mtime,
+                checked_at: instant_now,
+                texture: texture.clone(),
+            },
+        );
+        texture
     })
 }
 
@@ -398,7 +497,17 @@ mod tests {
     }
 
     #[test]
-    fn backend_bytes_decode_without_a_cache_path() {
+    fn local_metadata_checks_use_a_short_ttl() {
+        let now = std::time::Instant::now();
+        assert!(!metadata_check_due(now, now));
+        assert!(!metadata_check_due(
+            now,
+            now + METADATA_CHECK_TTL - Duration::from_millis(1),
+        ));
+        assert!(metadata_check_due(now, now + METADATA_CHECK_TTL));
+    }
+
+    fn png_bytes() -> Vec<u8> {
         let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             2,
             2,
@@ -411,9 +520,28 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn backend_bytes_decode_without_a_cache_path() {
+        let bytes = png_bytes();
         let ctx = egui::Context::default();
         assert!(get_avatar_bytes(&ctx, "user", &bytes).is_some());
         assert!(get_org_icon_bytes(&ctx, "org", &bytes).is_some());
         assert!(get_avatar_bytes(&ctx, "invalid", b"not an image").is_none());
+    }
+
+    #[test]
+    fn shared_remote_bytes_hit_by_arc_identity_and_decode_replacements() {
+        let bytes = std::sync::Arc::new(png_bytes());
+        let ctx = egui::Context::default();
+        let first = get_avatar_bytes_shared(&ctx, "shared-user", &bytes).unwrap();
+        let cached = get_avatar_bytes_shared(&ctx, "shared-user", &bytes.clone()).unwrap();
+        assert_eq!(first.id(), cached.id());
+
+        let replacement = std::sync::Arc::new(bytes.as_ref().clone());
+        let decoded = get_avatar_bytes_shared(&ctx, "shared-user", &replacement).unwrap();
+        assert_ne!(first.id(), decoded.id());
     }
 }

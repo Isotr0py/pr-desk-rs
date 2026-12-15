@@ -147,6 +147,19 @@ root URL, such as `http://pr-desk.example.invalid:8787`, and paste the same
 access token. Do not append `/api`, a query or a fragment. Click **Connect** (or
 **Retry connection** after editing an existing remote configuration).
 
+Remote settings can save multiple named server entries. Select an entry from the
+saved-server dropdown to fill the form with its URL and token. Saving an entry
+only stores the current form as a draft; it does not connect, reconnect or
+validate the server. Use **Connect** or **Retry connection** to establish a
+session. Saved server details are automatically filled back into the form after
+restarting the native client. While a server is active, saving another entry
+leaves its current name, URL and token untouched, and edits to the active entry's
+URL or token require **Retry connection** instead of **Save**.
+
+To delete the entry for the currently active server, first choose **Disconnect
+and use local backend**, then delete the entry. Remote access tokens are stored
+in plaintext in the client's `config.toml`; protect that file accordingly.
+
 A connection becomes active only after authentication, the event stream and the
 initial snapshot succeed and the configuration is saved. A failed candidate
 connection leaves the current local or remote session running. A successful

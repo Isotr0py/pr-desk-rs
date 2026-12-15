@@ -21,6 +21,12 @@ pub struct PrContext {
     pub git_ready: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct PreparedKimiContext {
+    pub context: PrContext,
+    pub repository: PathBuf,
+}
+
 impl PrContext {
     pub fn from_snapshot(
         snapshot: &pr_desk_rs::ocr::OcrGitSnapshot,
@@ -227,12 +233,35 @@ pub struct KimiTerminal {
     runtime: TerminalRuntime<KimiTerminalInput>,
     last_response: Option<TerminalResponse>,
     swarm_startup_pending: bool,
+    last_readiness_check: Option<std::time::Instant>,
 }
 
 pub(crate) const KIMI_SWARM_STARTUP_INPUT: &[u8] = b"\x1b[200~/swarm on\x1b[201~\r";
 
 pub(crate) fn kimi_cli_is_ready(text: &str) -> bool {
     text.contains("Welcome to Kimi Code!") || text.contains("MCP server ")
+}
+
+const READINESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn check_kimi_readiness(
+    pending: &mut bool,
+    last_check: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    full_text: impl FnOnce() -> String,
+) -> bool {
+    if !*pending
+        || last_check
+            .is_some_and(|last| now.saturating_duration_since(last) < READINESS_CHECK_INTERVAL)
+    {
+        return false;
+    }
+    *last_check = Some(now);
+    if !kimi_cli_is_ready(&full_text()) {
+        return false;
+    }
+    *pending = false;
+    true
 }
 
 fn kimi_launch_args(fresh: bool) -> Vec<String> {
@@ -255,6 +284,25 @@ fn kimi_launch_args_for_context(context: &PrContext, fresh: bool) -> Vec<String>
     kimi_launch_args(fresh)
 }
 
+pub(crate) fn kimi_prepared_pty_config(
+    cfg: &Config,
+    context: &PrContext,
+    repository: &Path,
+    fresh: bool,
+    initial_size: TerminalSize,
+) -> PtyConfig {
+    let shell = pr_desk_rs::ocr::resolve_kimi_cli_path(&cfg.kimi_cli_path)
+        .to_string_lossy()
+        .into_owned();
+    PtyConfig {
+        shell: Some(shell),
+        args: kimi_launch_args_for_context(context, fresh),
+        cwd: Some(repository.to_path_buf()),
+        env: pr_desk_rs::ocr::git_network_env(cfg),
+        initial_size,
+    }
+}
+
 pub(crate) fn kimi_pty_config(
     cfg: &Config,
     context: &PrContext,
@@ -262,21 +310,26 @@ pub(crate) fn kimi_pty_config(
     fresh: bool,
     initial_size: TerminalSize,
 ) -> Result<PtyConfig> {
-    let shell = pr_desk_rs::ocr::resolve_kimi_cli_path(&cfg.kimi_cli_path)
-        .to_string_lossy()
-        .into_owned();
-    let cwd = if context.git_ready {
+    let repository = if context.git_ready {
         prepare_context_dir(context, workspace_root)?
     } else {
         prepare_pending_context_dir(context, workspace_root)?
     };
-    Ok(PtyConfig {
-        shell: Some(shell),
-        args: kimi_launch_args_for_context(context, fresh),
-        cwd: Some(cwd),
-        env: pr_desk_rs::ocr::git_network_env(cfg),
+    Ok(kimi_prepared_pty_config(
+        cfg,
+        context,
+        &repository,
+        fresh,
         initial_size,
-    })
+    ))
+}
+
+fn terminal_config(theme: &str) -> TerminalConfig {
+    let mut config = TerminalConfig::default();
+    config.theme = crate::theme::terminal_theme(theme);
+    config.background_opacity = crate::theme::terminal_background_opacity(theme);
+    config.idle_poll_interval_ms = 0;
+    config
 }
 
 impl KimiTerminal {
@@ -286,42 +339,48 @@ impl KimiTerminal {
         input: KimiTerminalInput,
         swarm_startup_pending: bool,
     ) -> Self {
-        let mut config = TerminalConfig::default();
-        config.theme = crate::theme::terminal_theme(theme);
-        config.background_opacity = crate::theme::terminal_background_opacity(theme);
         Self {
             key,
-            runtime: TerminalRuntime::with_config(input, config),
+            runtime: TerminalRuntime::with_config(input, terminal_config(theme)),
             last_response: None,
             swarm_startup_pending,
+            last_readiness_check: None,
         }
     }
 
-    pub fn spawn(
+    fn spawn_with_config(
         key: KimiKey,
         cfg: &Config,
-        context: &PrContext,
+        config: PtyConfig,
         ctx: &egui::Context,
-        fresh: bool,
     ) -> Result<Self> {
         let repaint = ctx.clone();
-        let backend = PtyBackend::spawn_with_repaint(
-            kimi_pty_config(
-                cfg,
-                context,
-                &key.workspace_root,
-                fresh,
-                TerminalSize::new(100, 32),
-            )?,
-            Box::new(move || repaint.request_repaint()),
-        )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let backend =
+            PtyBackend::spawn_with_repaint(config, Box::new(move || repaint.request_repaint()))
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         Ok(Self::with_input(
             key,
             &cfg.theme,
             KimiTerminalInput::Local(backend),
             true,
         ))
+    }
+
+    pub fn spawn_prepared(
+        key: KimiKey,
+        cfg: &Config,
+        prepared: &PreparedKimiContext,
+        ctx: &egui::Context,
+        fresh: bool,
+    ) -> Result<Self> {
+        let config = kimi_prepared_pty_config(
+            cfg,
+            &prepared.context,
+            &prepared.repository,
+            fresh,
+            TerminalSize::new(100, 32),
+        );
+        Self::spawn_with_config(key, cfg, config, ctx)
     }
 
     pub fn spawn_remote(
@@ -352,8 +411,13 @@ impl KimiTerminal {
         config.theme = crate::theme::terminal_theme(theme);
         config.background_opacity = crate::theme::terminal_background_opacity(theme);
         self.last_response = Some(self.runtime.show(ui));
-        if self.swarm_startup_pending && kimi_cli_is_ready(&self.runtime.terminal().full_text()) {
-            self.swarm_startup_pending = false;
+        let ready = check_kimi_readiness(
+            &mut self.swarm_startup_pending,
+            &mut self.last_readiness_check,
+            std::time::Instant::now(),
+            || self.runtime.terminal().full_text(),
+        );
+        if ready {
             if let Err(error) = self.send_bytes(KIMI_SWARM_STARTUP_INPUT) {
                 tracing::warn!("Kimi CLI swarm 初始化失败：{error}");
             }
@@ -396,6 +460,40 @@ mod tests {
         assert!(!kimi_cli_is_ready("Kimi is starting"));
         assert!(kimi_cli_is_ready("Welcome to Kimi Code!"));
         assert!(kimi_cli_is_ready("MCP server \"plugin\" connected"));
+    }
+
+    #[test]
+    fn terminal_readiness_is_callback_driven_and_throttled() {
+        assert_eq!(terminal_config("dark").idle_poll_interval_ms, 0);
+        let start = std::time::Instant::now();
+        let mut pending = true;
+        let mut last_check = None;
+        let full_text_calls = std::cell::Cell::new(0);
+        let mut check = |now: std::time::Instant, text: &str| {
+            check_kimi_readiness(&mut pending, &mut last_check, now, || {
+                full_text_calls.set(full_text_calls.get() + 1);
+                text.to_string()
+            })
+        };
+        assert!(!check(start, "Kimi is starting"));
+        assert_eq!(full_text_calls.get(), 1);
+        assert!(!check(
+            start + READINESS_CHECK_INTERVAL - std::time::Duration::from_millis(1),
+            "Welcome to Kimi Code!",
+        ));
+        assert_eq!(full_text_calls.get(), 1);
+        assert!(check(
+            start + READINESS_CHECK_INTERVAL,
+            "Welcome to Kimi Code!",
+        ));
+        assert_eq!(full_text_calls.get(), 2);
+        assert!(!check(
+            start + READINESS_CHECK_INTERVAL * 2,
+            "Welcome to Kimi Code!",
+        ));
+        assert_eq!(full_text_calls.get(), 2);
+        drop(check);
+        assert!(!pending);
     }
 
     #[test]
@@ -561,7 +659,7 @@ mod tests {
 
         let cfg = Config::default();
         let pending_config =
-            kimi_pty_config(&cfg, &context, &root, false, TerminalSize::new(100, 32)).unwrap();
+            kimi_prepared_pty_config(&cfg, &context, &pending, false, TerminalSize::new(100, 32));
         assert_eq!(pending_config.cwd.as_deref(), Some(pending.as_path()));
         assert_eq!(
             pending_config.args,
@@ -579,8 +677,13 @@ mod tests {
                 .unwrap()
                 .contains("Git objects are still being prepared")
         );
-        let published_config =
-            kimi_pty_config(&cfg, &context, &root, false, TerminalSize::new(100, 32)).unwrap();
+        let published_config = kimi_prepared_pty_config(
+            &cfg,
+            &context,
+            &published,
+            false,
+            TerminalSize::new(100, 32),
+        );
         assert_eq!(published_config, pending_config);
         let _ = std::fs::remove_dir_all(root);
     }
