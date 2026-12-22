@@ -102,7 +102,7 @@ jobs:
         run: cargo test --all-targets --locked --target ${{ matrix.target }}
 
   build:
-    if: github.event_name != 'pull_request'
+    if: always() && github.event_name != 'pull_request'
     needs: [frontend, test]
     strategy:
       fail-fast: false
@@ -202,7 +202,7 @@ jobs:
           path: dist/pr-desk-rs-${{ matrix.name }}.*
 
   release:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -212,12 +212,14 @@ jobs:
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: pr-desk-rs-*
           path: dist
           merge-multiple: true
 
       - name: Generate update manifest
+        id: manifest
         env:
           BUILD_SHA: ${{ github.sha }}
           BUILD_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -229,6 +231,8 @@ jobs:
           import os
           from pathlib import Path
 
+          dist = Path("dist")
+          dist.mkdir(exist_ok=True)
           packages = {
               "windows-x86_64": ("pr-desk-rs-windows-x86_64.zip", "zip"),
               "linux-x86_64": ("pr-desk-rs-linux-x86_64.tar.gz", "tar.gz"),
@@ -236,9 +240,13 @@ jobs:
           }
           assets = {}
           for platform, (source_name, extension) in packages.items():
+              source = dist / source_name
+              if not source.is_file():
+                  print(f"Skipping unavailable {platform} package")
+                  continue
               filename = f"pr-desk-rs-{platform}-{os.environ['BUILD_ID']}.{extension}"
-              path = Path("dist") / filename
-              (Path("dist") / source_name).rename(path)
+              path = dist / filename
+              source.rename(path)
               digest = hashlib.sha256()
               with path.open("rb") as package:
                   for chunk in iter(lambda: package.read(1024 * 1024), b""):
@@ -255,13 +263,15 @@ jobs:
               "channel": os.environ["BUILD_CHANNEL"],
               "assets": assets,
           }
-          Path("dist/update-manifest.json").write_text(
+          (dist / "update-manifest.json").write_text(
               json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
           )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"has_assets={str(bool(assets)).lower()}\n")
           PY
 
       - name: Clean orphaned nightly packages before upload
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.manifest.outputs.has_assets == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -275,7 +285,7 @@ jobs:
           fi
 
       - name: Move nightly tag to current commit
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.manifest.outputs.has_assets == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -290,6 +300,7 @@ jobs:
           fi
 
       - name: Upload immutable release packages
+        if: steps.manifest.outputs.has_assets == 'true'
         uses: softprops/action-gh-release@v2
         env:
           BUILD_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -304,6 +315,7 @@ jobs:
           generate_release_notes: true
 
       - name: Upload update manifest
+        if: steps.manifest.outputs.has_assets == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref == 'refs/heads/main' && 'nightly' || github.ref_name }}
@@ -314,7 +326,7 @@ jobs:
           generate_release_notes: false
 
       - name: Keep only current nightly packages
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.manifest.outputs.has_assets == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
