@@ -88,6 +88,8 @@ const TEMPLATE: &str = r#"# PR Desk 桌面端配置（也可在应用内 ⚙ 设
 # GUI 后端模式：local（本地完整功能）/ remote（连接远程 GUI 后端）
 backend_mode = "local"
 # 远程 GUI 后端 HTTP(S) 根地址与访问令牌（仅 remote 模式使用；令牌长度 32-4096 字节）
+# remote_backend_name 选择当前服务器；remote_backend.<name>.url/token 保存服务器列表
+remote_backend_name = ""
 remote_backend_url = ""
 remote_backend_token = ""
 # AstrBot 服务器地址（插件 web API 挂载于 /api/v1/plugins/extensions/astrbot_plugin_github_pr_review）
@@ -150,6 +152,14 @@ web_kimi_enabled = false
 # panel_width = 420
 "#;
 
+/// 一个远程 GUI 后端服务器。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBackend {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+}
+
 /// 一个远程数据源档案（AstrBot 插件服务器连接参数）。
 /// 名为 "default" 的档案不单独落盘——它是顶层 server_url/sync_token/astrbot_api_key 的映射。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,9 +188,11 @@ pub fn is_reserved_profile_name(name: &str) -> bool {
 pub struct Config {
     /// GUI 后端："local" = 本地完整功能；"remote" = 仅连接远程 GUI 后端
     pub backend_mode: String,
-    /// 远程 GUI 后端根地址与访问令牌；连接层负责校验，空值不在加载时触发回退
+    /// 当前远程 GUI 后端的根地址与访问令牌；连接层负责校验，空值不在加载时触发回退
     pub remote_backend_url: String,
     pub remote_backend_token: String,
+    pub remote_backends: Vec<RemoteBackend>,
+    pub remote_backend_name: String,
     pub server_url: String,
     pub sync_token: String,
     /// AstrBot 面板 API Key（新版 AstrBot 对 /api 路由强制鉴权；空 = 不发送）
@@ -244,6 +256,8 @@ impl Default for Config {
             backend_mode: "local".into(),
             remote_backend_url: String::new(),
             remote_backend_token: String::new(),
+            remote_backends: Vec::new(),
+            remote_backend_name: String::new(),
             server_url: "http://127.0.0.1:6185".into(),
             sync_token: String::new(),
             astrbot_api_key: String::new(),
@@ -371,6 +385,41 @@ fn parse_profile_line(rest: &str, profiles: &mut Vec<Profile>) {
     }
 }
 
+fn parse_remote_backend_line(rest: &str, backends: &mut Vec<RemoteBackend>) {
+    let Some((name, rest)) = rest.split_once('.') else {
+        return;
+    };
+    let Some((field, value)) = rest.split_once('=') else {
+        return;
+    };
+    if !valid_profile_name(name) {
+        tracing::warn!("忽略非法远程后端名的配置行: remote_backend.{name}.*");
+        return;
+    }
+    let field = field.trim();
+    if !matches!(field, "url" | "token") {
+        tracing::warn!("忽略未知远程后端字段: remote_backend.{name}.{field}");
+        return;
+    }
+    let value = unquote(strip_inline_comment(value));
+    let idx = match backends.iter().position(|backend| backend.name == name) {
+        Some(i) => i,
+        None => {
+            backends.push(RemoteBackend {
+                name: name.to_string(),
+                url: String::new(),
+                token: String::new(),
+            });
+            backends.len() - 1
+        }
+    };
+    match field {
+        "url" => backends[idx].url = value,
+        "token" => backends[idx].token = value,
+        _ => unreachable!(),
+    }
+}
+
 fn resolve_llm_key(env: Option<String>, config: Option<String>) -> Option<String> {
     env.filter(|key| !key.is_empty())
         .or_else(|| config.filter(|key| !key.is_empty()))
@@ -473,6 +522,64 @@ impl Config {
         out
     }
 
+    pub fn upsert_remote_backend(&mut self, name: &str, url: &str, token: &str) -> Result<()> {
+        anyhow::ensure!(valid_profile_name(name), "invalid remote backend name");
+        let backend = RemoteBackend {
+            name: name.to_string(),
+            url: url.to_string(),
+            token: token.to_string(),
+        };
+        if let Some(current) = self
+            .remote_backends
+            .iter_mut()
+            .find(|current| current.name == name)
+        {
+            *current = backend;
+        } else {
+            self.remote_backends.push(backend);
+        }
+        self.remote_backend_name = name.to_string();
+        self.remote_backend_url = url.to_string();
+        self.remote_backend_token = token.to_string();
+        Ok(())
+    }
+
+    pub fn select_remote_backend(&mut self, name: &str) -> Result<()> {
+        let backend = self
+            .remote_backends
+            .iter()
+            .find(|backend| backend.name == name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown remote backend: {name}"))?;
+        self.remote_backend_name = backend.name;
+        self.remote_backend_url = backend.url;
+        self.remote_backend_token = backend.token;
+        Ok(())
+    }
+
+    pub fn remove_remote_backend(&mut self, name: &str) -> Result<()> {
+        let index = self
+            .remote_backends
+            .iter()
+            .position(|backend| backend.name == name)
+            .ok_or_else(|| anyhow::anyhow!("unknown remote backend: {name}"))?;
+        self.remote_backends.remove(index);
+        if self.remote_backend_name == name {
+            if self.remote_backends.is_empty() {
+                self.remote_backend_name.clear();
+                self.remote_backend_url.clear();
+                self.remote_backend_token.clear();
+            } else {
+                let backend =
+                    self.remote_backends[index.min(self.remote_backends.len() - 1)].clone();
+                self.remote_backend_name = backend.name;
+                self.remote_backend_url = backend.url;
+                self.remote_backend_token = backend.token;
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
         if !path.exists() {
             if let Some(parent) = path.parent() {
@@ -495,6 +602,10 @@ impl Config {
                 parse_profile_line(rest, &mut cfg.profiles);
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("remote_backend.") {
+                parse_remote_backend_line(rest, &mut cfg.remote_backends);
+                continue;
+            }
             if let Some(v) = parse_value(line, "backend_mode") {
                 let v = unquote(v);
                 cfg.backend_mode = match v.as_str() {
@@ -504,6 +615,8 @@ impl Config {
                         "local".into()
                     }
                 };
+            } else if let Some(v) = parse_value(line, "remote_backend_name") {
+                cfg.remote_backend_name = unquote(v);
             } else if let Some(v) = parse_value(line, "remote_backend_url") {
                 cfg.remote_backend_url = unquote(v);
             } else if let Some(v) = parse_value(line, "remote_backend_token") {
@@ -634,6 +747,33 @@ impl Config {
                 cfg.panel_width = v.trim().parse::<f64>().ok().filter(|n| *n > 0.0);
             }
         }
+        if cfg.remote_backends.is_empty() {
+            if !cfg.remote_backend_url.is_empty() || !cfg.remote_backend_token.is_empty() {
+                cfg.remote_backends.push(RemoteBackend {
+                    name: "default".into(),
+                    url: cfg.remote_backend_url.clone(),
+                    token: cfg.remote_backend_token.clone(),
+                });
+                cfg.remote_backend_name = "default".into();
+            } else {
+                cfg.remote_backend_name.clear();
+            }
+        } else {
+            if !cfg
+                .remote_backends
+                .iter()
+                .any(|backend| backend.name == cfg.remote_backend_name)
+            {
+                cfg.remote_backend_name = cfg.remote_backends[0].name.clone();
+            }
+            let backend = cfg
+                .remote_backends
+                .iter()
+                .find(|backend| backend.name == cfg.remote_backend_name)
+                .expect("selected remote backend exists");
+            cfg.remote_backend_url = backend.url.clone();
+            cfg.remote_backend_token = backend.token.clone();
+        }
         // active_profile 缺省：有顶层 sync_token 的旧配置落 "default"，否则本地模式
         cfg.active_profile = match active {
             Some(name) => name,
@@ -650,6 +790,28 @@ impl Config {
 
     /// 写回 config.toml：逐行替换已知键的值，注释/其它行原样保留；缺键追加到末尾。
     pub fn save(&self, path: &Path) -> Result<()> {
+        let mut remote_backends = self.remote_backends.clone();
+        remote_backends.retain(|backend| valid_profile_name(&backend.name));
+        let remote_backend_name = if remote_backends.is_empty() {
+            if !self.remote_backend_url.is_empty() || !self.remote_backend_token.is_empty() {
+                remote_backends.push(RemoteBackend {
+                    name: "default".into(),
+                    url: self.remote_backend_url.clone(),
+                    token: self.remote_backend_token.clone(),
+                });
+                "default".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            let index = remote_backends
+                .iter()
+                .position(|backend| backend.name == self.remote_backend_name)
+                .unwrap_or(0);
+            remote_backends[index].url = self.remote_backend_url.clone();
+            remote_backends[index].token = self.remote_backend_token.clone();
+            remote_backends[index].name.clone()
+        };
         let repos_toml = format!(
             "[{}]",
             self.repos
@@ -660,6 +822,7 @@ impl Config {
         );
         let kv: Vec<(&str, String)> = vec![
             ("backend_mode", quote(&self.backend_mode)),
+            ("remote_backend_name", quote(&remote_backend_name)),
             ("remote_backend_url", quote(&self.remote_backend_url)),
             ("remote_backend_token", quote(&self.remote_backend_token)),
             ("server_url", quote(&self.server_url)),
@@ -727,10 +890,12 @@ impl Config {
             Ok(text) => text.lines().map(|l| l.to_string()).collect(),
             Err(_) => TEMPLATE.lines().map(|l| l.to_string()).collect(),
         };
-        // 自定义档案行全部摘除后按 self.profiles 重写（profile.* 是唯一前缀，不碰注释行）
+        // 档案与远程后端行全部摘除后按内存状态重写，不碰注释和其它未知行
         lines.retain(|l| {
             let t = l.trim_start();
-            t.is_empty() || t.starts_with('#') || !t.starts_with("profile.")
+            t.is_empty()
+                || t.starts_with('#')
+                || (!t.starts_with("profile.") && !t.starts_with("remote_backend."))
         });
         let mut seen = vec![false; kv.len()];
         for (i, line) in lines.iter_mut().enumerate() {
@@ -753,6 +918,18 @@ impl Config {
             if !seen[k] {
                 lines.push(format!("{key} = {val}"));
             }
+        }
+        for backend in &remote_backends {
+            lines.push(format!(
+                "remote_backend.{}.url = {}",
+                backend.name,
+                quote(&backend.url)
+            ));
+            lines.push(format!(
+                "remote_backend.{}.token = {}",
+                backend.name,
+                quote(&backend.token)
+            ));
         }
         // 自定义档案重写到末尾（"default" 映射顶层键不落 profile.* 行；非法名防御性跳过）
         for p in &self.profiles {
@@ -1086,6 +1263,12 @@ mod tests {
             backend_mode: "remote".into(),
             remote_backend_url: "https://[2001:db8::10]:8443/".into(),
             remote_backend_token: "0123456789abcdef0123456789abcdef".into(),
+            remote_backends: vec![RemoteBackend {
+                name: "default".into(),
+                url: "https://[2001:db8::10]:8443/".into(),
+                token: "0123456789abcdef0123456789abcdef".into(),
+            }],
+            remote_backend_name: "default".into(),
             server_url: "http://nas:6185".into(),
             sync_token: "tok-1".into(),
             astrbot_api_key: "ak-1".into(),
@@ -1487,5 +1670,216 @@ mod tests {
         assert!(is_reserved_profile_name("local"));
         assert!(is_reserved_profile_name("default"));
         assert!(!is_reserved_profile_name("nas"));
+    }
+
+    fn remote_backend(name: &str, url: &str, token: &str) -> RemoteBackend {
+        RemoteBackend {
+            name: name.into(),
+            url: url.into(),
+            token: token.into(),
+        }
+    }
+
+    #[test]
+    fn remote_backends_roundtrip_and_empty_config_has_no_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "prdesk-cfg-remote-roundtrip-{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(Config::load(&path).unwrap().remote_backends.is_empty());
+
+        let mut cfg = Config::default();
+        cfg.upsert_remote_backend("alpha", "https://alpha.example.test", "token-alpha")
+            .unwrap();
+        cfg.upsert_remote_backend("beta", "https://beta.example.test", "token-beta")
+            .unwrap();
+        cfg.save(&path).unwrap();
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.remote_backends,
+            vec![
+                remote_backend("alpha", "https://alpha.example.test", "token-alpha"),
+                remote_backend("beta", "https://beta.example.test", "token-beta"),
+            ]
+        );
+        assert_eq!(loaded.remote_backend_name, "beta");
+        assert_eq!(loaded.remote_backend_url, "https://beta.example.test");
+        assert_eq!(loaded.remote_backend_token, "token-beta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_remote_backend_migrates_to_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "prdesk-cfg-remote-migration-{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "remote_backend_url = \"https://legacy.example.test\"\n\
+             remote_backend_token = \"legacy-token\"\n",
+        )
+        .unwrap();
+
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.remote_backend_name, "default");
+        assert_eq!(
+            cfg.remote_backends,
+            vec![remote_backend(
+                "default",
+                "https://legacy.example.test",
+                "legacy-token"
+            )]
+        );
+        cfg.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("remote_backend_name = \"default\""));
+        assert!(text.contains("remote_backend.default.url = \"https://legacy.example.test\""));
+        assert!(text.contains("remote_backend.default.token = \"legacy-token\""));
+        assert_eq!(
+            Config::load(&path).unwrap().remote_backends,
+            cfg.remote_backends
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_backend_selection_survives_a_b_a_switches() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-cfg-remote-switch-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let mut cfg = Config::default();
+        cfg.upsert_remote_backend("alpha", "https://alpha.example.test", "token-alpha")
+            .unwrap();
+        cfg.upsert_remote_backend("beta", "https://beta.example.test", "token-beta")
+            .unwrap();
+        cfg.select_remote_backend("alpha").unwrap();
+        cfg.save(&path).unwrap();
+
+        let mut loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.remote_backend_name, "alpha");
+        loaded.select_remote_backend("beta").unwrap();
+        loaded.save(&path).unwrap();
+        let mut loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.remote_backend_url, "https://beta.example.test");
+        loaded.select_remote_backend("alpha").unwrap();
+        loaded.save(&path).unwrap();
+        let mut loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.remote_backend_name, "alpha");
+        assert_eq!(loaded.remote_backend_url, "https://alpha.example.test");
+        assert_eq!(loaded.remote_backend_token, "token-alpha");
+        assert!(loaded.select_remote_backend("missing").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_remote_backend_updates_existing_entry_and_current_fields() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-cfg-remote-update-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let mut cfg = Config::default();
+        cfg.upsert_remote_backend("alpha", "https://old.example.test", "old-token")
+            .unwrap();
+        cfg.upsert_remote_backend("alpha", "https://new.example.test", "new-token")
+            .unwrap();
+        assert_eq!(cfg.remote_backends.len(), 1);
+        assert_eq!(cfg.remote_backend_url, "https://new.example.test");
+        assert_eq!(cfg.remote_backend_token, "new-token");
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.remote_backends,
+            vec![remote_backend(
+                "alpha",
+                "https://new.example.test",
+                "new-token"
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_remote_backend_selects_next_or_clears_current_fields() {
+        let mut cfg = Config::default();
+        cfg.upsert_remote_backend("alpha", "https://alpha.example.test", "token-alpha")
+            .unwrap();
+        cfg.upsert_remote_backend("beta", "https://beta.example.test", "token-beta")
+            .unwrap();
+        cfg.select_remote_backend("alpha").unwrap();
+        cfg.remove_remote_backend("alpha").unwrap();
+        assert_eq!(cfg.remote_backend_name, "beta");
+        assert_eq!(cfg.remote_backend_url, "https://beta.example.test");
+        assert_eq!(cfg.remote_backend_token, "token-beta");
+        cfg.remove_remote_backend("beta").unwrap();
+        assert!(cfg.remote_backends.is_empty());
+        assert!(cfg.remote_backend_name.is_empty());
+        assert!(cfg.remote_backend_url.is_empty());
+        assert!(cfg.remote_backend_token.is_empty());
+        assert!(cfg.remove_remote_backend("missing").is_err());
+    }
+
+    #[test]
+    fn upsert_remote_backend_rejects_invalid_names_and_allows_default() {
+        let mut cfg = Config::default();
+        for name in ["", "Bad", "bad name", "../etc", "bad.name"] {
+            assert!(cfg.upsert_remote_backend(name, "url", "token").is_err());
+        }
+        assert!(
+            cfg.upsert_remote_backend(&"x".repeat(65), "url", "token")
+                .is_err()
+        );
+        assert!(cfg.remote_backends.is_empty());
+        assert!(cfg.remote_backend_name.is_empty());
+        cfg.upsert_remote_backend("default", "https://default.example.test", "token")
+            .unwrap();
+        assert_eq!(cfg.remote_backend_name, "default");
+    }
+
+    #[test]
+    fn remote_backend_save_preserves_comments_unknown_lines_and_profiles() {
+        let dir =
+            std::env::temp_dir().join(format!("prdesk-cfg-remote-comments-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "# keep remote comment\n\
+             remote_backend.old.url = \"https://old.example.test\"\n\
+             remote_backend.old.token = \"old-token\"\n\
+             future_setting = \"keep\"\n\
+             # keep profile comment\n\
+             profile.nas.server_url = \"https://astrbot.example.test\"\n\
+             profile.nas.sync_token = \"sync-token\"\n\
+             profile.nas.api_key = \"api-key\"\n",
+        )
+        .unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.upsert_remote_backend("alpha", "https://alpha.example.test", "token-alpha")
+            .unwrap();
+        cfg.remove_remote_backend("old").unwrap();
+        cfg.save(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep remote comment"));
+        assert!(text.contains("# keep profile comment"));
+        assert!(text.contains("future_setting = \"keep\""));
+        assert!(text.contains("profile.nas.server_url = \"https://astrbot.example.test\""));
+        assert!(text.contains("profile.nas.sync_token = \"sync-token\""));
+        assert!(!text.contains("remote_backend.old."));
+        assert!(text.contains("remote_backend.alpha.url = \"https://alpha.example.test\""));
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles[0].name, "nas");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -276,9 +276,10 @@ pub fn apply_pull_scoped(
             )
         })
         .collect();
-    db.conn.execute_batch("BEGIN IMMEDIATE")?;
-    let applied = (|| -> Result<Vec<(String, i64)>> {
-        let existing = db.existing_pr_keys(&keys)?;
+    let conn = db.conn();
+    let new_pr_keys = (|| -> Result<Vec<(String, i64)>> {
+        let tx = conn.unchecked_transaction()?;
+        let existing = Db::existing_pr_keys_on(&tx, &keys)?;
         let mut seen = std::collections::HashSet::new();
         let new_pr_keys = keys
             .iter()
@@ -289,40 +290,32 @@ pub fn apply_pull_scoped(
             let mut p = p.clone();
             p["source"] = Value::from("server");
             normalize_row_ts(&mut p, &["updated_at", "extras_updated_at"]);
-            db.upsert_pr(&p)?;
+            Db::upsert_pr_on(&tx, &p)?;
         }
         for r in &reviews {
             let mut r = r.clone();
             normalize_row_ts(&mut r, &["reviewed_at"]);
-            db.upsert_remote_review(&r)?;
+            Db::upsert_remote_review_on(&tx, &r)?;
         }
         for t in &todos {
             let mut t = t.clone();
             normalize_row_ts(&mut t, &["created_at", "done_at", "updated_at"]);
-            db.upsert_todo(&t)?;
+            Db::upsert_todo_on(&tx, &t)?;
         }
         // server_time 原样存游标：它会在下次 sync_pull 时作为 since 原样回传服务器，
         // 服务器按自家格式比较，本地不做归一化以免破坏服务器侧语义。
         if let Some(ts) = body["server_time"].as_str() {
-            db.set_cursor_scoped(endpoint, generation, ts)?;
+            Db::set_cursor_scoped_on(&tx, endpoint, generation, ts)?;
         }
+        tx.commit()?;
         Ok(new_pr_keys)
-    })();
-    match applied {
-        Ok(new_pr_keys) => {
-            db.conn.execute_batch("COMMIT")?;
-            Ok(PullSummary {
-                pr_count: prs.len(),
-                review_count: reviews.len(),
-                todo_count: todos.len(),
-                new_pr_keys,
-            })
-        }
-        Err(e) => {
-            let _ = db.conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    })()?;
+    Ok(PullSummary {
+        pr_count: prs.len(),
+        review_count: reviews.len(),
+        todo_count: todos.len(),
+        new_pr_keys,
+    })
 }
 
 /// 把 outbox 条目按 (repo, number) 合并为 prs_updates（同字段后者覆盖，时间取最新）。
@@ -384,16 +377,17 @@ pub fn apply_push_result(db: &Db, result: &Value) -> Result<PushSummary> {
 
 /// 把服务器字段值写回本地（不入队——这是冲突解决，不是新改动）。
 fn apply_server_value(db: &Db, repo: &str, number: i64, field: &str, value: &Value) -> Result<()> {
+    let conn = db.conn();
     match field {
-        "status" => db.conn.execute(
+        "status" => conn.execute(
             "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3",
             params![value.as_str().unwrap_or("pending"), repo, number],
         ),
-        "tags" => db.conn.execute(
+        "tags" => conn.execute(
             "UPDATE prs SET tags=?1 WHERE repo=?2 AND number=?3",
             params![serde_json::to_string(value)?, repo, number],
         ),
-        "priority" | "on_board" | "pinned" => db.conn.execute(
+        "priority" | "on_board" | "pinned" => conn.execute(
             &format!("UPDATE prs SET {field}=?1 WHERE repo=?2 AND number=?3"),
             params![value.as_i64().unwrap_or(0), repo, number],
         ),
@@ -593,7 +587,7 @@ mod tests {
         assert_eq!(review["scoring_version"], crate::db::REVIEW_SCORING_VERSION);
         assert_eq!(review["reviewed_at"], "2026-01-01T12:00:00Z");
         let high_value: i64 = db
-            .conn
+            .conn()
             .query_row("SELECT high_value FROM reviews", [], |r| r.get(0))
             .unwrap();
         assert_eq!(high_value, 1);

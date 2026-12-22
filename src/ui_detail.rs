@@ -167,17 +167,8 @@ pub fn diff_view(ui: &mut Ui, files: &mut [DiffFileData], lang: &str, id_prefix:
     // 等宽字体单字符宽（'8' 在等宽字体里与其它 ASCII 同宽；CJK 按 2 倍估）
     let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '8'));
     for (fi, f) in files.iter_mut().enumerate() {
-        let adds = f
-            .lines
-            .iter()
-            .filter(|(k, _, _)| *k == LineKind::Add)
-            .count();
-        let dels = f
-            .lines
-            .iter()
-            .filter(|(k, _, _)| *k == LineKind::Del)
-            .count();
-        let header = format!("{}  (+{adds}/-{dels})", f.path);
+        let stats = f.stats();
+        let header = format!("{}  (+{}/-{})", f.path, stats.adds, stats.dels);
         let resp = disclosure_header(ui, RichText::new(header).monospace().strong(), f.expanded);
         if resp.clicked() {
             f.expanded = !f.expanded;
@@ -186,18 +177,7 @@ pub fn diff_view(ui: &mut Ui, files: &mut [DiffFileData], lang: &str, id_prefix:
             continue;
         }
         let n = f.lines.len();
-        // 最长行的显示宽度（ASCII 计 1、其余计 2）→ 横向滚动内容宽
-        let max_disp = f
-            .lines
-            .iter()
-            .map(|(_, t, _)| {
-                t.chars()
-                    .map(|c| if c.is_ascii() { 1 } else { 2 })
-                    .sum::<usize>()
-            })
-            .max()
-            .unwrap_or(0);
-        let content_w = (max_disp as f32 + 8.0) * char_w + 56.0; // 56 = 行号 gutter
+        let content_w = (stats.max_disp as f32 + 8.0) * char_w + 56.0; // 56 = 行号 gutter
         egui::ScrollArea::horizontal()
             .id_salt(format!("{id_prefix}-diff-h-{fi}"))
             .auto_shrink([false, true])
@@ -397,8 +377,16 @@ fn detail_body(app: &mut EguiApp, ui: &mut Ui) {
     let review_progress = p.review_progress.clone();
     let review = p.review.clone();
     let convo = p.convo.clone();
-    let checks = parse_checks_json(&p.checks_json);
-    let files = parse_files_json(&p.files_json);
+    let checks = if app.panel_tab == 3 {
+        parse_checks_json(&p.checks_json)
+    } else {
+        Vec::new()
+    };
+    let files = if app.panel_tab == 4 && app.diff_files.is_empty() {
+        parse_files_json(&p.files_json)
+    } else {
+        Vec::new()
+    };
 
     // ── 头部：✕ 单独一行钉右上；标题独占一行按面板宽度换行 ──
     //（ horizontal 里混排 wrap Label 会把 galley 高度算炸——实测面板全空，勿合并）
@@ -1170,6 +1158,15 @@ fn kimi_session_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
         }
         if terminal.is_closed() {
             ui.weak(tr(lang, "kimi_cli_exited"));
+            if let Some(Some(code)) = terminal.remote_exit_code() {
+                ui.weak(trf(lang, "kimi_cli_exit_code", &[&code.to_string()]));
+            }
+        }
+        if let Some(error) = terminal.last_io_error() {
+            ui.colored_label(
+                kind_color(LineKind::Del, ui.visuals().dark_mode),
+                error.to_string(),
+            );
         }
         terminal.show(ui, &theme);
     } else if app.kimi_terminal_error.is_empty() {

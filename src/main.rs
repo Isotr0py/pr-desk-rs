@@ -36,7 +36,42 @@ use pr_desk_rs::i18n::{tr, trf};
 
 use state::*;
 
-const MAX_PARKED_KIMI_TERMINALS: usize = 4;
+const MAX_PARKED_KIMI_TERMINALS: usize = 2;
+const MSG_BUDGET_PER_FRAME: usize = 64;
+
+fn message_supersedes(new: &Msg, previous: &Msg) -> bool {
+    match (new, previous) {
+        (Msg::Rows(_), Msg::Rows(_)) | (Msg::InboxRows(_), Msg::InboxRows(_)) => true,
+        (
+            Msg::ReviewProgress { repo, number, .. },
+            Msg::ReviewProgress {
+                repo: previous_repo,
+                number: previous_number,
+                ..
+            },
+        ) => repo == previous_repo && number == previous_number,
+        _ => false,
+    }
+}
+
+fn take_message_batch(rx: &mpsc::Receiver<Msg>, budget: usize) -> (Vec<Msg>, bool) {
+    let mut messages = Vec::new();
+    let mut received = 0;
+    for _ in 0..budget {
+        let Ok(msg) = rx.try_recv() else {
+            break;
+        };
+        received += 1;
+        if let Some(index) = messages
+            .iter()
+            .position(|previous| message_supersedes(&msg, previous))
+        {
+            messages.remove(index);
+        }
+        messages.push(msg);
+    }
+    (messages, received == budget && budget > 0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -127,6 +162,22 @@ fn poll_interval_for(value: u64) -> Duration {
     Duration::from_secs(normalize_poll_interval_min(value) * 60)
 }
 
+fn diff_head_matches(
+    rows: &[serde_json::Value],
+    selected: Option<&(String, i64)>,
+    panel_head: Option<&str>,
+    repo: &str,
+    number: i64,
+    head_sha: &str,
+) -> bool {
+    let selected = selected.is_some_and(|(r, n)| r == repo && *n == number);
+    let row_head = rows
+        .iter()
+        .find(|row| row["repo"].as_str() == Some(repo) && row["number"].as_i64() == Some(number))
+        .and_then(|row| row["head_sha"].as_str());
+    selected && head_matches(row_head, head_sha) && head_matches(panel_head, head_sha)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NotificationPreview {
     id: String,
@@ -168,8 +219,220 @@ fn notification_preview(
 
 struct ParkedKimiTerminal {
     terminal: kimi_terminal::KimiTerminal,
-    context: kimi_terminal::PrContext,
+    context: Option<kimi_terminal::PreparedKimiContext>,
     last_used: Instant,
+}
+
+struct RemoteConnectionReady {
+    kind: backend::BackendKind,
+    name: String,
+    cfg: Config,
+    app: Arc<Mutex<App>>,
+    backend: backend::BackendSession,
+    msg_tx: mpsc::Sender<Msg>,
+    msg_rx: mpsc::Receiver<Msg>,
+}
+
+struct RemoteConnectionCompletion {
+    generation: u64,
+    result: Result<RemoteConnectionReady, String>,
+}
+
+enum RoutedRemoteConnection {
+    Current(Result<RemoteConnectionReady, String>),
+    Stale(Result<RemoteConnectionReady, String>),
+}
+
+struct RemoteConnectionTasks {
+    tx: mpsc::Sender<RemoteConnectionCompletion>,
+    rx: mpsc::Receiver<RemoteConnectionCompletion>,
+    generation: u64,
+    active: Option<u64>,
+    active_kind: Option<backend::BackendKind>,
+}
+
+impl Default for RemoteConnectionTasks {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            generation: 0,
+            active: None,
+            active_kind: None,
+        }
+    }
+}
+
+impl RemoteConnectionTasks {
+    fn spawn(
+        &mut self,
+        kind: backend::BackendKind,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> Result<RemoteConnectionReady, String> + Send + 'static,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.active = Some(generation);
+        self.active_kind = Some(kind);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = work();
+            let _ = tx.send(RemoteConnectionCompletion { generation, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.active = None;
+        self.active_kind = None;
+    }
+
+    fn is_connecting(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn pending_kind(&self) -> Option<backend::BackendKind> {
+        self.active_kind
+    }
+
+    fn route(&mut self, completion: RemoteConnectionCompletion) -> RoutedRemoteConnection {
+        if self.active == Some(completion.generation) {
+            self.active = None;
+            self.active_kind = None;
+            RoutedRemoteConnection::Current(completion.result)
+        } else {
+            RoutedRemoteConnection::Stale(completion.result)
+        }
+    }
+
+    fn poll(&mut self) -> Option<RoutedRemoteConnection> {
+        self.rx
+            .try_recv()
+            .ok()
+            .map(|completion| self.route(completion))
+    }
+}
+
+fn dispose_in_background<T: Send + 'static>(value: T) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || drop(value))
+}
+
+fn shutdown_backend_in_background(
+    mut backend: backend::BackendSession,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || backend.shutdown())
+}
+
+pub(crate) fn stop_web_in_background(server: web::EmbeddedServer) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Err(error) = server.stop() {
+            tracing::warn!("停止 Web UI 失败: {error}");
+        }
+    })
+}
+
+struct WebStopTasks {
+    tx: mpsc::Sender<Result<(), String>>,
+    rx: mpsc::Receiver<Result<(), String>>,
+    pending: usize,
+}
+
+impl Default for WebStopTasks {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { tx, rx, pending: 0 }
+    }
+}
+
+impl WebStopTasks {
+    fn start(&mut self, server: web::EmbeddedServer, ctx: Option<&egui::Context>) {
+        self.start_with(ctx, move || {
+            server.stop().map_err(|error| error.to_string())
+        });
+    }
+
+    fn start_with(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        stop: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        self.pending += 1;
+        let tx = self.tx.clone();
+        let ctx = ctx.cloned();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(stop))
+                .unwrap_or_else(|_| Err("embedded web server stop panicked".into()));
+            let _ = tx.send(result);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.pending != 0
+    }
+
+    fn route(&mut self, completion: Result<(), String>) -> Result<(), String> {
+        self.pending = self
+            .pending
+            .checked_sub(1)
+            .expect("web stop completion without a pending stop");
+        completion
+    }
+
+    fn poll(&mut self) -> Option<Result<(), String>> {
+        let completion = self.rx.try_recv().ok()?;
+        Some(self.route(completion))
+    }
+}
+
+fn reset_update_task_state(
+    checking: &mut bool,
+    preparing: &mut bool,
+    status: &mut Option<pr_desk_rs::update::UpdateStatus>,
+    prepared: &mut Option<update_install::PreparedUpdate>,
+    error: &mut String,
+) {
+    *checking = false;
+    *preparing = false;
+    *status = None;
+    *prepared = None;
+    error.clear();
+}
+
+fn discard_remote_connection(
+    result: Result<RemoteConnectionReady, String>,
+) -> Option<std::thread::JoinHandle<()>> {
+    result
+        .ok()
+        .map(|ready| shutdown_backend_in_background(ready.backend))
+}
+
+fn remote_connection_config(
+    latest: &Config,
+    requested: &Config,
+    remote_active_profile: &str,
+) -> anyhow::Result<Config> {
+    let mut cfg = latest.clone();
+    cfg.upsert_remote_backend(
+        &requested.remote_backend_name,
+        &requested.remote_backend_url,
+        &requested.remote_backend_token,
+    )?;
+    cfg.backend_mode = "remote".into();
+    cfg.active_profile = remote_active_profile.into();
+    Ok(cfg)
+}
+
+fn local_connection_config(latest: &Config, requested: &Config) -> Config {
+    let mut cfg = latest.clone();
+    cfg.backend_mode = "local".into();
+    cfg.active_profile = requested.active_profile.clone();
+    cfg
 }
 
 /// UI 侧即时状态（App 是业务状态；这里是面板/弹窗/表单等展示态）。
@@ -177,7 +440,7 @@ pub struct EguiApp {
     pub app: Arc<Mutex<App>>,
     pub cmd_tx: UnboundedSender<Cmd>,
     pub msg_rx: mpsc::Receiver<Msg>,
-    pub(crate) backend: backend::BackendSession,
+    pub(crate) backend: Option<backend::BackendSession>,
     pub md_cache: egui_commonmark::CommonMarkCache,
     pub last_poll: Instant,
     pub cfg_path: PathBuf,
@@ -204,7 +467,7 @@ pub struct EguiApp {
     pub kimi_terminal_error: String,
     pub kimi_terminal_preparing: bool,
     pub kimi_prepare_id: u64,
-    pub kimi_context: Option<kimi_terminal::PrContext>,
+    pub kimi_context: Option<kimi_terminal::PreparedKimiContext>,
     pub kimi_key: Option<kimi_terminal::KimiKey>,
     kimi_terminal_cache: HashMap<kimi_terminal::KimiKey, ParkedKimiTerminal>,
     kimi_workspace: KimiWorkspaceGeneration,
@@ -230,8 +493,11 @@ pub struct EguiApp {
     pub settings_reset_geometry: bool,
     pub settings_tab: usize,
     pub settings_profile: String,
+    pub s_backend_name: String,
     pub s_backend_url: String,
     pub s_backend_token: String,
+    pub remote_backend_active_name: Option<String>,
+    remote_connections: RemoteConnectionTasks,
     pub local_active_profile: String,
     pub s_server: String,
     pub s_sync_token: String,
@@ -257,6 +523,7 @@ pub struct EguiApp {
     pub s_web_token: String,
     pub s_web_kimi: bool,
     pub(crate) web_server: Option<web::EmbeddedServer>,
+    web_stops: WebStopTasks,
     pub s_review_prompt: String,
     pub s_prompt_loading: bool,
     pub dialog_error: String,
@@ -410,6 +677,10 @@ impl EguiApp {
         false
     }
 
+    fn backend_kind(&self) -> backend::BackendKind {
+        self.backend.as_ref().expect("backend installed").kind()
+    }
+
     fn install_backend(
         &mut self,
         app: Arc<Mutex<App>>,
@@ -418,7 +689,9 @@ impl EguiApp {
     ) {
         self.cmd_tx = backend.cmd_tx();
         self.app = app;
-        self.backend = backend;
+        if let Some(previous) = self.backend.replace(backend) {
+            let _ = shutdown_backend_in_background(previous);
+        }
         self.msg_rx = msg_rx;
         self.profile_names = self.app.lock_recover().cfg.profile_names();
         self.filter_buf.clear();
@@ -427,8 +700,11 @@ impl EguiApp {
         self.diff_requested = None;
         self.review_run_started = None;
         self.agent_confirm = None;
-        self.kimi_terminal = None;
-        self.kimi_terminal_cache.clear();
+        let active_terminal = self.kimi_terminal.take();
+        let parked_terminals = std::mem::take(&mut self.kimi_terminal_cache);
+        if active_terminal.is_some() || !parked_terminals.is_empty() {
+            let _ = dispose_in_background((active_terminal, parked_terminals));
+        }
         self.kimi_terminal_error.clear();
         self.kimi_terminal_preparing = false;
         self.kimi_context = None;
@@ -444,18 +720,70 @@ impl EguiApp {
         self.copy_picker_open = false;
         self.database_busy = false;
         self.import_database_source = None;
+        self.s_prompt_loading = false;
+        self.model_list.clear();
+        self.model_list_open = false;
+        reset_update_task_state(
+            &mut self.update_checking,
+            &mut self.update_preparing,
+            &mut self.update_status,
+            &mut self.update_prepared,
+            &mut self.update_error,
+        );
         self.last_poll = Instant::now();
     }
 
-    fn stop_web_for_backend_switch(&mut self) {
-        if let Some(server) = self.web_server.take()
-            && let Err(error) = server.stop()
-        {
-            tracing::warn!("停止 Web UI 以切换后端失败: {error}");
+    pub(crate) fn web_stopping(&self) -> bool {
+        self.web_stops.is_stopping()
+    }
+
+    pub(crate) fn stop_web_server(
+        &mut self,
+        server: web::EmbeddedServer,
+        ctx: Option<&egui::Context>,
+    ) {
+        self.web_stops.start(server, ctx);
+    }
+
+    pub(crate) fn stop_web(&mut self, ctx: &egui::Context) {
+        if let Some(server) = self.web_server.take() {
+            self.stop_web_server(server, Some(ctx));
         }
     }
 
+    fn poll_web_stops(&mut self) {
+        while let Some(result) = self.web_stops.poll() {
+            if let Err(error) = result {
+                let lang = self.lang();
+                let message = trf(&lang, "web_stop_failed", &[&error]);
+                self.dialog_error = message.clone();
+                self.set_transient_status(message);
+            }
+        }
+    }
+
+    fn stop_web_for_backend_switch(&mut self, ctx: &egui::Context) {
+        self.stop_web(ctx);
+    }
+
+    pub fn remote_connection_in_progress(&self) -> bool {
+        self.remote_connections.is_connecting()
+    }
+
     pub fn connect_remote(&mut self, ctx: &egui::Context) -> bool {
+        if self.remote_connection_in_progress() {
+            return true;
+        }
+        let name = self.s_backend_name.trim().to_string();
+        if !pr_desk_rs::config::valid_profile_name(&name) {
+            let lang = self.lang();
+            let key = if name.is_empty() {
+                "backend_name_required"
+            } else {
+                "backend_name_invalid"
+            };
+            return self.backend_failure(tr(&lang, key).into());
+        }
         let url = match pr_desk_rs::config::normalize_remote_backend_url(&self.s_backend_url) {
             Ok(url) => url,
             Err(error) => return self.backend_failure(error.to_string()),
@@ -465,9 +793,10 @@ impl EguiApp {
             return self.backend_failure(error.to_string());
         }
         let mut candidate_cfg = self.app.lock_recover().cfg.clone();
+        if let Err(error) = candidate_cfg.upsert_remote_backend(&name, &url, &token) {
+            return self.backend_failure(error.to_string());
+        }
         candidate_cfg.backend_mode = "remote".into();
-        candidate_cfg.remote_backend_url = url;
-        candidate_cfg.remote_backend_token = token;
         candidate_cfg.active_profile = self.local_active_profile.clone();
         let options = match remote::RemoteOptions::from_config(&candidate_cfg) {
             Ok(options) => options,
@@ -475,39 +804,132 @@ impl EguiApp {
         };
         let candidate_app = Arc::new(Mutex::new(App::new(candidate_cfg.clone(), None)));
         let (msg_tx, msg_rx) = mpsc::channel();
-        let mut candidate = match backend::BackendSession::remote_candidate(
-            candidate_app.clone(),
-            msg_tx.clone(),
-            ctx.clone(),
-            options,
-        ) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                return self.backend_failure(format!("Remote connection failed: {error:#}"));
-            }
-        };
-        if let Err(error) = self.save_config(&candidate_cfg) {
-            candidate.shutdown();
-            return self.backend_failure(trf(
-                &self.lang(),
-                "cfg_save_failed",
-                &[&error.to_string()],
-            ));
-        }
-
-        self.stop_web_for_backend_switch();
-        self.backend.shutdown();
-        candidate.activate(msg_tx, ctx.clone());
-        self.install_backend(candidate_app, candidate, msg_rx);
-        self.s_backend_url = self.app.lock_recover().cfg.remote_backend_url.clone();
-        self.s_backend_token = self.app.lock_recover().cfg.remote_backend_token.clone();
+        let candidate_ctx = ctx.clone();
+        self.remote_connections
+            .spawn(backend::BackendKind::Remote, ctx, move || {
+                let candidate = backend::BackendSession::remote_candidate(
+                    candidate_app.clone(),
+                    msg_tx.clone(),
+                    candidate_ctx,
+                    options,
+                )
+                .map_err(|error| format!("Remote connection failed: {error:#}"))?;
+                Ok(RemoteConnectionReady {
+                    kind: backend::BackendKind::Remote,
+                    name,
+                    cfg: candidate_cfg,
+                    app: candidate_app,
+                    backend: candidate,
+                    msg_tx,
+                    msg_rx,
+                })
+            });
+        let lang = self.lang();
         self.dialog_error.clear();
-        self.set_transient_status("Remote backend connected".into());
+        self.set_transient_status(tr(&lang, "backend_connecting").into());
+        ctx.request_repaint();
         true
     }
 
+    fn finish_remote_connection(&mut self, ctx: &egui::Context, ready: RemoteConnectionReady) {
+        let RemoteConnectionReady {
+            kind,
+            name,
+            cfg: requested_cfg,
+            app,
+            backend,
+            msg_tx,
+            msg_rx,
+        } = ready;
+        let candidate_active_profile = app.lock_recover().cfg.active_profile.clone();
+        let cfg = {
+            let latest = self.app.lock_recover();
+            match kind {
+                backend::BackendKind::Remote => {
+                    remote_connection_config(&latest.cfg, &requested_cfg, &candidate_active_profile)
+                }
+                backend::BackendKind::Local => {
+                    Ok(local_connection_config(&latest.cfg, &requested_cfg))
+                }
+            }
+        };
+        let cfg = match cfg {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                let _ = shutdown_backend_in_background(backend);
+                self.backend_failure(error.to_string());
+                return;
+            }
+        };
+        app.lock_recover().cfg = cfg.clone();
+        if let Err(error) = self.save_config(&cfg) {
+            let _ = shutdown_backend_in_background(backend);
+            self.backend_failure(trf(&self.lang(), "cfg_save_failed", &[&error.to_string()]));
+            return;
+        }
+
+        self.stop_web_for_backend_switch(ctx);
+        if kind == backend::BackendKind::Local {
+            self.local_active_profile = cfg.active_profile.clone();
+        }
+        backend.activate(msg_tx, ctx.clone());
+        self.install_backend(app, backend, msg_rx);
+        match kind {
+            backend::BackendKind::Remote => {
+                self.remote_backend_active_name = Some(name);
+                let (name, url, token) = {
+                    let a = self.app.lock_recover();
+                    (
+                        a.cfg.remote_backend_name.clone(),
+                        a.cfg.remote_backend_url.clone(),
+                        a.cfg.remote_backend_token.clone(),
+                    )
+                };
+                self.s_backend_name = name;
+                self.s_backend_url = url;
+                self.s_backend_token = token;
+                self.set_transient_status("Remote backend connected".into());
+            }
+            backend::BackendKind::Local => {
+                self.remote_backend_active_name = None;
+                let _ = self.cmd_tx.send(Cmd::RefreshGithub);
+                let _ = self.cmd_tx.send(Cmd::Sync);
+                self.set_transient_status("Local backend connected".into());
+            }
+        }
+        self.dialog_error.clear();
+    }
+
+    fn poll_remote_connections(&mut self, ctx: &egui::Context) {
+        while let Some(completion) = self.remote_connections.poll() {
+            match completion {
+                RoutedRemoteConnection::Current(Ok(ready)) => {
+                    self.finish_remote_connection(ctx, ready);
+                }
+                RoutedRemoteConnection::Current(Err(error)) => {
+                    self.backend_failure(error);
+                }
+                RoutedRemoteConnection::Stale(result) => {
+                    let _ = discard_remote_connection(result);
+                }
+            }
+        }
+    }
+
     pub fn disconnect_remote(&mut self, ctx: &egui::Context) -> bool {
-        if self.backend.kind() != backend::BackendKind::Remote {
+        let was_connecting = self.remote_connection_in_progress();
+        let pending_kind = self.remote_connections.pending_kind();
+        self.remote_connections.invalidate();
+        if pending_kind == Some(backend::BackendKind::Local) {
+            self.dialog_error.clear();
+            self.set_transient_status("Remote backend connected".into());
+            return true;
+        }
+        if self.backend_kind() != backend::BackendKind::Remote {
+            if was_connecting {
+                self.dialog_error.clear();
+                self.set_transient_status("Local backend connected".into());
+            }
             return true;
         }
         let mut candidate_cfg = self.app.lock_recover().cfg.clone();
@@ -518,44 +940,38 @@ impl EguiApp {
             "local".into()
         };
         let db_path = profile_db_path(&pr_desk_rs::data_dir(), &candidate_cfg.active_profile);
-        if let Some(parent) = db_path.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            return self.backend_failure(format!("Local database could not be opened: {error}"));
-        }
-        let db = match Db::open(&db_path) {
-            Ok(db) => db,
-            Err(error) => {
-                return self
-                    .backend_failure(format!("Local database could not be opened: {error}"));
-            }
-        };
-        let candidate_app = Arc::new(Mutex::new(App::new(candidate_cfg.clone(), db)));
         let (msg_tx, msg_rx) = mpsc::channel();
-        let mut candidate = backend::BackendSession::local_candidate(
-            candidate_app.clone(),
-            msg_tx.clone(),
-            ctx.clone(),
-            self.cfg_path.clone(),
-        );
-        if let Err(error) = self.save_config(&candidate_cfg) {
-            candidate.shutdown();
-            return self.backend_failure(trf(
-                &self.lang(),
-                "cfg_save_failed",
-                &[&error.to_string()],
-            ));
-        }
-
-        self.stop_web_for_backend_switch();
-        self.backend.shutdown();
-        candidate.activate(msg_tx, ctx.clone());
-        self.local_active_profile = candidate_cfg.active_profile.clone();
-        self.install_backend(candidate_app, candidate, msg_rx);
-        let _ = self.cmd_tx.send(Cmd::RefreshGithub);
-        let _ = self.cmd_tx.send(Cmd::Sync);
+        let candidate_ctx = ctx.clone();
+        let cfg_path = self.cfg_path.clone();
+        self.remote_connections
+            .spawn(backend::BackendKind::Local, ctx, move || {
+                if let Some(parent) = db_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| format!("Local database could not be opened: {error}"))?;
+                }
+                let db = Db::open(&db_path)
+                    .map_err(|error| format!("Local database could not be opened: {error}"))?;
+                let candidate_app = Arc::new(Mutex::new(App::new(candidate_cfg.clone(), Some(db))));
+                let candidate = backend::BackendSession::local_candidate(
+                    candidate_app.clone(),
+                    msg_tx.clone(),
+                    candidate_ctx,
+                    cfg_path,
+                );
+                Ok(RemoteConnectionReady {
+                    kind: backend::BackendKind::Local,
+                    name: String::new(),
+                    cfg: candidate_cfg,
+                    app: candidate_app,
+                    backend: candidate,
+                    msg_tx,
+                    msg_rx,
+                })
+            });
+        let lang = self.lang();
         self.dialog_error.clear();
-        self.set_transient_status("Local backend connected".into());
+        self.set_transient_status(tr(&lang, "backend_connecting").into());
+        ctx.request_repaint();
         true
     }
 
@@ -565,7 +981,7 @@ impl EguiApp {
         let lang = a.cfg.language.as_str();
         if !a.status_msg.is_empty() {
             a.status_msg.clone()
-        } else if self.backend.kind() == backend::BackendKind::Remote {
+        } else if self.backend_kind() == backend::BackendKind::Remote {
             if a.remote_connected {
                 "Remote backend connected".into()
             } else {
@@ -704,15 +1120,11 @@ impl EguiApp {
         let Some(terminal) = self.kimi_terminal.take() else {
             return;
         };
-        let Some(context) = self.kimi_context.clone() else {
-            self.kimi_terminal = Some(terminal);
-            return;
-        };
         self.kimi_terminal_cache.insert(
             key,
             ParkedKimiTerminal {
                 terminal,
-                context,
+                context: self.kimi_context.clone(),
                 last_used: Instant::now(),
             },
         );
@@ -725,7 +1137,10 @@ impl EguiApp {
             let Some(oldest) = oldest else {
                 break;
             };
-            self.kimi_terminal_cache.remove(&oldest);
+            if let Some(mut parked) = self.kimi_terminal_cache.remove(&oldest) {
+                parked.terminal.close_remote();
+                let _ = dispose_in_background(parked);
+            }
         }
     }
 
@@ -786,15 +1201,18 @@ impl EguiApp {
         if self
             .kimi_terminal
             .as_ref()
-            .is_some_and(|terminal| terminal.key() == &key)
+            .is_some_and(|terminal| terminal.key() == &key && !terminal.is_closed())
             || self.kimi_terminal_preparing
             || !self.kimi_terminal_error.is_empty()
         {
             return;
         }
         if let Some(parked) = self.kimi_terminal_cache.remove(&key) {
-            let context_pending = !parked.context.git_ready;
-            self.kimi_context = Some(parked.context);
+            let context_pending = parked
+                .context
+                .as_ref()
+                .is_some_and(|context| !context.context.git_ready);
+            self.kimi_context = parked.context;
             if context_pending {
                 self.queue_kimi_context(key.clone());
             }
@@ -804,7 +1222,7 @@ impl EguiApp {
             }
         }
         self.kimi_terminal = None;
-        if self.backend.kind() == backend::BackendKind::Remote {
+        if self.backend_kind() == backend::BackendKind::Remote {
             let cfg = self.app.lock_recover().cfg.clone();
             if !self.app.lock_recover().remote_kimi_enabled {
                 self.kimi_terminal_error =
@@ -827,7 +1245,7 @@ impl EguiApp {
         }
         if let Some(context) = self.kimi_context.clone() {
             let cfg = self.app.lock_recover().cfg.clone();
-            match kimi_terminal::KimiTerminal::spawn(key, &cfg, &context, ctx, false) {
+            match kimi_terminal::KimiTerminal::spawn_prepared(key, &cfg, &context, ctx, false) {
                 Ok(terminal) => self.kimi_terminal = Some(terminal),
                 Err(error) => self.kimi_terminal_error = error.to_string(),
             }
@@ -880,22 +1298,8 @@ impl EguiApp {
         // 现有 UI 在此字段为空时按 inbox_sel 单行高亮；不要退回 repo+URL 匹配，
         // 否则同一 PR 的多个通知线程会一起亮。
         a.inbox_detail = None;
-        // 查询失败是错误不是「不存在」：保守按已加入处理（防重复插入）并告警。
-        a.inbox_added = preview.kind == "PullRequest" && {
-            if let Some(db) = a.db.as_ref() {
-                db.pr_exists(&preview.repo, preview.number)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(
-                            "查询 PR 是否已加入失败 {} #{}: {e}",
-                            preview.repo,
-                            preview.number
-                        );
-                        true
-                    })
-            } else {
-                find_row(&a, &preview.repo, preview.number).is_some()
-            }
-        };
+        a.inbox_added =
+            preview.kind == "PullRequest" && find_row(&a, &preview.repo, preview.number).is_some();
     }
 
     /// Inbox 行点击 / Enter：按通知 id 选中，清掉上一条内容后再拉详情并标记已读。
@@ -936,16 +1340,19 @@ impl EguiApp {
         let Some(preview) = self.current_notification() else {
             return;
         };
-        if !preview.url.is_empty()
-            && let Err(e) = open::that(&preview.url)
-        {
-            let lang = self.lang();
-            worker::send_msg(Msg::Status(trf(
-                &lang,
-                "open_browser_failed",
-                &[&e.to_string()],
-            )));
+        if preview.url.is_empty() {
+            return;
         }
+        let lang = self.lang();
+        std::thread::spawn(move || {
+            if let Err(e) = open::that(&preview.url) {
+                worker::send_msg(Msg::Status(trf(
+                    &lang,
+                    "open_browser_failed",
+                    &[&e.to_string()],
+                )));
+            }
+        });
     }
 
     /// Inbox「+ 预评审」：UI 下标只用于取得 id，实际目标再从当前模型按 id 查找。
@@ -1088,15 +1495,17 @@ impl EguiApp {
     /// 主题切换：即时持久化到 config.toml。
     pub fn theme_changed(&self, ctx: &egui::Context, name: &str) {
         let theme = theme::normalize(name).to_string();
-        let mut a = self.app.lock_recover();
-        if a.cfg.theme == theme {
-            return;
-        }
-        a.cfg.theme = theme.clone();
-        if let Err(e) = self.save_config(&a.cfg) {
+        let cfg = {
+            let mut a = self.app.lock_recover();
+            if a.cfg.theme == theme {
+                return;
+            }
+            a.cfg.theme = theme.clone();
+            a.cfg.clone()
+        };
+        if let Err(e) = self.save_config(&cfg) {
             tracing::warn!("主题写入 config.toml 失败: {e}");
         }
-        drop(a);
         apply_theme(ctx, &theme);
     }
 
@@ -1104,38 +1513,29 @@ impl EguiApp {
     pub fn language_changed(&mut self, lang: &str) {
         let lang = if lang == "en" { "en" } else { "zh" }.to_string();
         let panel_key = self.panel.as_ref().map(|p| (p.repo.clone(), p.number));
-        let (review, row) = {
+        let (cfg, row) = {
             let mut a = self.app.lock_recover();
             if a.cfg.language == lang {
                 return; // 同值：不落盘不重算
             }
             a.cfg.language = lang.clone();
-            if let Err(e) = self.save_config(&a.cfg) {
-                tracing::warn!("语言写入 config.toml 失败: {e}");
-            }
             a.status_msg.clear();
             a.status_msg_at = None;
             recompute_flat(&mut a);
-            let review = panel_key.as_ref().and_then(|(repo, number)| {
-                a.db.as_ref()
-                    .and_then(|db| db.get_review(repo, *number).ok().flatten())
-            });
             let row = panel_key
                 .as_ref()
                 .and_then(|(repo, number)| find_row(&a, repo, *number).map(|i| a.rows[i].clone()));
-            (review, row)
+            (a.cfg.clone(), row)
         };
+        if let Err(e) = self.save_config(&cfg) {
+            tracing::warn!("语言写入 config.toml 失败: {e}");
+        }
         self.dialog_error.clear();
         if let Some(panel) = self.panel.as_mut() {
-            if self.backend.kind() == backend::BackendKind::Local {
-                panel.review = review_props(review.as_ref(), &lang);
-            }
             panel.importance = importance_props(row.as_ref(), &lang);
             panel.review_progress.clear();
         }
-        if self.backend.kind() == backend::BackendKind::Remote
-            && let Some((repo, number)) = panel_key
-        {
+        if let Some((repo, number)) = panel_key {
             let _ = self.cmd_tx.send(Cmd::OpenDrawer {
                 repo,
                 number,
@@ -1166,15 +1566,16 @@ impl EguiApp {
         } else {
             1.0
         };
-        {
+        let cfg = {
             let mut a = self.app.lock_recover();
             if (a.cfg.font_scale - snapped).abs() < 0.001 {
                 return;
             }
             a.cfg.font_scale = snapped;
-            if let Err(e) = self.save_config(&a.cfg) {
-                tracing::warn!("字号写入 config.toml 失败: {e}");
-            }
+            a.cfg.clone()
+        };
+        if let Err(e) = self.save_config(&cfg) {
+            tracing::warn!("字号写入 config.toml 失败: {e}");
         }
         apply_font_scale(ctx, snapped);
     }
@@ -1240,15 +1641,18 @@ impl EguiApp {
                 .unwrap_or((0.0, 0.0))
         });
         let pw = self.panel_width_cur as f64;
-        let mut a = self.app.lock_recover();
-        if w >= 900.0 && h >= 480.0 {
-            a.cfg.window_width = Some(w);
-            a.cfg.window_height = Some(h);
-        }
-        if pw >= 320.0 {
-            a.cfg.panel_width = Some(pw);
-        }
-        if let Err(e) = self.save_config(&a.cfg) {
+        let cfg = {
+            let mut a = self.app.lock_recover();
+            if w >= 900.0 && h >= 480.0 {
+                a.cfg.window_width = Some(w);
+                a.cfg.window_height = Some(h);
+            }
+            if pw >= 320.0 {
+                a.cfg.panel_width = Some(pw);
+            }
+            a.cfg.clone()
+        };
+        if let Err(e) = self.save_config(&cfg) {
             tracing::warn!("窗口尺寸写入 config.toml 失败: {e}");
         }
     }
@@ -1391,9 +1795,10 @@ impl EguiApp {
                 self.profile_names = names;
                 self.agent_confirm = None;
                 self.app.lock_recover().cfg.active_profile = active.clone();
-                if self.backend.kind() == backend::BackendKind::Local {
+                if self.backend_kind() == backend::BackendKind::Local {
                     self.local_active_profile = active;
                 }
+                self.sync_inbox_selection();
             }
             Msg::SettingsProfile(name) => {
                 // 档案名校正：新增档案非法时写回之前的有效值并回填三字段
@@ -1437,6 +1842,7 @@ impl EguiApp {
                         .as_ref()
                         .is_some_and(|(repo, number)| find_row(&a, repo, *number).is_none())
                 };
+                self.sync_inbox_selection();
                 if selected_removed {
                     self.close_pr_panel();
                     return;
@@ -1506,28 +1912,13 @@ impl EguiApp {
             Msg::ReviewDone { repo, number } => {
                 let lang = self.lang();
                 self.set_transient_status(trf(&lang, "review_done", &[&repo, &number.to_string()]));
-                if self.backend.kind() == backend::BackendKind::Local && self.web_server.is_none() {
-                    worker::reload_rows_global(&self.app);
-                }
                 if panel_matches(&self.app, &repo, number) {
                     self.review_run_started = None;
-                    if self.backend.kind() == backend::BackendKind::Remote {
-                        let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                            repo: repo.clone(),
-                            number,
-                            refetch: false,
-                        });
-                    } else {
-                        let rv = self
-                            .app
-                            .lock_recover()
-                            .db
-                            .as_ref()
-                            .and_then(|db| db.get_review(&repo, number).ok().flatten());
-                        if let Some(p) = self.panel.as_mut() {
-                            p.review = review_props(rv.as_ref(), &lang);
-                        }
-                    }
+                    let _ = self.cmd_tx.send(Cmd::OpenDrawer {
+                        repo: repo.clone(),
+                        number,
+                        refetch: false,
+                    });
                     if let Some(p) = self.panel.as_mut() {
                         p.review_status = "done".into();
                         p.review_progress.clear();
@@ -1582,7 +1973,7 @@ impl EguiApp {
                     if self
                         .kimi_context
                         .as_ref()
-                        .is_some_and(|current| !current.same_snapshot(&context))
+                        .is_some_and(|current| !current.context.same_snapshot(&context.context))
                     {
                         self.kimi_terminal = None;
                     }
@@ -1590,8 +1981,9 @@ impl EguiApp {
                     if self.kimi_terminal.is_none() {
                         let workspace = self.kimi_context.clone().unwrap();
                         let cfg = self.app.lock_recover().cfg.clone();
-                        match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, false)
-                        {
+                        match kimi_terminal::KimiTerminal::spawn_prepared(
+                            key, &cfg, &workspace, ctx, false,
+                        ) {
                             Ok(terminal) => self.kimi_terminal = Some(terminal),
                             Err(error) => self.kimi_terminal_error = error.to_string(),
                         }
@@ -1610,23 +2002,19 @@ impl EguiApp {
                     if self
                         .kimi_context
                         .as_ref()
-                        .is_some_and(|current| !current.same_snapshot(&context))
+                        .is_some_and(|current| !current.context.same_snapshot(&context.context))
                     {
                         self.kimi_terminal = None;
                     }
                     if self.kimi_terminal.is_some() {
-                        match kimi_terminal::prepare_context_dir(&context, &key.workspace_root) {
-                            Ok(_) => {
-                                self.kimi_context = Some(*context);
-                                self.kimi_terminal_error.clear();
-                            }
-                            Err(error) => self.kimi_terminal_error = error.to_string(),
-                        }
+                        self.kimi_context = Some(*context);
+                        self.kimi_terminal_error.clear();
                     } else {
                         let workspace = *context;
                         let cfg = self.app.lock_recover().cfg.clone();
-                        match kimi_terminal::KimiTerminal::spawn(key, &cfg, &workspace, ctx, false)
-                        {
+                        match kimi_terminal::KimiTerminal::spawn_prepared(
+                            key, &cfg, &workspace, ctx, false,
+                        ) {
                             Ok(terminal) => {
                                 self.kimi_terminal = Some(terminal);
                                 self.kimi_context = Some(workspace);
@@ -1761,27 +2149,19 @@ impl EguiApp {
                 head_sha,
                 files,
             } => {
+                let panel_head = self.panel.as_ref().map(|panel| panel.head_sha.clone());
                 let current_head_matches = {
                     let a = self.app.lock_recover();
-                    let current_head =
-                        a.db.as_ref()
-                            .and_then(|db| db.pr_head_sha(&repo, number).ok().flatten())
-                            .or_else(|| {
-                                find_row(&a, &repo, number).and_then(|index| {
-                                    a.rows[index]["head_sha"].as_str().map(str::to_string)
-                                })
-                            });
-                    a.selected
-                        .as_ref()
-                        .is_some_and(|(r, n)| r == &repo && *n == number)
-                        && head_matches(current_head.as_deref(), &head_sha)
+                    diff_head_matches(
+                        &a.rows,
+                        a.selected.as_ref(),
+                        panel_head.as_deref(),
+                        &repo,
+                        number,
+                        &head_sha,
+                    )
                 };
-                if current_head_matches
-                    && self
-                        .panel
-                        .as_ref()
-                        .is_some_and(|panel| head_matches(Some(&panel.head_sha), &head_sha))
-                {
+                if current_head_matches {
                     self.diff_files = files;
                 }
             }
@@ -1878,9 +2258,6 @@ impl EguiApp {
     fn perform_action(&mut self, ctx: &egui::Context, action: Action) {
         if self.handle_modal_key(false) || !action_enabled(self.view_mode, action) {
             return;
-        }
-        if self.view_mode == 1 {
-            self.sync_inbox_selection();
         }
         match action {
             Action::Up => self.move_selection(-1),
@@ -2086,7 +2463,7 @@ impl EguiApp {
     /// 本地轮询定时（每轮重读当前间隔，设置页改间隔下轮生效）；远程由服务端调度。
     /// 在途去重：上一轮还没跑完就跳过本轮（不排队堆叠全量同步）。
     fn poll_tick(&mut self, ctx: &egui::Context) {
-        if self.backend.kind() == backend::BackendKind::Remote {
+        if self.backend_kind() == backend::BackendKind::Remote {
             return;
         }
         let interval = {
@@ -2126,12 +2503,18 @@ impl eframe::App for EguiApp {
         };
         self.backdrop.sync(frame, &current_theme, visible);
         self.clamp_geometry_once(ctx);
+        self.poll_web_stops();
+        self.poll_remote_connections(ctx);
         // ── 消息落地 ──
-        while let Ok(msg) = self.msg_rx.try_recv() {
+        let (messages, budget_exhausted) = take_message_batch(&self.msg_rx, MSG_BUDGET_PER_FRAME);
+        for msg in messages {
             if let Some(server) = self.web_server.as_ref() {
-                server.forward(msg.clone());
+                server.forward(&msg);
             }
             self.apply_msg(ctx, msg);
+        }
+        if budget_exhausted {
+            ctx.request_repaint();
         }
         // F12 = 视口截图存系统临时目录 prdesk-shot.png；GPU 回读不受窗口遮挡/多屏 DPI 影响。
         if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
@@ -2152,7 +2535,6 @@ impl eframe::App for EguiApp {
             self.save_geometry(ctx);
         }
 
-        self.sync_inbox_selection();
         self.hotkeys(ctx);
     }
 
@@ -2211,10 +2593,18 @@ impl eframe::App for EguiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(server) = self.web_server.take() {
-            let _ = server.stop();
+        self.remote_connections.invalidate();
+        while let Some(completion) = self.remote_connections.poll() {
+            let (RoutedRemoteConnection::Current(result) | RoutedRemoteConnection::Stale(result)) =
+                completion;
+            let _ = discard_remote_connection(result);
         }
-        self.backend.shutdown();
+        if let Some(server) = self.web_server.take() {
+            let _ = stop_web_in_background(server);
+        }
+        if let Some(backend) = self.backend.take() {
+            let _ = shutdown_backend_in_background(backend);
+        }
         #[cfg(windows)]
         if let Some(t) = self.tray.as_mut() {
             t.stop();
@@ -2466,7 +2856,7 @@ fn main() -> anyhow::Result<()> {
                 app,
                 cmd_tx,
                 msg_rx,
-                backend,
+                backend: Some(backend),
                 md_cache: egui_commonmark::CommonMarkCache::default(),
                 last_poll: Instant::now(),
                 cfg_path,
@@ -2516,8 +2906,13 @@ fn main() -> anyhow::Result<()> {
                 settings_reset_geometry: true,
                 settings_tab: 0,
                 settings_profile: "local".into(),
+                s_backend_name: cfg.remote_backend_name.clone(),
                 s_backend_url: cfg.remote_backend_url.clone(),
                 s_backend_token: cfg.remote_backend_token.clone(),
+                remote_backend_active_name: remote_options
+                    .is_some()
+                    .then(|| cfg.remote_backend_name.clone()),
+                remote_connections: RemoteConnectionTasks::default(),
                 local_active_profile: cfg.active_profile.clone(),
                 s_server: String::new(),
                 s_sync_token: String::new(),
@@ -2543,6 +2938,7 @@ fn main() -> anyhow::Result<()> {
                 s_web_token: cfg.web_token.clone(),
                 s_web_kimi: cfg.web_kimi_enabled,
                 web_server: None,
+                web_stops: WebStopTasks::default(),
                 s_review_prompt: String::new(),
                 s_prompt_loading: false,
                 dialog_error: String::new(),
@@ -2599,6 +2995,455 @@ mod tests {
             "url": format!("https://github.com/owner/repo/pull/{number}"),
             "state": "open"
         })
+    }
+
+    #[test]
+    fn backend_switch_resets_update_tasks_and_previous_results() {
+        let mut checking = true;
+        let mut preparing = true;
+        let mut status = Some(pr_desk_rs::update::UpdateStatus::UpToDate);
+        let mut prepared = Some(update_install::PreparedUpdate {
+            staging_dir: PathBuf::from("old-staging"),
+            package_dir: PathBuf::from("old-package"),
+            install_dir: PathBuf::from("old-install"),
+        });
+        let mut error = "old error".to_string();
+
+        reset_update_task_state(
+            &mut checking,
+            &mut preparing,
+            &mut status,
+            &mut prepared,
+            &mut error,
+        );
+
+        assert!(!checking);
+        assert!(!preparing);
+        assert!(status.is_none());
+        assert!(prepared.is_none());
+        assert!(error.is_empty());
+    }
+
+    #[test]
+    fn background_disposal_does_not_wait_for_blocked_drop() {
+        struct BlockingDrop {
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                let _ = self.started.send(());
+                let _ = self.release.recv();
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::sync_channel(1);
+        let caller = std::thread::spawn(move || {
+            let cleanup = dispose_in_background(BlockingDrop {
+                started: started_tx,
+                release: release_rx,
+            });
+            returned_tx.send(cleanup).unwrap();
+        });
+        let cleanup = match returned_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                let _ = release_tx.send(());
+                panic!("background disposal must return before Drop finishes: {error}");
+            }
+        };
+        caller.join().unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background disposal should start dropping the value");
+        assert!(!cleanup.is_finished());
+
+        release_tx.send(()).unwrap();
+        cleanup.join().unwrap();
+    }
+
+    #[test]
+    fn web_stop_completion_gates_restart_and_recovers_after_failure() {
+        let mut tasks = WebStopTasks::default();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::sync_channel(1);
+        let starter = std::thread::spawn(move || {
+            tasks.start_with(None, move || {
+                release_rx.recv().unwrap();
+                Err("stop failed".into())
+            });
+            returned_tx.send(tasks).unwrap();
+        });
+
+        let mut tasks = returned_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("starting a Web stop must not wait for server shutdown");
+        starter.join().unwrap();
+        assert!(tasks.is_stopping());
+        assert!(tasks.poll().is_none());
+
+        release_tx.send(()).unwrap();
+        let completion = tasks.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(tasks.route(completion), Err("stop failed".into()));
+        assert!(!tasks.is_stopping());
+        assert!(tasks.poll().is_none());
+
+        tasks.start_with(None, || Ok(()));
+        assert!(tasks.is_stopping());
+        let completion = tasks.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(tasks.route(completion), Ok(()));
+        assert!(!tasks.is_stopping());
+    }
+
+    #[test]
+    fn message_burst_respects_budget_and_drains_remainder() {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..10 {
+            tx.send(Msg::Status(i.to_string())).unwrap();
+        }
+
+        let mut batches = 0;
+        let mut seen = Vec::new();
+        loop {
+            let (messages, budget_exhausted) = take_message_batch(&rx, 3);
+            batches += 1;
+            assert!(messages.len() <= 3);
+            for msg in messages {
+                let Msg::Status(text) = msg else {
+                    panic!("unexpected message");
+                };
+                seen.push(text);
+            }
+            if !budget_exhausted {
+                break;
+            }
+        }
+        assert_eq!(batches, 4);
+        assert_eq!(seen, (0..10).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn message_batch_keeps_final_snapshots_progress_and_identity() {
+        let (tx, rx) = mpsc::channel();
+        let progress = |number: i64, text: &str, log: &[&str]| Msg::ReviewProgress {
+            repo: "o/r".into(),
+            number,
+            text: text.into(),
+            log: log.iter().map(|line| (*line).into()).collect(),
+        };
+        tx.send(Msg::Rows(vec![serde_json::json!({"version": "old"})]))
+            .unwrap();
+        tx.send(Msg::DiffParsed {
+            repo: "o/r".into(),
+            number: 1,
+            head_sha: "head".into(),
+            files: vec![],
+        })
+        .unwrap();
+        tx.send(progress(1, "old", &["old-log"])).unwrap();
+        tx.send(Msg::ReviewDone {
+            repo: "o/r".into(),
+            number: 1,
+        })
+        .unwrap();
+        tx.send(Msg::Rows(vec![serde_json::json!({"version": "new"})]))
+            .unwrap();
+        tx.send(progress(2, "other", &["other-log"])).unwrap();
+        tx.send(progress(1, "final", &["final-1", "final-2"]))
+            .unwrap();
+        tx.send(Msg::InboxRows(vec![
+            serde_json::json!({"version": "old-inbox"}),
+        ]))
+        .unwrap();
+        tx.send(Msg::InboxRows(vec![
+            serde_json::json!({"version": "new-inbox"}),
+        ]))
+        .unwrap();
+
+        let (messages, budget_exhausted) = take_message_batch(&rx, 32);
+        assert!(!budget_exhausted);
+        assert_eq!(messages.len(), 6);
+        assert!(matches!(messages[0], Msg::DiffParsed { .. }));
+        assert!(matches!(messages[1], Msg::ReviewDone { .. }));
+
+        let mut final_rows = None;
+        let mut final_inbox = None;
+        let mut final_progress = HashMap::new();
+        let mut diff_count = 0;
+        for msg in &messages {
+            match msg {
+                Msg::Rows(rows) => final_rows = Some(rows),
+                Msg::InboxRows(rows) => final_inbox = Some(rows),
+                Msg::DiffParsed { .. } => diff_count += 1,
+                Msg::ReviewProgress {
+                    repo,
+                    number,
+                    text,
+                    log,
+                } => {
+                    final_progress.insert((repo.clone(), *number), (text.clone(), log.clone()));
+                }
+                Msg::ReviewDone { repo, number } => {
+                    final_progress.remove(&(repo.clone(), *number));
+                }
+                _ => panic!("unexpected message"),
+            }
+        }
+        assert_eq!(final_rows.unwrap()[0]["version"], "new");
+        assert_eq!(final_inbox.unwrap()[0]["version"], "new-inbox");
+        assert_eq!(diff_count, 1);
+        assert_eq!(final_progress.len(), 2);
+        assert_eq!(
+            final_progress[&("o/r".to_string(), 1)],
+            (
+                "final".to_string(),
+                vec!["final-1".to_string(), "final-2".to_string()]
+            )
+        );
+        assert_eq!(
+            final_progress[&("o/r".to_string(), 2)],
+            ("other".to_string(), vec!["other-log".to_string()])
+        );
+    }
+
+    fn remote_ready_for_test(name: &str) -> RemoteConnectionReady {
+        let cfg = Config::default();
+        let app = Arc::new(Mutex::new(App::new(cfg.clone(), None)));
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let backend = backend::BackendSession::local_candidate(
+            app.clone(),
+            msg_tx.clone(),
+            egui::Context::default(),
+            PathBuf::from(format!("target/remote-connection-{name}.toml")),
+        );
+        RemoteConnectionReady {
+            kind: backend::BackendKind::Remote,
+            name: name.into(),
+            cfg,
+            app,
+            backend,
+            msg_tx,
+            msg_rx,
+        }
+    }
+
+    #[test]
+    fn remote_connection_config_replays_request_on_latest_settings() {
+        let mut requested = Config::default();
+        requested.theme = "light".into();
+        requested.active_profile = "clicked-local".into();
+        requested
+            .upsert_remote_backend("selected", "https://new.example.com", "new-token")
+            .unwrap();
+
+        let mut latest = Config::default();
+        latest.theme = "glass-dark".into();
+        latest.server_url = "https://latest-sync.example.com".into();
+        latest.active_profile = "latest-local".into();
+        latest
+            .upsert_remote_backend("other", "https://other.example.com", "other-token")
+            .unwrap();
+        latest
+            .upsert_remote_backend("selected", "https://old.example.com", "old-token")
+            .unwrap();
+
+        let cfg = remote_connection_config(&latest, &requested, "remote-profile").unwrap();
+        assert_eq!(cfg.theme, "glass-dark");
+        assert_eq!(cfg.server_url, "https://latest-sync.example.com");
+        assert_eq!(cfg.backend_mode, "remote");
+        assert_eq!(cfg.active_profile, "remote-profile");
+        assert_eq!(cfg.remote_backends.len(), 2);
+        let other = cfg
+            .remote_backends
+            .iter()
+            .find(|backend| backend.name == "other")
+            .unwrap();
+        assert_eq!(other.url, "https://other.example.com");
+        assert_eq!(other.token, "other-token");
+        assert_eq!(cfg.remote_backend_name, "selected");
+        assert_eq!(cfg.remote_backend_url, "https://new.example.com");
+        assert_eq!(cfg.remote_backend_token, "new-token");
+    }
+
+    #[test]
+    fn local_connection_config_only_replays_mode_and_profile() {
+        let mut requested = Config::default();
+        requested.theme = "light".into();
+        requested.backend_mode = "local".into();
+        requested.active_profile = "chosen-local".into();
+
+        let mut latest = Config::default();
+        latest.theme = "glass-dark".into();
+        latest.backend_mode = "remote".into();
+        latest.active_profile = "remote-profile".into();
+        latest
+            .upsert_remote_backend("selected", "https://remote.example.com", "token")
+            .unwrap();
+
+        let cfg = local_connection_config(&latest, &requested);
+        assert_eq!(cfg.backend_mode, "local");
+        assert_eq!(cfg.active_profile, "chosen-local");
+        assert_eq!(cfg.theme, "glass-dark");
+        assert_eq!(cfg.remote_backend_name, "selected");
+        assert_eq!(cfg.remote_backend_url, "https://remote.example.com");
+        assert_eq!(cfg.remote_backend_token, "token");
+    }
+
+    #[test]
+    fn remote_connection_start_returns_while_delayed_candidate_is_blocked() {
+        let mut tasks = RemoteConnectionTasks::default();
+        let ctx = egui::Context::default();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::sync_channel(1);
+        let starter = std::thread::spawn(move || {
+            tasks.spawn(backend::BackendKind::Remote, &ctx, move || {
+                release_rx.recv().unwrap();
+                Err("delayed candidate".into())
+            });
+            returned_tx.send(tasks).unwrap();
+        });
+
+        let mut tasks = returned_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("starting a remote connection must not wait for the candidate");
+        starter.join().unwrap();
+        assert!(tasks.is_connecting());
+        assert_eq!(tasks.pending_kind(), Some(backend::BackendKind::Remote));
+        assert!(tasks.poll().is_none());
+
+        release_tx.send(()).unwrap();
+        let completion = tasks.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            tasks.route(completion),
+            RoutedRemoteConnection::Current(Err(error)) if error == "delayed candidate"
+        ));
+        assert!(!tasks.is_connecting());
+        assert_eq!(tasks.pending_kind(), None);
+    }
+
+    #[test]
+    fn local_connection_start_returns_while_delayed_candidate_is_blocked() {
+        let mut tasks = RemoteConnectionTasks::default();
+        let ctx = egui::Context::default();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::sync_channel(1);
+        let starter = std::thread::spawn(move || {
+            tasks.spawn(backend::BackendKind::Local, &ctx, move || {
+                release_rx.recv().unwrap();
+                Err("delayed local candidate".into())
+            });
+            returned_tx.send(tasks).unwrap();
+        });
+
+        let mut tasks = returned_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("starting a local connection must not wait for the candidate");
+        starter.join().unwrap();
+        assert!(tasks.is_connecting());
+        assert_eq!(tasks.pending_kind(), Some(backend::BackendKind::Local));
+        assert!(tasks.poll().is_none());
+
+        release_tx.send(()).unwrap();
+        let completion = tasks.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            tasks.route(completion),
+            RoutedRemoteConnection::Current(Err(error)) if error == "delayed local candidate"
+        ));
+        assert!(!tasks.is_connecting());
+        assert_eq!(tasks.pending_kind(), None);
+    }
+
+    #[test]
+    fn late_success_is_discarded_without_completing_the_new_connection() {
+        let mut tasks = RemoteConnectionTasks::default();
+        let ctx = egui::Context::default();
+        let (old_release_tx, old_release_rx) = mpsc::channel();
+        let (new_release_tx, new_release_rx) = mpsc::channel();
+        tasks.spawn(backend::BackendKind::Remote, &ctx, move || {
+            old_release_rx.recv().unwrap();
+            Ok(remote_ready_for_test("old"))
+        });
+        let old_generation = tasks.generation;
+        tasks.spawn(backend::BackendKind::Local, &ctx, move || {
+            new_release_rx.recv().unwrap();
+            Err("new candidate failed".into())
+        });
+        let new_generation = tasks.generation;
+
+        old_release_tx.send(()).unwrap();
+        let old_completion = tasks.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(old_completion.generation, old_generation);
+        match tasks.route(old_completion) {
+            RoutedRemoteConnection::Stale(Ok(ready)) => {
+                assert_eq!(ready.name, "old");
+                let candidate_app = ready.app.clone();
+                let app_lock = candidate_app.lock_recover();
+                let cleanup = discard_remote_connection(Ok(ready))
+                    .expect("successful stale candidate has a cleanup thread");
+                assert!(!cleanup.is_finished());
+                assert_eq!(tasks.active, Some(new_generation));
+                assert_eq!(tasks.pending_kind(), Some(backend::BackendKind::Local));
+                drop(app_lock);
+                cleanup.join().unwrap();
+            }
+            _ => panic!("late successful candidate must be stale"),
+        }
+        assert_eq!(tasks.active, Some(new_generation));
+
+        new_release_tx.send(()).unwrap();
+        let new_completion = tasks.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            tasks.route(new_completion),
+            RoutedRemoteConnection::Current(Err(error)) if error == "new candidate failed"
+        ));
+        assert!(!tasks.is_connecting());
+        assert_eq!(tasks.pending_kind(), None);
+    }
+
+    #[test]
+    fn diff_head_guard_uses_current_rows_and_panel_snapshots() {
+        let rows = vec![serde_json::json!({
+            "repo": "owner/repo",
+            "number": 7,
+            "head_sha": "head-a"
+        })];
+        let selected = ("owner/repo".to_string(), 7);
+        assert!(diff_head_matches(
+            &rows,
+            Some(&selected),
+            Some("head-a"),
+            "owner/repo",
+            7,
+            "head-a"
+        ));
+        assert!(!diff_head_matches(
+            &rows,
+            Some(&selected),
+            Some("head-a"),
+            "owner/repo",
+            7,
+            "head-b"
+        ));
+        assert!(!diff_head_matches(
+            &rows,
+            Some(&selected),
+            Some("head-b"),
+            "owner/repo",
+            7,
+            "head-a"
+        ));
+        assert!(!diff_head_matches(
+            &rows,
+            None,
+            Some("head-a"),
+            "owner/repo",
+            7,
+            "head-a"
+        ));
     }
 
     #[test]

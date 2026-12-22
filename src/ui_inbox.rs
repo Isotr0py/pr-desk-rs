@@ -131,9 +131,13 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
             });
             return;
         }
-        let (rows, pr_rows) = {
+        let (rows, pr_identities, inbox_detail) = {
             let a = app.app.lock_recover();
-            (a.inbox_view.clone(), a.rows.clone())
+            (
+                a.inbox_view.clone(),
+                pr_identity_set(&a.rows),
+                a.inbox_detail.clone(),
+            )
         };
         if rows.is_empty() {
             ui.vertical_centered(|ui| {
@@ -178,7 +182,7 @@ pub fn inbox_view(app: &mut EguiApp, ui: &mut Ui) {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, n) in rows.iter().enumerate() {
-                    inbox_row(app, ui, n, &pr_rows, i, &lang);
+                    inbox_row(app, ui, n, &pr_identities, &inbox_detail, i, &lang);
                 }
                 // 「加载更多」：进行中或无下一页时隐藏
                 if has_more {
@@ -242,16 +246,22 @@ fn inbox_col_layout(total_w: f32) -> [(f32, f32); 7] {
     out
 }
 
-fn notification_added(n: &serde_json::Value, pr_rows: &[serde_json::Value]) -> bool {
+type PrIdentitySet = std::collections::HashSet<(String, i64)>;
+
+fn pr_identity_set(rows: &[serde_json::Value]) -> PrIdentitySet {
+    rows.iter()
+        .filter_map(|row| Some((row["repo"].as_str()?.to_string(), row["number"].as_i64()?)))
+        .collect()
+}
+
+fn notification_added(n: &serde_json::Value, pr_identities: &PrIdentitySet) -> bool {
     if n["kind"].as_str() != Some("PullRequest") {
         return false;
     }
     n["added"].as_bool().unwrap_or(false)
         || notif_url_number(n["url"].as_str().unwrap_or("")).is_some_and(|number| {
             let repo = n["repo"].as_str().unwrap_or("");
-            pr_rows.iter().any(|row| {
-                row["repo"].as_str() == Some(repo) && row["number"].as_i64() == Some(number)
-            })
+            pr_identities.contains(&(repo.to_string(), number))
         })
 }
 
@@ -259,7 +269,8 @@ fn inbox_row(
     app: &mut EguiApp,
     ui: &mut Ui,
     n: &serde_json::Value,
-    pr_rows: &[serde_json::Value],
+    pr_identities: &PrIdentitySet,
+    inbox_detail: &Option<(String, i64, String, String)>,
     i: usize,
     lang: &str,
 ) {
@@ -271,8 +282,7 @@ fn inbox_row(
     // 选中判定：详情面板开着时按稳定身份（repo + 行自身 url）严格单行匹配——旧实现
     // 比较的是详情自身的 (num, url)（恒等），条件退化成 r == repo，同仓库的行全亮；
     // 面板关着时（未打开过详情）退到键盘导航下标
-    let detail = app.app.lock_recover().inbox_detail.clone();
-    let selected = if let Some((r, _, _, durl)) = &detail {
+    let selected = if let Some((r, _, _, durl)) = inbox_detail {
         r == repo && !url.is_empty() && *durl == url
     } else {
         app.inbox_sel == Some(i)
@@ -336,7 +346,7 @@ fn inbox_row(
     }
     // 类型列；「已加入」的 PR 在类型文字后跟一个绿色 ✓（裁在列内）
     let kind_label = notif_kind_label(lang, kind);
-    let added = notification_added(n, pr_rows);
+    let added = notification_added(n, pr_identities);
     crate::ui_list::paint_cell(ui, cell(4), &kind_label, small.clone(), weak);
     if added {
         let kw = ui.fonts_mut(|f| {
@@ -459,9 +469,10 @@ pub fn notif_preview(app: &mut EguiApp, ui: &mut Ui) {
                 }
                 let added = app.inbox_sel.is_some_and(|index| {
                     let a = app.app.lock_recover();
+                    let pr_identities = pr_identity_set(&a.rows);
                     a.inbox_view
                         .get(index)
-                        .is_some_and(|row| notification_added(row, &a.rows))
+                        .is_some_and(|row| notification_added(row, &pr_identities))
                 });
                 if app.nd_kind == "PullRequest" {
                     if added {
@@ -535,7 +546,29 @@ pub fn notif_preview(app: &mut EguiApp, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::inbox_needs_token;
+    use super::{inbox_needs_token, notification_added, pr_identity_set};
+
+    #[test]
+    fn inbox_pr_identities_are_built_once_and_reused() {
+        let identities = pr_identity_set(&[
+            serde_json::json!({"repo": "o/r", "number": 7}),
+            serde_json::json!({"repo": "o/r", "number": 7}),
+            serde_json::json!({"repo": "o/r", "number": 8}),
+        ]);
+        assert_eq!(identities.len(), 2);
+        let mut notification = serde_json::json!({
+            "kind": "PullRequest",
+            "repo": "o/r",
+            "url": "https://github.com/o/r/pull/7"
+        });
+        assert!(notification_added(&notification, &identities));
+        notification["url"] = serde_json::json!("https://github.com/o/r/pull/9");
+        assert!(!notification_added(&notification, &identities));
+        notification["added"] = serde_json::json!(true);
+        assert!(notification_added(&notification, &identities));
+        notification["kind"] = serde_json::json!("Issue");
+        assert!(!notification_added(&notification, &identities));
+    }
 
     #[test]
     fn inbox_token_requirement_follows_backend() {

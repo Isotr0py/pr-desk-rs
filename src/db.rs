@@ -4,6 +4,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const SCHEMA_VERSION: i32 = 12;
 pub const REVIEW_SCORING_VERSION: &str = crate::reviewer::QUALITY_SCORING_VERSION;
@@ -120,8 +121,40 @@ pub enum InsertPrOutcome {
     Tombstoned,
 }
 
+#[derive(Clone)]
 pub struct Db {
-    pub conn: Connection,
+    conn: Arc<Mutex<Connection>>,
+}
+
+pub struct PendingSyncResponse<'a, T> {
+    conn: MutexGuard<'a, Connection>,
+    value: Option<T>,
+    active: bool,
+}
+
+impl<T> PendingSyncResponse<'_, T> {
+    pub fn commit(mut self) -> Result<T> {
+        self.conn.execute_batch("COMMIT")?;
+        self.active = false;
+        Ok(self.value.take().expect("sync response value"))
+    }
+}
+
+impl<T> Drop for PendingSyncResponse<'_, T> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+pub struct DetailData {
+    pub row: Option<serde_json::Value>,
+    pub review: Option<serde_json::Value>,
+    pub diff: Option<String>,
+    pub agent: Option<serde_json::Value>,
+    pub findings: Vec<serde_json::Value>,
+    pub decisions: Vec<serde_json::Value>,
 }
 
 /// UTC RFC3339（"YYYY-MM-DDTHH:MM:SSZ"）：与 GitHub meta 落库格式一致，
@@ -453,6 +486,10 @@ pub fn backup_database(source: &std::path::Path, destination: &std::path::Path) 
 }
 
 impl Db {
+    pub fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn open(path: &std::path::Path) -> Result<Db> {
         let conn = Connection::open(path)?;
         reject_future_schema(&conn)?;
@@ -634,13 +671,16 @@ impl Db {
             conn.execute_batch(MIGRATE_V12)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(Db { conn })
+        Ok(Db {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     // ── 游标 ──
     pub fn get_cursor_scoped(&self, endpoint: &str, generation: i64) -> Result<Option<String>> {
         let key = scoped_cursor_key(endpoint, generation);
-        let mut stmt = self.conn.prepare(
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
             "SELECT value FROM sync_state WHERE key=?1 AND endpoint=?2 AND generation=?3",
         )?;
         let mut rows = stmt.query(params![key, endpoint, generation])?;
@@ -648,8 +688,17 @@ impl Db {
     }
 
     pub fn set_cursor_scoped(&self, endpoint: &str, generation: i64, ts: &str) -> Result<()> {
+        Self::set_cursor_scoped_on(&self.conn(), endpoint, generation, ts)
+    }
+
+    pub(crate) fn set_cursor_scoped_on(
+        conn: &Connection,
+        endpoint: &str,
+        generation: i64,
+        ts: &str,
+    ) -> Result<()> {
         let key = scoped_cursor_key(endpoint, generation);
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO sync_state(key, value, endpoint, generation) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value,
                 endpoint=excluded.endpoint, generation=excluded.generation",
@@ -675,7 +724,8 @@ impl Db {
         if endpoint.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE outbox SET endpoint=?1, generation=0 WHERE endpoint=''",
             params![endpoint],
@@ -695,7 +745,8 @@ impl Db {
         if endpoint.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         let other_endpoint: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM sync_state WHERE endpoint<>'' AND endpoint<>?1
@@ -722,6 +773,10 @@ impl Db {
 
     // ── upsert（sync_pull 应用；幂等） ──
     pub fn upsert_pr(&self, p: &serde_json::Value) -> Result<()> {
+        Self::upsert_pr_on(&self.conn(), p)
+    }
+
+    pub(crate) fn upsert_pr_on(conn: &Connection, p: &serde_json::Value) -> Result<()> {
         let assignees = json_array_or_str(&p["assignees"]);
         let author_orgs = json_array_or_str(&p["author_orgs"]);
         let ci_head_sha = p["ci_head_sha"].as_str().or_else(|| {
@@ -731,7 +786,7 @@ impl Db {
         });
         let updated_at = p["updated_at"].as_str().map(normalize_timestamp);
         let extras_updated_at = p["extras_updated_at"].as_str().map(normalize_timestamp);
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO prs(repo, number, title, author, url, head_sha, status, tags, role,
                 on_board, priority, pinned, ci_status, review_decision, turn, updated_at,
                 recent_commits, extras_detail, extras_updated_at, source, assignees,
@@ -790,15 +845,19 @@ impl Db {
         generation: i64,
         r: &serde_json::Value,
     ) -> Result<()> {
-        self.write_review(r, 0, endpoint, generation)
+        Self::write_review(&self.conn(), r, 0, endpoint, generation)
     }
 
     pub fn upsert_remote_review(&self, r: &serde_json::Value) -> Result<()> {
-        self.write_review(r, 1, DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION)
+        Self::upsert_remote_review_on(&self.conn(), r)
+    }
+
+    pub(crate) fn upsert_remote_review_on(conn: &Connection, r: &serde_json::Value) -> Result<()> {
+        Self::write_review(conn, r, 1, DEFAULT_SYNC_ENDPOINT, DEFAULT_SYNC_GENERATION)
     }
 
     fn write_review(
-        &self,
+        conn: &Connection,
         r: &serde_json::Value,
         pushed: i64,
         endpoint: &str,
@@ -814,7 +873,7 @@ impl Db {
         let (score, high_value, scoring_version, input_hash) =
             normalized_review_score(r, dimensions.as_deref());
         let reviewed_at = r["reviewed_at"].as_str().map(normalize_timestamp);
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO reviews(repo, number, head_sha, score, dimensions, summary,
                 flagged_files, reviewed_at, high_value, oversized, files_changed,
                 additions, deletions, size_label, pushed, comments, scoring_version, input_hash,
@@ -871,7 +930,8 @@ impl Db {
         let scope = generation
             .map(|generation| format!(" AND generation={generation}"))
             .unwrap_or_default();
-        let mut stmt = self.conn.prepare(&format!(
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
             "SELECT repo, number, head_sha, score, dimensions, summary, flagged_files,
                 reviewed_at, high_value, oversized, files_changed, additions, deletions, size_label,
                 comments, scoring_version, input_hash
@@ -919,7 +979,7 @@ impl Db {
         keys: &[(String, i64, String, String, String, Option<String>)],
     ) -> Result<()> {
         for (repo, number, head_sha, input_hash, reviewed_at, summary) in keys {
-            self.conn.execute(
+            self.conn().execute(
                 "UPDATE reviews SET pushed=1, generation=0
                  WHERE repo=?1 AND number=?2 AND head_sha=?3 AND input_hash=?4
                    AND reviewed_at IS ?5 AND summary IS ?6
@@ -939,8 +999,12 @@ impl Db {
     }
 
     pub fn upsert_todo(&self, t: &serde_json::Value) -> Result<()> {
+        Self::upsert_todo_on(&self.conn(), t)
+    }
+
+    pub(crate) fn upsert_todo_on(conn: &Connection, t: &serde_json::Value) -> Result<()> {
         let id = t["id"].as_i64().unwrap_or(0);
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO todos(id, text, repo, number, done, priority, created_at, done_at, updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(id) DO UPDATE SET text=excluded.text, repo=excluded.repo,
@@ -996,7 +1060,8 @@ impl Db {
              {where_clause}
              ORDER BY p.pinned DESC, p.updated_at DESC, p.repo, p.number"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(sources.iter()), |row| {
                 let importance_factors =
@@ -1068,7 +1133,15 @@ impl Db {
     }
 
     pub fn get_review(&self, repo: &str, number: i64) -> Result<Option<serde_json::Value>> {
-        let mut stmt = self.conn.prepare(
+        Self::get_review_on(&self.conn(), repo, number)
+    }
+
+    fn get_review_on(
+        conn: &Connection,
+        repo: &str,
+        number: i64,
+    ) -> Result<Option<serde_json::Value>> {
+        let mut stmt = conn.prepare(
             "SELECT score, dimensions, summary, flagged_files, reviewed_at, size_label,
                     files_changed, additions, deletions, comments, scoring_version, input_hash, head_sha
              FROM reviews WHERE repo=?1 AND number=?2
@@ -1103,7 +1176,7 @@ impl Db {
 
     pub fn pr_head_sha(&self, repo: &str, number: i64) -> Result<Option<String>> {
         Ok(self
-            .conn
+            .conn()
             .query_row(
                 "SELECT head_sha FROM prs WHERE repo=?1 AND number=?2",
                 params![repo, number],
@@ -1115,7 +1188,7 @@ impl Db {
 
     /// PR 是否已在本地库（Inbox「+ 预评审」的去重判断：避免 upsert 把已有行字段覆盖成空）。
     pub fn pr_exists(&self, repo: &str, number: i64) -> Result<bool> {
-        let n: i64 = self.conn.query_row(
+        let n: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM prs WHERE repo=?1 AND number=?2",
             params![repo, number],
             |r| r.get(0),
@@ -1129,6 +1202,13 @@ impl Db {
         &self,
         keys: &[(String, i64)],
     ) -> rusqlite::Result<std::collections::HashSet<(String, i64)>> {
+        Self::existing_pr_keys_on(&self.conn(), keys)
+    }
+
+    pub(crate) fn existing_pr_keys_on(
+        conn: &Connection,
+        keys: &[(String, i64)],
+    ) -> rusqlite::Result<std::collections::HashSet<(String, i64)>> {
         let mut out = std::collections::HashSet::new();
         for chunk in keys.chunks(400) {
             let ph = chunk
@@ -1138,7 +1218,7 @@ impl Db {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!("SELECT repo, number FROM prs WHERE (repo, number) IN ({ph})");
-            let mut stmt = self.conn.prepare(&sql)?;
+            let mut stmt = conn.prepare(&sql)?;
             let flat: Vec<&dyn rusqlite::ToSql> = chunk
                 .iter()
                 .flat_map(|(r, n)| [r as &dyn rusqlite::ToSql, n as &dyn rusqlite::ToSql])
@@ -1155,17 +1235,19 @@ impl Db {
 
     /// 全部 PR 的 (repo, number)（本地模式手动刷新时逐个刷新 GitHub 状态用）。
     pub fn list_pr_keys(&self) -> Result<Vec<(String, i64)>> {
-        let mut stmt = self.conn.prepare("SELECT repo, number FROM prs")?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT repo, number FROM prs")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// 当前 head 的 diff 缓存（repo, number, diff 文本）：回填 prs.additions/deletions 用。
-    pub fn list_diff_cache(&self) -> Result<Vec<(String, i64, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT d.repo, d.number, d.diff FROM diff_cache d
+    /// 当前 head 的 diff 缓存（repo, number, head, diff 文本）：回填 prs.additions/deletions 用。
+    pub fn list_diff_cache(&self) -> Result<Vec<(String, i64, String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT d.repo, d.number, d.head_sha, d.diff FROM diff_cache d
              JOIN prs p ON p.repo=d.repo AND p.number=d.number AND p.head_sha=d.head_sha
              WHERE d.head_sha IS NOT NULL AND d.head_sha<>''",
         )?;
@@ -1175,6 +1257,7 @@ impl Db {
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1186,22 +1269,18 @@ impl Db {
         &self,
         repo: &str,
         number: i64,
+        head_sha: &str,
         adds: i64,
         dels: i64,
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE prs SET additions=?1, deletions=?2
-             WHERE repo=?3 AND number=?4 AND additions IS NULL",
-            params![adds, dels, repo, number],
-        )?;
+        self.set_diff_sums_for_head(repo, number, head_sha, adds, dels, true)?;
         Ok(())
     }
 
     /// 全部非空作者名（去重）：刷新时批量补 author_orgs 用。
     pub fn list_authors(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT author FROM prs WHERE author != ''")?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT DISTINCT author FROM prs WHERE author != ''")?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1210,7 +1289,7 @@ impl Db {
 
     /// 按作者回写公开组织成员关系（JSON 数组字符串；直改 DB，不进 outbox）。
     pub fn set_author_orgs(&self, author: &str, orgs: &[String]) -> Result<()> {
-        self.conn.execute(
+        self.conn().execute(
             "UPDATE prs SET author_orgs=?1 WHERE author=?2",
             params![serde_json::to_string(orgs)?, author],
         )?;
@@ -1227,7 +1306,7 @@ impl Db {
         expected_input_hash: Option<&str>,
         expected_method: Option<&str>,
     ) -> Result<bool> {
-        let n = self.conn.execute(
+        let n = self.conn().execute(
             "UPDATE prs SET importance_score=?1, importance_factors=?2,
                 importance_version=?3, importance_updated_at=?4,
                 importance_method=?5, importance_input_hash=?6
@@ -1252,7 +1331,7 @@ impl Db {
 
     /// 整体回写指派人（GitHub 元数据回填，不属于本地策展改动，不进 outbox）。
     pub fn set_pr_assignees(&self, repo: &str, number: i64, assignees: &[String]) -> Result<bool> {
-        let n = self.conn.execute(
+        let n = self.conn().execute(
             "UPDATE prs SET assignees=?1 WHERE repo=?2 AND number=?3",
             params![serde_json::to_string(assignees)?, repo, number],
         )?;
@@ -1267,7 +1346,7 @@ impl Db {
         status: Option<&str>,
         updated_at: Option<&str>,
     ) -> Result<bool> {
-        let n = self.conn.execute(
+        let n = self.conn().execute(
             "UPDATE prs SET ci_status=?1, ci_head_sha=?2,
                 updated_at=COALESCE(?3, updated_at)
              WHERE repo=?4 AND number=?5",
@@ -1293,7 +1372,7 @@ impl Db {
         head_sha: &str,
         title: &str,
     ) -> Result<bool> {
-        let n = self.conn.execute(
+        let n = self.conn().execute(
             "UPDATE prs SET
                 author   = CASE WHEN author   IS NULL OR author   = '' THEN ?1 ELSE author   END,
                 url      = CASE WHEN url      IS NULL OR url      = '' THEN ?2 ELSE url      END,
@@ -1324,7 +1403,8 @@ impl Db {
         }
         // UPDATE prs + INSERT outbox 必须同生共死（unchecked_transaction：
         // &self 语义，本函数内无嵌套事务/无并发借用同一连接的其他事务）
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         match field {
             "status" => {
                 tx.execute(
@@ -1378,10 +1458,18 @@ impl Db {
         endpoint: &str,
         generation: Option<i64>,
     ) -> Result<Vec<(i64, serde_json::Value)>> {
+        Self::outbox_drain_query_on(&self.conn(), endpoint, generation)
+    }
+
+    fn outbox_drain_query_on(
+        conn: &Connection,
+        endpoint: &str,
+        generation: Option<i64>,
+    ) -> Result<Vec<(i64, serde_json::Value)>> {
         let scope = generation
             .map(|generation| format!(" AND generation={generation}"))
             .unwrap_or_default();
-        let mut stmt = self.conn.prepare(&format!(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, payload FROM outbox WHERE endpoint=?1{scope} ORDER BY id"
         ))?;
         let rows = stmt
@@ -1402,7 +1490,7 @@ impl Db {
     }
 
     pub fn outbox_remove_for_sync(&self, endpoint: &str, id: i64) -> Result<()> {
-        self.conn.execute(
+        self.conn().execute(
             "DELETE FROM outbox WHERE id=?1 AND endpoint=?2",
             params![id, endpoint],
         )?;
@@ -1410,7 +1498,17 @@ impl Db {
     }
 
     pub fn reapply_pending_pr_updates(&self, outbox: &[(i64, serde_json::Value)]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        Self::reapply_pending_pr_updates_on(&tx, outbox)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn reapply_pending_pr_updates_on(
+        conn: &Connection,
+        outbox: &[(i64, serde_json::Value)],
+    ) -> Result<()> {
         for (_, payload) in outbox {
             let repo = payload["repo"].as_str().unwrap_or("");
             let number = payload["number"].as_i64().unwrap_or(0);
@@ -1423,19 +1521,19 @@ impl Db {
                 }
                 match field {
                     "status" => {
-                        tx.execute(
+                        conn.execute(
                             "UPDATE prs SET status=?1 WHERE repo=?2 AND number=?3",
                             params![payload[field].as_str().unwrap_or("pending"), repo, number],
                         )?;
                     }
                     "tags" => {
-                        tx.execute(
+                        conn.execute(
                             "UPDATE prs SET tags=?1 WHERE repo=?2 AND number=?3",
                             params![serde_json::to_string(&payload[field])?, repo, number],
                         )?;
                     }
                     _ => {
-                        tx.execute(
+                        conn.execute(
                             &format!("UPDATE prs SET {field}=?1 WHERE repo=?2 AND number=?3"),
                             params![payload[field].as_i64().unwrap_or(0), repo, number],
                         )?;
@@ -1443,8 +1541,172 @@ impl Db {
                 }
             }
         }
-        tx.commit()?;
         Ok(())
+    }
+
+    pub fn begin_sync_push_response(
+        &self,
+        endpoint: &str,
+        response: &serde_json::Value,
+        review_keys: &[(String, i64, String, String, String, Option<String>)],
+        remove: &[i64],
+        rewrite: &[(i64, serde_json::Value)],
+    ) -> Result<PendingSyncResponse<'_, crate::sync::PushSummary>> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut pending = PendingSyncResponse {
+            conn,
+            value: None,
+            active: true,
+        };
+        let result = (|| -> Result<_> {
+            let applied = response["applied"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("sync_push 响应缺少 applied 数组"))?;
+            let conflicts = response["conflicts"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("sync_push 响应缺少 conflicts 数组"))?;
+            for conflict in conflicts {
+                let repo = conflict["repo"].as_str().unwrap_or("");
+                let number = conflict["number"].as_i64().unwrap_or(0);
+                if repo.is_empty() || number == 0 {
+                    continue;
+                }
+                for (field, value) in conflict["server_values"].as_object().into_iter().flatten() {
+                    let sql = match field.as_str() {
+                        "status" | "tags" | "priority" | "on_board" | "pinned" => {
+                            format!("UPDATE prs SET {field}=?1 WHERE repo=?2 AND number=?3")
+                        }
+                        _ => continue,
+                    };
+                    match field.as_str() {
+                        "status" => pending.conn.execute(
+                            &sql,
+                            params![value.as_str().unwrap_or("pending"), repo, number],
+                        ),
+                        "tags" => pending
+                            .conn
+                            .execute(&sql, params![serde_json::to_string(value)?, repo, number]),
+                        _ => pending
+                            .conn
+                            .execute(&sql, params![value.as_i64().unwrap_or(0), repo, number]),
+                    }?;
+                }
+            }
+            for id in remove {
+                pending.conn.execute(
+                    "DELETE FROM outbox WHERE id=?1 AND endpoint=?2",
+                    params![id, endpoint],
+                )?;
+            }
+            for (id, payload) in rewrite {
+                pending.conn.execute(
+                    "UPDATE outbox SET payload=?1 WHERE id=?2 AND endpoint=?3",
+                    params![serde_json::to_string(payload)?, id, endpoint],
+                )?;
+            }
+            for (repo, number, head_sha, input_hash, reviewed_at, summary) in review_keys {
+                pending.conn.execute(
+                    "UPDATE reviews SET pushed=1, generation=0
+                     WHERE repo=?1 AND number=?2 AND head_sha=?3 AND input_hash=?4
+                       AND reviewed_at IS ?5 AND summary IS ?6
+                       AND endpoint=?7 AND pushed=0",
+                    params![
+                        repo,
+                        number,
+                        head_sha,
+                        input_hash,
+                        reviewed_at,
+                        summary,
+                        endpoint
+                    ],
+                )?;
+            }
+            Ok(crate::sync::PushSummary {
+                applied: applied.len(),
+                conflicts: conflicts.len(),
+            })
+        })()?;
+        pending.value = Some(result);
+        Ok(pending)
+    }
+
+    pub fn begin_sync_pull_response(
+        &self,
+        endpoint: &str,
+        generation: i64,
+        body: &serde_json::Value,
+        accepted: &[(i64, serde_json::Value)],
+    ) -> Result<PendingSyncResponse<'_, crate::sync::PullSummary>> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut pending = PendingSyncResponse {
+            conn,
+            value: None,
+            active: true,
+        };
+        let result = (|| -> Result<_> {
+            let prs = body["prs"].as_array().cloned().unwrap_or_default();
+            let reviews = body["reviews"].as_array().cloned().unwrap_or_default();
+            let todos = body["todos"].as_array().cloned().unwrap_or_default();
+            let keys: Vec<(String, i64)> = prs
+                .iter()
+                .map(|pr| {
+                    (
+                        pr["repo"].as_str().unwrap_or("").to_string(),
+                        pr["number"].as_i64().unwrap_or(0),
+                    )
+                })
+                .collect();
+            let existing = Self::existing_pr_keys_on(&pending.conn, &keys)?;
+            let mut seen = std::collections::HashSet::new();
+            let new_pr_keys = keys
+                .iter()
+                .filter(|key| !existing.contains(*key) && seen.insert((*key).clone()))
+                .cloned()
+                .collect::<Vec<_>>();
+            for pr in &prs {
+                let mut pr = pr.clone();
+                pr["source"] = serde_json::Value::from("server");
+                for field in ["updated_at", "extras_updated_at"] {
+                    if let Some(ts) = pr[field].as_str() {
+                        pr[field] = serde_json::Value::from(crate::sync::normalize_server_ts(ts));
+                    }
+                }
+                Self::upsert_pr_on(&pending.conn, &pr)?;
+            }
+            for review in &reviews {
+                let mut review = review.clone();
+                if let Some(ts) = review["reviewed_at"].as_str() {
+                    review["reviewed_at"] =
+                        serde_json::Value::from(crate::sync::normalize_server_ts(ts));
+                }
+                Self::upsert_remote_review_on(&pending.conn, &review)?;
+            }
+            for todo in &todos {
+                let mut todo = todo.clone();
+                for field in ["created_at", "done_at", "updated_at"] {
+                    if let Some(ts) = todo[field].as_str() {
+                        todo[field] = serde_json::Value::from(crate::sync::normalize_server_ts(ts));
+                    }
+                }
+                Self::upsert_todo_on(&pending.conn, &todo)?;
+            }
+            if let Some(ts) = body["server_time"].as_str() {
+                Self::set_cursor_scoped_on(&pending.conn, endpoint, generation, ts)?;
+            }
+            let mut accepted = accepted.to_vec();
+            accepted.extend(Self::outbox_drain_query_on(&pending.conn, endpoint, None)?);
+            Self::reapply_pending_pr_updates_on(&pending.conn, &accepted)?;
+            Ok(crate::sync::PullSummary {
+                pr_count: prs.len(),
+                review_count: reviews.len(),
+                todo_count: todos.len(),
+                new_pr_keys,
+            })
+        })()?;
+        pending.value = Some(result);
+        Ok(pending)
     }
 
     // ── 跨档案复制 ──
@@ -1452,7 +1714,15 @@ impl Db {
     /// 单个 PR 的全部原始字段（显式列名；跨档案复制的数据源——list_prs 的联表视图
     /// 缺 extras_updated_at，不能用来复制）。产出形状与 upsert 系输入兼容。
     pub fn get_pr_full(&self, repo: &str, number: i64) -> Result<Option<serde_json::Value>> {
-        let mut stmt = self.conn.prepare(
+        Self::get_pr_full_on(&self.conn(), repo, number)
+    }
+
+    fn get_pr_full_on(
+        conn: &Connection,
+        repo: &str,
+        number: i64,
+    ) -> Result<Option<serde_json::Value>> {
+        let mut stmt = conn.prepare(
             "SELECT repo, number, title, author, url, head_sha, status, tags, role,
                 on_board, priority, pinned, ci_status, review_decision, turn, updated_at,
                 recent_commits, extras_detail, extras_updated_at, source, author_orgs,
@@ -1503,7 +1773,8 @@ impl Db {
     /// 一个 PR 的全部评审记录（reviews 主键含 head_sha，同一 PR 可能多条）。
     /// 产出形状与 upsert_local_review_scoped 输入兼容（字符串列透传，json_or_str/COALESCE 路径已兼容）。
     pub fn list_reviews_of(&self, repo: &str, number: i64) -> Result<Vec<serde_json::Value>> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
             "SELECT repo, number, head_sha, score, dimensions, summary, flagged_files,
                 reviewed_at, high_value, oversized, files_changed, additions, deletions,
                 size_label, comments, scoring_version, input_hash
@@ -1539,6 +1810,10 @@ impl Db {
     /// 目标档案的 pinned/priority/on_board/status 等本地策展状态绝不能被源覆盖。
     /// 返回 true = 本次新插入。
     pub fn insert_pr_if_absent(&self, p: &serde_json::Value) -> Result<bool> {
+        Self::insert_pr_if_absent_on(&self.conn(), p)
+    }
+
+    fn insert_pr_if_absent_on(conn: &Connection, p: &serde_json::Value) -> Result<bool> {
         let importance_factors = match &p["importance_factors"] {
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Array(_) => serde_json::to_string(&p["importance_factors"])?,
@@ -1549,7 +1824,7 @@ impl Db {
                 .then(|| p["head_sha"].as_str())
                 .flatten()
         });
-        let n = self.conn.execute(
+        let n = conn.execute(
             "INSERT OR IGNORE INTO prs(repo, number, title, author, url, head_sha, status, tags, role,
                 on_board, priority, pinned, ci_status, review_decision, turn, updated_at,
                 recent_commits, extras_detail, extras_updated_at, source, author_orgs,
@@ -1621,15 +1896,16 @@ impl Db {
                 agent_snapshots.push((review, findings, decisions));
             }
         }
-        let _tx = dst.conn.unchecked_transaction()?;
+        let conn = dst.conn();
+        let _tx = conn.unchecked_transaction()?;
         let mut inserted = 0usize;
         for p in &prs {
-            if dst.insert_pr_if_absent(p)? {
+            if Self::insert_pr_if_absent_on(&conn, p)? {
                 inserted += 1;
             }
         }
         for r in &reviews {
-            dst.upsert_local_review_scoped(endpoint, DEFAULT_SYNC_GENERATION, r)?;
+            Self::write_review(&conn, r, 0, endpoint, DEFAULT_SYNC_GENERATION)?;
         }
         for (review, findings, decisions) in &agent_snapshots {
             let repo = review["repo"].as_str().unwrap_or("");
@@ -1647,7 +1923,7 @@ impl Db {
             } else {
                 review["status"].as_str()
             };
-            dst.conn.execute(
+            conn.execute(
                 "INSERT INTO agent_reviews(
                     repo, number, session_id, workspace, requested_base_sha, requested_head_sha,
                     reviewed_base_sha, reviewed_head_sha, active_run_id, status, verdict, summary,
@@ -1684,12 +1960,12 @@ impl Db {
                     review["updated_at"].as_str(),
                 ],
             )?;
-            dst.conn.execute(
+            conn.execute(
                 "DELETE FROM agent_findings WHERE repo=?1 AND number=?2",
                 params![repo, number],
             )?;
             for finding in findings {
-                dst.conn.execute(
+                conn.execute(
                     "INSERT INTO agent_findings(
                         repo, number, fingerprint, severity, category, path, start_line, end_line,
                         title, evidence, suggestion, status, human_status, first_head_sha,
@@ -1716,7 +1992,7 @@ impl Db {
                     ],
                 )?;
             }
-            dst.conn.execute(
+            conn.execute(
                 "DELETE FROM agent_decisions WHERE repo=?1 AND number=?2",
                 params![repo, number],
             )?;
@@ -1732,7 +2008,7 @@ impl Db {
                 } else {
                     decision["resolved_at"].as_str().map(str::to_owned)
                 };
-                dst.conn.execute(
+                conn.execute(
                     "INSERT INTO agent_decisions(
                         repo, number, run_id, kind, title, context, options_json,
                         review_event, merge_method, status, answer, result, created_at, resolved_at)
@@ -1764,22 +2040,23 @@ impl Db {
     /// 批量删除 PR：墓碑 + prs + reviews + diff_cache 一个事务。
     /// 返回实际删除的 PR 行数（墓碑对全部 keys 记账——已不存在的键删了也安全）。
     pub fn delete_prs(&self, keys: &[(String, i64)]) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         let mut deleted = 0usize;
         for (repo, number) in keys {
-            self.conn.execute(
+            conn.execute(
                 "INSERT OR REPLACE INTO deleted_prs(repo, number, deleted_at) VALUES (?1,?2,?3)",
                 params![repo, number, now()],
             )?;
-            deleted += self.conn.execute(
+            deleted += conn.execute(
                 "DELETE FROM prs WHERE repo=?1 AND number=?2",
                 params![repo, number],
             )?;
-            self.conn.execute(
+            conn.execute(
                 "DELETE FROM reviews WHERE repo=?1 AND number=?2",
                 params![repo, number],
             )?;
-            self.conn.execute(
+            conn.execute(
                 "DELETE FROM diff_cache WHERE repo=?1 AND number=?2",
                 params![repo, number],
             )?;
@@ -1790,7 +2067,7 @@ impl Db {
                 "agent_reviews",
                 "kimi_acp_sessions",
             ] {
-                self.conn.execute(
+                conn.execute(
                     &format!("DELETE FROM {table} WHERE repo=?1 AND number=?2"),
                     params![repo, number],
                 )?;
@@ -1803,7 +2080,11 @@ impl Db {
     /// 墓碑查询：该 (repo, number) 是否已被本地删除。
     /// 所有「自动/半自动」插入 prs 的路径（如 Inbox + 预评审）必须先过这关。
     pub fn is_tombstoned(&self, repo: &str, number: i64) -> Result<bool> {
-        let n: i64 = self.conn.query_row(
+        Self::is_tombstoned_on(&self.conn(), repo, number)
+    }
+
+    fn is_tombstoned_on(conn: &Connection, repo: &str, number: i64) -> Result<bool> {
+        let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM deleted_prs WHERE repo=?1 AND number=?2",
             params![repo, number],
             |r| r.get(0),
@@ -1813,14 +2094,16 @@ impl Db {
 
     /// Inbox / URL 入库：墓碑检查与“不存在才插入”放在同一事务，返回真实新增结果。
     pub fn insert_pr_from_inbox(&self, p: &serde_json::Value) -> Result<InsertPrOutcome> {
-        let tx = self.conn.unchecked_transaction()?;
-        if self.is_tombstoned(
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        if Self::is_tombstoned_on(
+            &conn,
             p["repo"].as_str().unwrap_or(""),
             p["number"].as_i64().unwrap_or(0),
         )? {
             return Ok(InsertPrOutcome::Tombstoned);
         }
-        let inserted = self.insert_pr_if_absent(p)?;
+        let inserted = Self::insert_pr_if_absent_on(&conn, p)?;
         tx.commit()?;
         Ok(if inserted {
             InsertPrOutcome::Inserted
@@ -1831,14 +2114,14 @@ impl Db {
 
     pub fn tombstone_count(&self) -> Result<i64> {
         Ok(self
-            .conn
+            .conn()
             .query_row("SELECT COUNT(*) FROM deleted_prs", [], |r| r.get(0))?)
     }
 
     /// 清空墓碑（「清空删除记录」入口）：之后刷新/手动加入可正常回库。
     /// 返回清掉的条数。
     pub fn clear_tombstones(&self) -> Result<usize> {
-        Ok(self.conn.execute("DELETE FROM deleted_prs", [])?)
+        Ok(self.conn().execute("DELETE FROM deleted_prs", [])?)
     }
 
     // ── 持久 agent review ──
@@ -1928,7 +2211,7 @@ impl Db {
     }
 
     fn enqueue_agent_review_inner(
-        &self,
+        conn: &Connection,
         repo: &str,
         number: i64,
         kind: &str,
@@ -1937,8 +2220,7 @@ impl Db {
         parent: Option<&str>,
         workspace: &str,
     ) -> Result<i64> {
-        if let Some(id) = self
-            .conn
+        if let Some(id) = conn
             .query_row(
                 "SELECT id FROM agent_review_runs
                  WHERE repo=?1 AND number=?2
@@ -1949,7 +2231,7 @@ impl Db {
             )
             .optional()?
         {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews SET active_run_id=?1, updated_at=?2
                  WHERE repo=?3 AND number=?4",
                 params![id, now(), repo, number],
@@ -1957,7 +2239,7 @@ impl Db {
             return Ok(id);
         }
 
-        let previous = Self::agent_review_on(&self.conn, repo, number)?;
+        let previous = Self::agent_review_on(conn, repo, number)?;
         let inherited_parent = if kind == "initial" && parent.is_none() {
             previous
                 .as_ref()
@@ -1968,7 +2250,7 @@ impl Db {
         let parent = parent.or(inherited_parent);
         let session_id = previous.as_ref().and_then(|r| r["session_id"].as_str());
         let ts = now();
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO agent_review_runs(
                 repo, number, kind, status, base_sha, head_sha, parent_head_sha,
                 session_id, workspace, created_at)
@@ -1977,8 +2259,8 @@ impl Db {
                 repo, number, kind, base, head, parent, session_id, workspace, ts
             ],
         )?;
-        let id = self.conn.last_insert_rowid();
-        self.conn.execute(
+        let id = conn.last_insert_rowid();
+        conn.execute(
             "INSERT INTO agent_reviews(
                 repo, number, session_id, workspace, requested_base_sha, requested_head_sha,
                 active_run_id, status, error, acknowledged_at, created_at, updated_at)
@@ -2005,15 +2287,17 @@ impl Db {
         parent: Option<&str>,
         workspace: &str,
     ) -> Result<i64> {
-        let tx = self.conn.unchecked_transaction()?;
-        let id =
-            self.enqueue_agent_review_inner(repo, number, kind, base, head, parent, workspace)?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let id = Self::enqueue_agent_review_inner(
+            &conn, repo, number, kind, base, head, parent, workspace,
+        )?;
         tx.commit()?;
         Ok(id)
     }
 
     pub fn get_agent_run(&self, run_id: i64) -> Result<Option<serde_json::Value>> {
-        Self::agent_run_by_id(&self.conn, run_id)
+        Self::agent_run_by_id(&self.conn(), run_id)
     }
 
     pub fn next_agent_run(&self) -> Result<Option<serde_json::Value>> {
@@ -2023,23 +2307,24 @@ impl Db {
             Self::AGENT_RUN_COLUMNS
         );
         Ok(self
-            .conn
+            .conn()
             .query_row(&sql, [], Self::agent_run_from_row)
             .optional()?)
     }
 
     pub fn mark_agent_run_running(&self, run_id: i64) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         let ts = now();
-        let n = self.conn.execute(
+        let n = conn.execute(
             "UPDATE agent_review_runs
              SET status='running', started_at=?1, finished_at=NULL, error=NULL
              WHERE id=?2 AND status='queued'",
             params![ts, run_id],
         )?;
         if n > 0 {
-            if let Some(run) = Self::agent_run_by_id(&self.conn, run_id)? {
-                self.conn.execute(
+            if let Some(run) = Self::agent_run_by_id(&conn, run_id)? {
+                conn.execute(
                     "UPDATE agent_reviews SET status='running', active_run_id=?1, updated_at=?2
                      WHERE repo=?3 AND number=?4 AND active_run_id=?1",
                     params![
@@ -2062,8 +2347,9 @@ impl Db {
     ) -> Result<bool> {
         let report = serde_json::to_value(report)?;
         let report_json = serde_json::to_string(&report)?;
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(run) = Self::agent_run_by_id(&self.conn, run_id)? else {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(run) = Self::agent_run_by_id(&conn, run_id)? else {
             return Ok(false);
         };
         if !matches!(
@@ -2074,9 +2360,8 @@ impl Db {
         }
         let repo = run["repo"].as_str().unwrap_or("");
         let number = run["number"].as_i64().unwrap_or(0);
-        let review = Self::agent_review_on(&self.conn, repo, number)?;
-        let pr_head = self
-            .conn
+        let review = Self::agent_review_on(&conn, repo, number)?;
+        let pr_head = conn
             .query_row(
                 "SELECT head_sha FROM prs WHERE repo=?1 AND number=?2",
                 params![repo, number],
@@ -2104,14 +2389,14 @@ impl Db {
         });
         if !valid {
             let ts = now();
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_review_runs
                  SET status='superseded', report_json=?1, finished_at=?2,
                      error='superseded by a newer baseline'
                  WHERE id=?3",
                 params![report_json, ts, run_id],
             )?;
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews
                  SET active_run_id=NULL, status='failed', error='agent run superseded', updated_at=?1
                  WHERE repo=?2 AND number=?3 AND active_run_id=?4",
@@ -2152,7 +2437,7 @@ impl Db {
                 .get("options")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!([]));
-            self.conn.execute(
+            conn.execute(
                 "INSERT INTO agent_decisions(
                     repo, number, run_id, kind, title, context, options_json,
                     review_event, merge_method, status, created_at)
@@ -2178,7 +2463,7 @@ impl Db {
         let reconcile_findings =
             scope_complete && !matches!(run["kind"].as_str(), Some("ci_recheck") | Some("edit"));
         if reconcile_findings {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT fingerprint FROM agent_findings
                  WHERE repo=?1 AND number=?2 AND status='open'",
             )?;
@@ -2204,8 +2489,7 @@ impl Db {
                     });
                 let reported_id = finding["id"].as_str().filter(|id| !id.is_empty());
                 let existing = match reported_id {
-                    Some(id) => self
-                        .conn
+                    Some(id) => conn
                         .query_row(
                             "SELECT fingerprint FROM agent_findings
                          WHERE repo=?1 AND number=?2 AND CAST(id AS TEXT)=?3",
@@ -2217,8 +2501,7 @@ impl Db {
                 };
                 let existing = match existing {
                     Some(fingerprint) => Some(fingerprint),
-                    None => self
-                        .conn
+                    None => conn
                         .query_row(
                             "SELECT fingerprint FROM agent_findings
                          WHERE repo=?1 AND number=?2 AND fingerprint=?3",
@@ -2247,7 +2530,7 @@ impl Db {
                 } else {
                     "open"
                 };
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO agent_findings(
                         repo, number, fingerprint, severity, category, path, start_line, end_line,
                         title, evidence, suggestion, status, first_head_sha, last_head_sha,
@@ -2282,8 +2565,7 @@ impl Db {
             let resolved_findings = report["resolved_findings"].as_array().unwrap_or(&empty);
             for finding in resolved_findings {
                 let identifier = finding["fingerprint"].as_str().unwrap_or("");
-                let existing = self
-                    .conn
+                let existing = conn
                     .query_row(
                         "SELECT fingerprint FROM agent_findings
                      WHERE repo=?1 AND number=?2 AND (fingerprint=?3 OR CAST(id AS TEXT)=?3)",
@@ -2298,7 +2580,7 @@ impl Db {
                 } else {
                     "fixed"
                 };
-                self.conn.execute(
+                conn.execute(
                     "UPDATE agent_findings
                      SET status=?1, last_head_sha=?2, resolution_note=?3, updated_at=?4
                      WHERE repo=?5 AND number=?6 AND fingerprint=?7",
@@ -2315,7 +2597,7 @@ impl Db {
             }
             let missing = expected.difference(&seen).cloned().collect::<Vec<_>>();
             if !missing.is_empty() {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = conn.prepare(
                     "UPDATE agent_findings
                      SET status='stale', last_head_sha=?1,
                          resolution_note='missing from re-review', updated_at=?2
@@ -2349,7 +2631,7 @@ impl Db {
         } else {
             "completed"
         };
-        self.conn.execute(
+        conn.execute(
             "UPDATE agent_review_runs
              SET scope_complete=?1, report_json=?2, status=?3, error=?4,
                  finished_at=CASE WHEN ?3 IN ('completed','failed') THEN ?5 ELSE NULL END
@@ -2364,7 +2646,7 @@ impl Db {
             ],
         )?;
         if failed || !waiting {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews SET
                     session_id=COALESCE(?1, session_id), workspace=?2,
                     reviewed_base_sha=CASE WHEN ?3 THEN ?4 ELSE reviewed_base_sha END,
@@ -2390,7 +2672,7 @@ impl Db {
                 ],
             )?;
         } else {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews SET
                     session_id=COALESCE(?1, session_id), workspace=?2,
                     status='waiting_decision', verdict=?3, summary=?4, validation=?5,
@@ -2414,18 +2696,19 @@ impl Db {
     }
 
     fn finish_agent_run(&self, run_id: i64, status: &str, error: Option<&str>) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(run) = Self::agent_run_by_id(&self.conn, run_id)? else {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(run) = Self::agent_run_by_id(&conn, run_id)? else {
             return Ok(false);
         };
         let ts = now();
-        let n = self.conn.execute(
+        let n = conn.execute(
             "UPDATE agent_review_runs SET status=?1, error=?2, finished_at=?3
              WHERE id=?4 AND status IN ('queued','running','preparing','validating','waiting_decision')",
             params![status, error, ts, run_id],
         )?;
         if n > 0 {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews SET status=?1, error=?2, active_run_id=NULL, updated_at=?3
                  WHERE repo=?4 AND number=?5 AND active_run_id=?6",
                 params![
@@ -2455,9 +2738,10 @@ impl Db {
     }
 
     pub fn recover_agent_runs(&self, active_run_ids: &[i64]) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         let candidates = {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT id FROM agent_review_runs
                  WHERE status IN ('running','preparing','validating') ORDER BY id",
             )?;
@@ -2470,17 +2754,17 @@ impl Db {
             if active_run_ids.contains(&run_id) {
                 continue;
             }
-            let Some(run) = Self::agent_run_by_id(&self.conn, run_id)? else {
+            let Some(run) = Self::agent_run_by_id(&conn, run_id)? else {
                 continue;
             };
-            let n = self.conn.execute(
+            let n = conn.execute(
                 "UPDATE agent_review_runs
                  SET status='queued', started_at=NULL, finished_at=NULL, error=NULL
                  WHERE id=?1 AND status IN ('running','preparing','validating')",
                 params![run_id],
             )?;
             if n > 0 {
-                self.conn.execute(
+                conn.execute(
                     "UPDATE agent_reviews SET status='queued', error=NULL, updated_at=?1
                      WHERE repo=?2 AND number=?3 AND active_run_id=?4",
                     params![
@@ -2498,12 +2782,13 @@ impl Db {
     }
 
     pub fn load_agent_review(&self, repo: &str, number: i64) -> Result<Option<serde_json::Value>> {
-        Self::agent_review_on(&self.conn, repo, number)
+        Self::agent_review_on(&self.conn(), repo, number)
     }
 
     pub fn list_agent_reviews(&self) -> Result<Vec<serde_json::Value>> {
         let sql = format!("SELECT {} FROM agent_reviews", Self::AGENT_REVIEW_COLUMNS);
-        let mut stmt = self.conn.prepare(&sql)?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |row| Self::agent_review_from_row(row, 0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2511,7 +2796,15 @@ impl Db {
     }
 
     pub fn list_agent_findings(&self, repo: &str, number: i64) -> Result<Vec<serde_json::Value>> {
-        let mut stmt = self.conn.prepare(
+        Self::list_agent_findings_on(&self.conn(), repo, number)
+    }
+
+    fn list_agent_findings_on(
+        conn: &Connection,
+        repo: &str,
+        number: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = conn.prepare(
             "SELECT id, repo, number, fingerprint, severity, category, path, start_line, end_line,
                     title, evidence, suggestion, status, human_status, first_head_sha,
                     last_head_sha, resolution_note, updated_at
@@ -2570,27 +2863,54 @@ impl Db {
         "id, repo, number, run_id, kind, title, context, options_json, review_event,
          merge_method, status, answer, result, created_at, resolved_at";
 
-    fn agent_decision_by_id(&self, id: i64) -> Result<Option<serde_json::Value>> {
+    fn agent_decision_by_id(conn: &Connection, id: i64) -> Result<Option<serde_json::Value>> {
         let sql = format!(
             "SELECT {} FROM agent_decisions WHERE id=?1",
             Self::AGENT_DECISION_COLUMNS
         );
-        Ok(self
-            .conn
+        Ok(conn
             .query_row(&sql, params![id], Self::agent_decision_from_row)
             .optional()?)
     }
 
     pub fn list_agent_decisions(&self, repo: &str, number: i64) -> Result<Vec<serde_json::Value>> {
+        Self::list_agent_decisions_on(&self.conn(), repo, number)
+    }
+
+    fn list_agent_decisions_on(
+        conn: &Connection,
+        repo: &str,
+        number: i64,
+    ) -> Result<Vec<serde_json::Value>> {
         let sql = format!(
             "SELECT {} FROM agent_decisions WHERE repo=?1 AND number=?2 ORDER BY id",
             Self::AGENT_DECISION_COLUMNS
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![repo, number], Self::agent_decision_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn detail_data(&self, repo: &str, number: i64) -> Result<DetailData> {
+        Self::detail_data_on(&self.conn(), repo, number)
+    }
+
+    fn detail_data_on(conn: &Connection, repo: &str, number: i64) -> Result<DetailData> {
+        let row = Self::get_pr_full_on(conn, repo, number)?;
+        let head_sha = row
+            .as_ref()
+            .and_then(|row| row["head_sha"].as_str())
+            .unwrap_or("");
+        Ok(DetailData {
+            review: Self::get_review_on(conn, repo, number)?,
+            diff: Self::get_diff_for_head_on(conn, repo, number, head_sha)?,
+            agent: Self::agent_review_on(conn, repo, number)?,
+            findings: Self::list_agent_findings_on(conn, repo, number)?,
+            decisions: Self::list_agent_decisions_on(conn, repo, number)?,
+            row,
+        })
     }
 
     pub fn list_needs_you(&self) -> Result<Vec<serde_json::Value>> {
@@ -2607,7 +2927,8 @@ impl Db {
                ON p.repo=ar.repo AND p.number=ar.number
              ORDER BY ar.updated_at DESC"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |r| {
                 let mut review = Self::agent_review_from_row(r, 0)?;
@@ -2661,7 +2982,7 @@ impl Db {
     }
 
     pub fn acknowledge_agent_review(&self, repo: &str, number: i64) -> Result<bool> {
-        Ok(self.conn.execute(
+        Ok(self.conn().execute(
             "UPDATE agent_reviews SET acknowledged_at=?1, updated_at=?1
              WHERE repo=?2 AND number=?3",
             params![now(), repo, number],
@@ -2673,15 +2994,16 @@ impl Db {
         id: i64,
         answer: &str,
     ) -> Result<Option<serde_json::Value>> {
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(decision) = self.agent_decision_by_id(id)? else {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(decision) = Self::agent_decision_by_id(&conn, id)? else {
             return Ok(None);
         };
         if decision["status"].as_str() != Some("open") {
             return Ok(None);
         }
         let ts = now();
-        let answered = self.conn.execute(
+        let answered = conn.execute(
             "UPDATE agent_decisions
              SET status='answered', answer=?1, resolved_at=?2 WHERE id=?3 AND status='open'",
             params![answer, ts, id],
@@ -2690,14 +3012,14 @@ impl Db {
             return Ok(None);
         }
         if let Some(run_id) = decision["run_id"].as_i64() {
-            let n = self.conn.execute(
+            let n = conn.execute(
                 "UPDATE agent_review_runs
                  SET status='queued', started_at=NULL, finished_at=NULL, error=NULL
                  WHERE id=?1 AND status='waiting_decision'",
                 params![run_id],
             )?;
             if n > 0 {
-                self.conn.execute(
+                conn.execute(
                     "UPDATE agent_reviews SET status='queued', updated_at=?1
                      WHERE repo=?2 AND number=?3 AND active_run_id=?4",
                     params![
@@ -2709,7 +3031,7 @@ impl Db {
                 )?;
             }
         }
-        let decision = self.agent_decision_by_id(id)?;
+        let decision = Self::agent_decision_by_id(&conn, id)?;
         tx.commit()?;
         Ok(decision)
     }
@@ -2723,19 +3045,20 @@ impl Db {
         closed: bool,
         auto_rereview: bool,
     ) -> Result<Option<i64>> {
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(review) = Self::agent_review_on(&self.conn, repo, number)? else {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(review) = Self::agent_review_on(&conn, repo, number)? else {
             return Ok(None);
         };
         let ts = now();
         if closed {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_review_runs SET status='cancelled', finished_at=?1
                  WHERE repo=?2 AND number=?3
                    AND status IN ('queued','running','preparing','validating','waiting_decision')",
                 params![ts, repo, number],
             )?;
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews
                  SET status='closed', active_run_id=NULL, last_ci_status=?1, updated_at=?2
                  WHERE repo=?3 AND number=?4",
@@ -2749,19 +3072,19 @@ impl Db {
         let stale = !current_head.is_empty()
             && reviewed.is_some_and(|reviewed| !reviewed.is_empty() && reviewed != current_head);
         if stale {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_review_runs SET status='superseded', finished_at=?1,
                         error='superseded by a newer PR head'
                  WHERE repo=?2 AND number=?3 AND head_sha<>?4
                    AND status IN ('queued','running','preparing','validating','waiting_decision')",
                 params![ts, repo, number, current_head],
             )?;
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_decisions SET status='superseded', resolved_at=?1
                  WHERE repo=?2 AND number=?3 AND status='open'",
                 params![ts, repo, number],
             )?;
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews
                  SET status='stale', active_run_id=NULL, acknowledged_at=NULL, updated_at=?1
                  WHERE repo=?2 AND number=?3",
@@ -2771,7 +3094,7 @@ impl Db {
             && reviewed == Some(current_head)
             && review["status"].as_str() == Some("stale")
         {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews SET status='completed', updated_at=?1
                  WHERE repo=?2 AND number=?3",
                 params![ts, repo, number],
@@ -2786,7 +3109,7 @@ impl Db {
             )
         });
         if ci_changed {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE agent_reviews SET last_ci_status=?1,
                     acknowledged_at=CASE WHEN ?2 THEN NULL ELSE acknowledged_at END,
                     updated_at=?3
@@ -2797,7 +3120,7 @@ impl Db {
 
         let mut queued = None;
         if stale && auto_rereview {
-            let already_attempted: i64 = self.conn.query_row(
+            let already_attempted: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM agent_review_runs
                  WHERE repo=?1 AND number=?2 AND kind='rereview' AND head_sha=?3
                    AND status IN ('failed','cancelled')",
@@ -2810,7 +3133,8 @@ impl Db {
                     .or_else(|| review["reviewed_base_sha"].as_str())
                     .unwrap_or("");
                 let workspace = review["workspace"].as_str().unwrap_or("");
-                queued = Some(self.enqueue_agent_review_inner(
+                queued = Some(Self::enqueue_agent_review_inner(
+                    &conn,
                     repo,
                     number,
                     "rereview",
@@ -2826,7 +3150,8 @@ impl Db {
                 .or_else(|| review["reviewed_base_sha"].as_str())
                 .unwrap_or("");
             let workspace = review["workspace"].as_str().unwrap_or("");
-            queued = Some(self.enqueue_agent_review_inner(
+            queued = Some(Self::enqueue_agent_review_inner(
+                &conn,
                 repo,
                 number,
                 "ci_recheck",
@@ -2840,15 +3165,16 @@ impl Db {
         Ok(queued)
     }
 
-    pub fn prepare_agent_run_snapshot(
+    pub fn put_agent_run_snapshot(
         &self,
         run_id: i64,
         base_sha: &str,
         head_sha: &str,
-        workspace: &str,
+        diff: &str,
     ) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(run) = Self::agent_run_by_id(&self.conn, run_id)? else {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(run) = Self::agent_run_by_id(&tx, run_id)? else {
             return Ok(false);
         };
         if run["status"].as_str() != Some("queued") {
@@ -2856,7 +3182,50 @@ impl Db {
         }
         let repo = run["repo"].as_str().unwrap_or("");
         let number = run["number"].as_i64().unwrap_or(0);
-        let review = Self::agent_review_on(&self.conn, repo, number)?;
+        let active = Self::agent_review_on(&tx, repo, number)?
+            .is_some_and(|review| review["active_run_id"].as_i64() == Some(run_id));
+        if !active {
+            return Ok(false);
+        }
+        let expected_base = run["base_sha"].as_str().unwrap_or("");
+        let expected_head = run["head_sha"].as_str().unwrap_or("");
+        if run["kind"].as_str() == Some("edit")
+            && (expected_base != base_sha || expected_head != head_sha)
+        {
+            return Ok(false);
+        }
+        Self::put_diff_for_head_on(&tx, repo, number, head_sha, diff)?;
+        let updated = tx.execute(
+            "UPDATE prs SET head_sha=?1
+             WHERE repo=?2 AND number=?3
+               AND (head_sha IS NULL OR head_sha='' OR head_sha=?4 OR head_sha=?1)",
+            params![head_sha, repo, number, expected_head],
+        )?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn prepare_agent_run_snapshot(
+        &self,
+        run_id: i64,
+        base_sha: &str,
+        head_sha: &str,
+        workspace: &str,
+    ) -> Result<bool> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(run) = Self::agent_run_by_id(&conn, run_id)? else {
+            return Ok(false);
+        };
+        if run["status"].as_str() != Some("queued") {
+            return Ok(false);
+        }
+        let repo = run["repo"].as_str().unwrap_or("");
+        let number = run["number"].as_i64().unwrap_or(0);
+        let review = Self::agent_review_on(&conn, repo, number)?;
         let reviewed = review
             .as_ref()
             .and_then(|review| review["reviewed_head_sha"].as_str())
@@ -2877,13 +3246,13 @@ impl Db {
         } else {
             "initial"
         };
-        let n = self.conn.execute(
+        let n = conn.execute(
             "UPDATE agent_review_runs
              SET kind=?1, base_sha=?2, head_sha=?3, parent_head_sha=?4, workspace=?5
              WHERE id=?6 AND status='queued'",
             params![kind, base_sha, head_sha, parent, workspace, run_id],
         )?;
-        self.conn.execute(
+        conn.execute(
             "UPDATE agent_reviews
              SET requested_base_sha=?1, requested_head_sha=?2, workspace=?3, updated_at=?4
              WHERE repo=?5 AND number=?6 AND active_run_id=?7",
@@ -2894,7 +3263,7 @@ impl Db {
     }
 
     pub fn set_agent_run_parent(&self, run_id: i64, parent_head_sha: Option<&str>) -> Result<bool> {
-        Ok(self.conn.execute(
+        Ok(self.conn().execute(
             "UPDATE agent_review_runs SET parent_head_sha=?1
              WHERE id=?2 AND status IN ('queued','running','preparing')",
             params![parent_head_sha, run_id],
@@ -2902,15 +3271,16 @@ impl Db {
     }
 
     pub fn set_agent_run_session(&self, run_id: i64, session_id: &str) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(run) = Self::agent_run_by_id(&self.conn, run_id)? else {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(run) = Self::agent_run_by_id(&conn, run_id)? else {
             return Ok(false);
         };
-        let n = self.conn.execute(
+        let n = conn.execute(
             "UPDATE agent_review_runs SET session_id=?1 WHERE id=?2",
             params![session_id, run_id],
         )?;
-        self.conn.execute(
+        conn.execute(
             "UPDATE agent_reviews SET session_id=?1, updated_at=?2
              WHERE repo=?3 AND number=?4 AND active_run_id=?5",
             params![
@@ -2931,7 +3301,7 @@ impl Db {
         result: &str,
         success: bool,
     ) -> Result<bool> {
-        Ok(self.conn.execute(
+        Ok(self.conn().execute(
             "UPDATE agent_decisions SET result=?1, status=?2, resolved_at=?3 WHERE id=?4",
             params![
                 result,
@@ -2944,14 +3314,14 @@ impl Db {
 
     pub fn set_finding_human_status(&self, id: i64, status: &str) -> Result<bool> {
         let status = (!status.is_empty()).then_some(status);
-        Ok(self.conn.execute(
+        Ok(self.conn().execute(
             "UPDATE agent_findings SET human_status=?1, updated_at=?2 WHERE id=?3",
             params![status, now(), id],
         )? > 0)
     }
 
     pub fn mark_local_review_success(&self, repo: &str, number: i64) -> Result<bool> {
-        Ok(self.conn.execute(
+        Ok(self.conn().execute(
             "UPDATE prs SET status='reviewed', updated_at=?1
              WHERE repo=?2 AND number=?3 AND status IN ('pending','failed')",
             params![now(), repo, number],
@@ -2972,10 +3342,19 @@ impl Db {
         number: i64,
         head_sha: &str,
     ) -> Result<Option<String>> {
+        Self::get_diff_for_head_on(&self.conn(), repo, number, head_sha)
+    }
+
+    fn get_diff_for_head_on(
+        conn: &Connection,
+        repo: &str,
+        number: i64,
+        head_sha: &str,
+    ) -> Result<Option<String>> {
         if head_sha.is_empty() {
             return Ok(None);
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT diff FROM diff_cache
              WHERE repo=?1 AND number=?2 AND head_sha=?3",
         )?;
@@ -2990,8 +3369,18 @@ impl Db {
         head_sha: &str,
         diff: &str,
     ) -> Result<()> {
+        Self::put_diff_for_head_on(&self.conn(), repo, number, head_sha, diff)
+    }
+
+    fn put_diff_for_head_on(
+        conn: &Connection,
+        repo: &str,
+        number: i64,
+        head_sha: &str,
+        diff: &str,
+    ) -> Result<()> {
         anyhow::ensure!(!head_sha.is_empty(), "diff 缓存 head_sha 不能为空");
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO diff_cache(repo, number, diff, fetched_at, head_sha)
              VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(repo, number) DO UPDATE SET diff=excluded.diff,
@@ -2999,6 +3388,24 @@ impl Db {
             params![repo, number, diff, now(), head_sha],
         )?;
         Ok(())
+    }
+
+    pub fn set_diff_sums_for_head(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: &str,
+        adds: i64,
+        dels: i64,
+        only_if_empty: bool,
+    ) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE prs SET additions=?1, deletions=?2
+             WHERE repo=?3 AND number=?4 AND head_sha=?5
+               AND (?6=0 OR additions IS NULL)",
+            params![adds, dels, repo, number, head_sha, only_if_empty],
+        )?;
+        Ok(n > 0)
     }
 }
 
@@ -3011,6 +3418,51 @@ mod tests {
             "repo": repo, "number": n, "title": title, "author": "a", "url": "u",
             "head_sha": "s", "status": "pending", "updated_at": "2026-01-01T00:00:00",
         })
+    }
+
+    #[test]
+    fn cloned_handles_share_connection_and_transaction() {
+        fn assert_shared_handle<T: Clone + Send + Sync>() {}
+        assert_shared_handle::<Db>();
+
+        let db = Db::open_memory().unwrap();
+        let cloned = db.clone();
+        assert!(Arc::ptr_eq(&db.conn, &cloned.conn));
+        {
+            let conn = db.conn();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            conn.execute("INSERT INTO prs(repo, number) VALUES ('o/r', 1)", [])
+                .unwrap();
+        }
+        assert!(cloned.pr_exists("o/r", 1).unwrap());
+        db.conn().execute_batch("ROLLBACK").unwrap();
+        assert!(!cloned.pr_exists("o/r", 1).unwrap());
+    }
+
+    #[test]
+    fn cloned_handles_run_public_methods_concurrently() {
+        const WORKERS: usize = 4;
+        const ITEMS_PER_WORKER: usize = 20;
+
+        let db = Db::open_memory().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for item in 0..ITEMS_PER_WORKER {
+                        let number = (worker * ITEMS_PER_WORKER + item + 1) as i64;
+                        db.upsert_pr(&pr_json("o/r", number, "concurrent")).unwrap();
+                        assert!(db.pr_exists("o/r", number).unwrap());
+                        assert!(!db.list_prs(&[]).unwrap().is_empty());
+                    }
+                });
+            }
+        });
+
+        assert_eq!(db.list_pr_keys().unwrap().len(), WORKERS * ITEMS_PER_WORKER);
     }
 
     #[test]
@@ -3196,7 +3648,7 @@ mod tests {
 
         let db = Db::open(&path).unwrap();
         let version: i32 = db
-            .conn
+            .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
@@ -3342,17 +3794,17 @@ mod tests {
         assert_eq!(review["input_hash"].as_str().unwrap().len(), 64);
         assert_eq!(review["reviewed_at"], "2026-01-01T12:00:00Z");
         let high_value: i64 = db
-            .conn
+            .conn()
             .query_row("SELECT high_value FROM reviews", [], |r| r.get(0))
             .unwrap();
         assert_eq!(high_value, 1);
         let todo_updated: String = db
-            .conn
+            .conn()
             .query_row("SELECT updated_at FROM todos", [], |r| r.get(0))
             .unwrap();
         assert_eq!(todo_updated, "2026-01-01T12:00:00Z");
         let diff_fetched: String = db
-            .conn
+            .conn()
             .query_row("SELECT fetched_at FROM diff_cache", [], |r| r.get(0))
             .unwrap();
         assert_eq!(diff_fetched, "2026-01-01T12:00:00Z");
@@ -3399,7 +3851,7 @@ mod tests {
             "h1"
         );
         let integrity: String = backup
-            .conn
+            .conn()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(integrity, "ok");
@@ -3651,7 +4103,7 @@ mod tests {
         let outbox = db.outbox_drain_for_sync("https://a.example").unwrap();
         assert_eq!(outbox.len(), 2);
         assert_eq!(
-            db.conn
+            db.conn()
                 .query_row(
                     "SELECT COUNT(*) FROM outbox WHERE endpoint='https://a.example' AND generation<>0",
                     [],
@@ -3869,13 +4321,13 @@ mod tests {
             .unwrap();
         db.enqueue_agent_review("o/r", 1, "initial", "b", "s", None, "w")
             .unwrap();
-        db.conn
+        db.conn()
             .execute(
                 "INSERT INTO agent_findings(repo,number,fingerprint) VALUES ('o/r',1,'f')",
                 [],
             )
             .unwrap();
-        db.conn
+        db.conn()
             .execute(
                 "INSERT INTO agent_decisions(repo,number,kind) VALUES ('o/r',1,'clarification')",
                 [],
@@ -3949,14 +4401,14 @@ mod tests {
         assert_eq!(db.list_prs(&[]).unwrap()[0]["ci_status"], "success");
         assert_eq!(db.list_prs(&[]).unwrap()[0]["ci_head_sha"], "h1");
 
-        db.conn
+        db.conn()
             .execute(
                 "UPDATE prs SET head_sha='h2' WHERE repo='o/r' AND number=1",
                 [],
             )
             .unwrap();
         assert!(db.list_prs(&[]).unwrap()[0]["ci_status"].is_null());
-        db.conn
+        db.conn()
             .execute(
                 "UPDATE prs SET ci_status='failure' WHERE repo='o/r' AND number=1",
                 [],
@@ -4054,7 +4506,7 @@ mod tests {
         db.upsert_local_review_scoped("", 0, &legacy).unwrap();
         let stored = db.get_review("o/r", 1).unwrap().unwrap();
         assert_eq!(stored["scoring_version"], "legacy-algorithm");
-        migrate_review_scoring(&db.conn).unwrap();
+        migrate_review_scoring(&db.conn()).unwrap();
         let stored = db.get_review("o/r", 1).unwrap().unwrap();
         assert_eq!(stored["scoring_version"], "legacy-algorithm");
         assert_eq!(stored["score"], 9.9);
@@ -4136,7 +4588,7 @@ mod tests {
         assert_eq!(stored["input_hash"].as_str().unwrap().len(), 64);
         assert_eq!(stored["reviewed_at"], "2026-01-01T12:00:00Z");
         let high_value: i64 = db
-            .conn
+            .conn()
             .query_row("SELECT high_value FROM reviews", [], |r| r.get(0))
             .unwrap();
         assert_eq!(high_value, 1);
@@ -4318,7 +4770,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.upsert_pr(&pr_json("o/r", 1, "t")).unwrap();
         // 拆掉 outbox 表让 INSERT 失败 → 事务整体回滚，prs.status 不变
-        db.conn.execute_batch("DROP TABLE outbox").unwrap();
+        db.conn().execute_batch("DROP TABLE outbox").unwrap();
         assert!(
             db.local_pr_update_scoped("", 0, "o/r", 1, "status", &serde_json::json!("reviewed"))
                 .is_err()
@@ -4338,7 +4790,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.local_pr_update_scoped("", 0, "o/r", 1, "pinned", &serde_json::json!(1))
             .unwrap();
-        db.conn
+        db.conn()
             .execute(
                 "INSERT INTO outbox(kind, payload, created_at) VALUES ('pr', '{bad', 't')",
                 [],
@@ -4428,17 +4880,17 @@ mod tests {
         validate_database(&path).unwrap();
         let db = Db::open(&path).unwrap();
         let version: i32 = db
-            .conn
+            .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         let title: String = db
-            .conn
+            .conn()
             .query_row("SELECT title FROM deep_reviews", [], |r| r.get(0))
             .unwrap();
         assert_eq!(title, "legacy workspace");
         let legacy_tables: i64 = db
-            .conn
+            .conn()
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type='table' AND name IN ('deep_reviews', 'deep_findings')",
@@ -4451,7 +4903,7 @@ mod tests {
 
         let memory = Db::open_memory().unwrap();
         let new_tables: i64 = memory
-            .conn
+            .conn()
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type='table' AND name IN ('deep_reviews', 'deep_findings')",
@@ -4540,14 +4992,16 @@ mod tests {
                 "agent_review_runs",
                 "agent_reviews",
             ] {
-                db.conn.execute(&format!("DROP TABLE {table}"), []).unwrap();
+                db.conn()
+                    .execute(&format!("DROP TABLE {table}"), [])
+                    .unwrap();
             }
-            db.conn.pragma_update(None, "user_version", 10).unwrap();
+            db.conn().pragma_update(None, "user_version", 10).unwrap();
         }
 
         let db = Db::open(&path).unwrap();
         let version: i32 = db
-            .conn
+            .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
@@ -4563,7 +5017,7 @@ mod tests {
             "agent_decisions",
         ] {
             let count: i64 = db
-                .conn
+                .conn()
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
                     params![table],
@@ -4586,17 +5040,21 @@ mod tests {
     #[test]
     fn migrate_v12_creates_legacy_kimi_acp_sessions_and_delete_cleans_it() {
         let db = Db::open_memory().unwrap();
-        db.conn.execute("DROP TABLE kimi_acp_sessions", []).unwrap();
-        db.conn.pragma_update(None, "user_version", 11).unwrap();
-        let db = Db::migrate(db.conn).unwrap();
+        db.conn()
+            .execute("DROP TABLE kimi_acp_sessions", [])
+            .unwrap();
+        db.conn().pragma_update(None, "user_version", 11).unwrap();
+        let conn = Arc::try_unwrap(db.conn).unwrap_or_else(|_| panic!("unique test connection"));
+        let conn = conn.into_inner().unwrap_or_else(|e| e.into_inner());
+        let db = Db::migrate(conn).unwrap();
         assert_eq!(SCHEMA_VERSION, 12);
         let version: i32 = db
-            .conn
+            .conn()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, 12);
         let tables: i64 = db
-            .conn
+            .conn()
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type='table' AND name='kimi_acp_sessions'",
@@ -4607,7 +5065,7 @@ mod tests {
         assert_eq!(tables, 1);
 
         db.upsert_pr(&pr_json("o/r", 1, "title")).unwrap();
-        db.conn
+        db.conn()
             .execute(
                 "INSERT INTO kimi_acp_sessions(
                     repo, number, session_id, cwd, workspace_root,
@@ -4628,7 +5086,7 @@ mod tests {
             .unwrap();
         assert_eq!(db.delete_prs(&[("o/r".into(), 1)]).unwrap(), 1);
         let remaining: i64 = db
-            .conn
+            .conn()
             .query_row("SELECT COUNT(*) FROM kimi_acp_sessions", [], |row| {
                 row.get(0)
             })
@@ -4660,13 +5118,13 @@ mod tests {
         for id in [first, second, third] {
             start_run(&db, id);
         }
-        db.conn
+        db.conn()
             .execute(
                 "UPDATE agent_review_runs SET status='preparing' WHERE id=?1",
                 params![second],
             )
             .unwrap();
-        db.conn
+        db.conn()
             .execute(
                 "UPDATE agent_review_runs SET status='validating' WHERE id=?1",
                 params![third],
@@ -5052,7 +5510,7 @@ mod tests {
                 .contains(&serde_json::json!("open_decision"))
         }));
         let runs: i64 = dst
-            .conn
+            .conn()
             .query_row("SELECT COUNT(*) FROM agent_review_runs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(runs, 0);
@@ -5117,7 +5575,7 @@ mod tests {
             .enqueue_agent_review("o/r", 1, "initial", "b", "h1", None, "w")
             .unwrap();
         for status in ["queued", "running", "preparing"] {
-            db.conn
+            db.conn()
                 .execute(
                     "UPDATE agent_review_runs SET status=?1 WHERE id=?2",
                     params![status, run_id],
@@ -5129,7 +5587,7 @@ mod tests {
                 status
             );
         }
-        db.conn
+        db.conn()
             .execute(
                 "UPDATE agent_review_runs SET status='validating' WHERE id=?1",
                 params![run_id],
@@ -5210,7 +5668,7 @@ mod tests {
             "相同 CI 状态的轮询不得重复唤醒 run"
         );
         let ci_runs: i64 = db
-            .conn
+            .conn()
             .query_row(
                 "SELECT COUNT(*) FROM agent_review_runs WHERE kind='ci_recheck'",
                 [],
@@ -5260,7 +5718,7 @@ mod tests {
         );
         assert!(db.outbox_drain_for_sync("").unwrap().is_empty());
         assert!(!db.mark_local_review_success("o/r", 1).unwrap());
-        db.conn
+        db.conn()
             .execute(
                 "UPDATE prs SET status='failed' WHERE repo='o/r' AND number=1",
                 [],
@@ -5379,5 +5837,119 @@ mod tests {
         assert_eq!(row["priority"], 2);
         assert_eq!(row["pinned"], 1);
         assert_eq!(row["status"], "pending");
+    }
+
+    #[test]
+    fn detail_data_reads_one_head_while_a_concurrent_writer_waits() {
+        let db = Db::open_memory().unwrap();
+        let mut pr = pr_json("o/r", 1, "h1");
+        pr["head_sha"] = serde_json::json!("h1");
+        db.upsert_pr(&pr).unwrap();
+        db.put_diff_for_head("o/r", 1, "h1", "diff-h1").unwrap();
+        db.upsert_remote_review(&serde_json::json!({
+            "repo": "o/r", "number": 1, "head_sha": "h1",
+            "reviewed_at": "2026-01-01T00:00:00Z", "summary": "review-h1"
+        }))
+        .unwrap();
+
+        let conn = db.conn();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let mut pr = pr_json("o/r", 1, "h2");
+                pr["head_sha"] = serde_json::json!("h2");
+                db.upsert_pr(&pr).unwrap();
+                db.put_diff_for_head("o/r", 1, "h2", "diff-h2").unwrap();
+            })
+        };
+        started_rx.recv().unwrap();
+        let snapshot = Db::detail_data_on(&conn, "o/r", 1).unwrap();
+        assert_eq!(snapshot.row.unwrap()["head_sha"], "h1");
+        assert_eq!(snapshot.review.unwrap()["head_sha"], "h1");
+        assert_eq!(snapshot.diff.as_deref(), Some("diff-h1"));
+        drop(conn);
+        writer.join().unwrap();
+
+        let current = db.detail_data("o/r", 1).unwrap();
+        assert_eq!(current.row.unwrap()["head_sha"], "h2");
+        assert_eq!(current.diff.as_deref(), Some("diff-h2"));
+    }
+
+    #[test]
+    fn agent_snapshot_rejects_cancelled_runs_and_conflicting_heads() {
+        let db = Db::open_memory().unwrap();
+        agent_pr(&db, 1, "h1");
+        db.put_diff_for_head("o/r", 1, "h1", "old-diff").unwrap();
+        let cancelled = db
+            .enqueue_agent_review("o/r", 1, "initial", "b1", "h1", None, "w")
+            .unwrap();
+        assert!(db.cancel_agent_run(cancelled).unwrap());
+        assert!(
+            !db.put_agent_run_snapshot(cancelled, "b2", "h2", "cancelled-diff")
+                .unwrap()
+        );
+        assert_eq!(db.pr_head_sha("o/r", 1).unwrap().as_deref(), Some("h1"));
+        assert_eq!(
+            db.get_diff_for_head("o/r", 1, "h1").unwrap().as_deref(),
+            Some("old-diff")
+        );
+
+        let run = db
+            .enqueue_agent_review("o/r", 1, "initial", "b1", "h1", None, "w")
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE prs SET head_sha='h3' WHERE repo='o/r' AND number=1",
+                [],
+            )
+            .unwrap();
+        assert!(
+            !db.put_agent_run_snapshot(run, "b2", "h2", "conflicting-diff")
+                .unwrap()
+        );
+        assert_eq!(db.pr_head_sha("o/r", 1).unwrap().as_deref(), Some("h3"));
+        assert_eq!(
+            db.get_diff_for_head("o/r", 1, "h1").unwrap().as_deref(),
+            Some("old-diff")
+        );
+        assert!(
+            db.put_agent_run_snapshot(run, "b3", "h3", "new-diff")
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_diff_for_head("o/r", 1, "h3").unwrap().as_deref(),
+            Some("new-diff")
+        );
+    }
+
+    #[test]
+    fn diff_sums_cannot_cross_a_head_change() {
+        let db = Db::open_memory().unwrap();
+        let mut pr = pr_json("o/r", 1, "h1");
+        pr["head_sha"] = serde_json::json!("h1");
+        db.upsert_pr(&pr).unwrap();
+        assert!(
+            db.set_diff_sums_for_head("o/r", 1, "h1", 1, 2, false)
+                .unwrap()
+        );
+        db.conn()
+            .execute(
+                "UPDATE prs SET head_sha='h2' WHERE repo='o/r' AND number=1",
+                [],
+            )
+            .unwrap();
+        assert!(
+            !db.set_diff_sums_for_head("o/r", 1, "h1", 90, 80, false)
+                .unwrap()
+        );
+        let row = db.get_pr_full("o/r", 1).unwrap().unwrap();
+        assert_eq!(row["additions"], 1);
+        assert_eq!(row["deletions"], 2);
+        assert!(
+            db.set_diff_sums_for_head("o/r", 1, "h2", 3, 4, false)
+                .unwrap()
+        );
     }
 }
