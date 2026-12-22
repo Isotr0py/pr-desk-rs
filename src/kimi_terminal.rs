@@ -406,6 +406,23 @@ impl KimiTerminal {
         self.runtime.input().is_closed()
     }
 
+    pub fn close_remote(&mut self) {
+        if let KimiTerminalInput::Remote(backend) = self.runtime.input_mut() {
+            backend.close();
+        }
+    }
+
+    pub fn last_io_error(&self) -> Option<&TerminalIoError> {
+        self.runtime.last_io_error()
+    }
+
+    pub fn remote_exit_code(&self) -> Option<Option<u32>> {
+        match self.runtime.input() {
+            KimiTerminalInput::Local(_) => None,
+            KimiTerminalInput::Remote(backend) => backend.exit_code(),
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, theme: &str) {
         let config = self.runtime.config_mut();
         config.theme = crate::theme::terminal_theme(theme);

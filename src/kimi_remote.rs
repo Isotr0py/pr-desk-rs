@@ -388,6 +388,10 @@ impl RemoteTerminal {
         }
     }
 
+    pub fn exit_code(&self) -> Option<Option<u32>> {
+        self.state.exit_code
+    }
+
     fn pump_events(&mut self) {
         loop {
             match self.events.try_recv() {
@@ -649,6 +653,22 @@ async fn run_bridge_with_connect_timeout(
     emit(&events, &repaint, RemoteEvent::Closed { generation }).await;
 }
 
+fn connection_failure(error: WebSocketError) -> String {
+    let detail = match &error {
+        WebSocketError::Http(response) => response
+            .body()
+            .as_deref()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .and_then(|body| body["error"].as_str().map(str::to_string))
+            .filter(|message| !message.trim().is_empty()),
+        _ => None,
+    };
+    match detail {
+        Some(detail) => format!("remote terminal connection failed: {error}: {detail}"),
+        None => format!("remote terminal connection failed: {error}"),
+    }
+}
+
 async fn run_connection(
     request: Request<()>,
     generation: u64,
@@ -665,7 +685,7 @@ async fn run_connection(
         _ = wait_for_shutdown(close) => return Ok(()),
         result = tokio::time::timeout(connect_timeout, &mut connecting) => {
             match result {
-                Ok(result) => result.map_err(|error| format!("remote terminal connection failed: {error}"))?,
+                Ok(result) => result.map_err(connection_failure)?,
                 Err(_) => return Err(format!("remote terminal connection timed out after {connect_timeout:?}")),
             }
         }
@@ -937,6 +957,20 @@ mod tests {
     }
 
     #[test]
+    fn websocket_rejection_includes_server_error_body() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(429)
+            .body(Some(
+                br#"{"error":"at most four Kimi sessions are allowed","code":"rate_limited"}"#
+                    .to_vec(),
+            ))
+            .unwrap();
+        let message = connection_failure(WebSocketError::Http(Box::new(response)));
+        assert!(message.contains("429 Too Many Requests"));
+        assert!(message.contains("at most four Kimi sessions are allowed"));
+    }
+
+    #[test]
     fn state_rejects_stale_generations_and_orders_replay_errors_and_exit() {
         let mut state = ConnectionState::new(2);
         assert!(!state.apply(&RemoteEvent::Output {
@@ -999,11 +1033,13 @@ mod tests {
         event_tx
             .try_send(RemoteEvent::Exit {
                 generation,
-                code: None,
+                code: Some(7),
             })
             .unwrap();
+        assert_eq!(terminal.exit_code(), None);
         let mut buf = [0_u8; 3];
         assert_eq!(terminal.poll_read(&mut buf), Ok(3));
+        assert_eq!(terminal.exit_code(), Some(Some(7)));
         assert_eq!(&buf, b"rep");
         assert!(!terminal.is_closed());
         assert_eq!(terminal.poll_read(&mut buf), Ok(3));

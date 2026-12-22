@@ -36,7 +36,7 @@ use pr_desk_rs::i18n::{tr, trf};
 
 use state::*;
 
-const MAX_PARKED_KIMI_TERMINALS: usize = 4;
+const MAX_PARKED_KIMI_TERMINALS: usize = 2;
 const MSG_BUDGET_PER_FRAME: usize = 64;
 
 fn message_supersedes(new: &Msg, previous: &Msg) -> bool {
@@ -219,7 +219,7 @@ fn notification_preview(
 
 struct ParkedKimiTerminal {
     terminal: kimi_terminal::KimiTerminal,
-    context: kimi_terminal::PreparedKimiContext,
+    context: Option<kimi_terminal::PreparedKimiContext>,
     last_used: Instant,
 }
 
@@ -314,6 +314,10 @@ impl RemoteConnectionTasks {
             .ok()
             .map(|completion| self.route(completion))
     }
+}
+
+fn dispose_in_background<T: Send + 'static>(value: T) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || drop(value))
 }
 
 fn shutdown_backend_in_background(
@@ -696,8 +700,11 @@ impl EguiApp {
         self.diff_requested = None;
         self.review_run_started = None;
         self.agent_confirm = None;
-        self.kimi_terminal = None;
-        self.kimi_terminal_cache.clear();
+        let active_terminal = self.kimi_terminal.take();
+        let parked_terminals = std::mem::take(&mut self.kimi_terminal_cache);
+        if active_terminal.is_some() || !parked_terminals.is_empty() {
+            let _ = dispose_in_background((active_terminal, parked_terminals));
+        }
         self.kimi_terminal_error.clear();
         self.kimi_terminal_preparing = false;
         self.kimi_context = None;
@@ -1113,15 +1120,11 @@ impl EguiApp {
         let Some(terminal) = self.kimi_terminal.take() else {
             return;
         };
-        let Some(context) = self.kimi_context.clone() else {
-            self.kimi_terminal = Some(terminal);
-            return;
-        };
         self.kimi_terminal_cache.insert(
             key,
             ParkedKimiTerminal {
                 terminal,
-                context,
+                context: self.kimi_context.clone(),
                 last_used: Instant::now(),
             },
         );
@@ -1134,7 +1137,10 @@ impl EguiApp {
             let Some(oldest) = oldest else {
                 break;
             };
-            self.kimi_terminal_cache.remove(&oldest);
+            if let Some(mut parked) = self.kimi_terminal_cache.remove(&oldest) {
+                parked.terminal.close_remote();
+                let _ = dispose_in_background(parked);
+            }
         }
     }
 
@@ -1195,15 +1201,18 @@ impl EguiApp {
         if self
             .kimi_terminal
             .as_ref()
-            .is_some_and(|terminal| terminal.key() == &key)
+            .is_some_and(|terminal| terminal.key() == &key && !terminal.is_closed())
             || self.kimi_terminal_preparing
             || !self.kimi_terminal_error.is_empty()
         {
             return;
         }
         if let Some(parked) = self.kimi_terminal_cache.remove(&key) {
-            let context_pending = !parked.context.context.git_ready;
-            self.kimi_context = Some(parked.context);
+            let context_pending = parked
+                .context
+                .as_ref()
+                .is_some_and(|context| !context.context.git_ready);
+            self.kimi_context = parked.context;
             if context_pending {
                 self.queue_kimi_context(key.clone());
             }
@@ -3013,6 +3022,47 @@ mod tests {
         assert!(status.is_none());
         assert!(prepared.is_none());
         assert!(error.is_empty());
+    }
+
+    #[test]
+    fn background_disposal_does_not_wait_for_blocked_drop() {
+        struct BlockingDrop {
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                let _ = self.started.send(());
+                let _ = self.release.recv();
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::sync_channel(1);
+        let caller = std::thread::spawn(move || {
+            let cleanup = dispose_in_background(BlockingDrop {
+                started: started_tx,
+                release: release_rx,
+            });
+            returned_tx.send(cleanup).unwrap();
+        });
+        let cleanup = match returned_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                let _ = release_tx.send(());
+                panic!("background disposal must return before Drop finishes: {error}");
+            }
+        };
+        caller.join().unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background disposal should start dropping the value");
+        assert!(!cleanup.is_finished());
+
+        release_tx.send(()).unwrap();
+        cleanup.join().unwrap();
     }
 
     #[test]

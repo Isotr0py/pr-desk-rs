@@ -1158,6 +1158,15 @@ fn kimi_session_tab(app: &mut EguiApp, ui: &mut Ui, lang: &str) {
         }
         if terminal.is_closed() {
             ui.weak(tr(lang, "kimi_cli_exited"));
+            if let Some(Some(code)) = terminal.remote_exit_code() {
+                ui.weak(trf(lang, "kimi_cli_exit_code", &[&code.to_string()]));
+            }
+        }
+        if let Some(error) = terminal.last_io_error() {
+            ui.colored_label(
+                kind_color(LineKind::Del, ui.visuals().dark_mode),
+                error.to_string(),
+            );
         }
         terminal.show(ui, &theme);
     } else if app.kimi_terminal_error.is_empty() {
