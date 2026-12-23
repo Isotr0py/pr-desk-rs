@@ -999,45 +999,18 @@ impl EguiApp {
         }
     }
 
-    /// 行点击（带修饰键语义）：
-    /// 无修饰 = 清多选 + 单选 + 打开详情；
-    /// Ctrl = toggle 进/出多选（集合为空时以当前选中行为起点扩充；不开详情——多选场景下面板频闪）；
-    /// Shift = 从锚点到本行（view_visible 序）范围入多选（不开详情）。
+    /// 行点击（带修饰键语义）：无修饰 = 清多选 + 单选；Ctrl = toggle；
+    /// Shift = 从锚点范围选。点击只更新选择，详情由双击或回车打开。
     pub fn row_clicked(&self, key: (String, i64), ctrl: bool, shift: bool) {
-        let open = !ctrl && !shift;
-        {
-            let mut a = self.app.lock_recover();
-            if shift {
-                let anchor = a.anchor.clone().unwrap_or_else(|| key.clone());
-                let view = a.view_visible.clone();
-                pr_desk_rs::selection::extend_range(&mut a.selection, &view, &anchor, &key);
-                if a.anchor.is_none() {
-                    a.anchor = Some(key.clone());
-                }
-            } else if ctrl {
-                // 标准多选手感（Explorer/Finder）：集合为空时当前选中行是多选起点，
-                // Ctrl 加选在其基础上扩充，而不是从空集合开始丢掉它
-                if a.selection.is_empty()
-                    && let Some(cur) = a.selected.clone()
-                    && cur != key
-                {
-                    a.selection.push(cur);
-                }
-                pr_desk_rs::selection::toggle(&mut a.selection, &key);
-                a.anchor = Some(key.clone());
-            } else {
-                a.selection.clear();
-                a.anchor = Some(key.clone());
-            }
-            a.selected = Some(key.clone());
-        }
-        if open {
-            let _ = self.cmd_tx.send(Cmd::OpenDrawer {
-                repo: key.0,
-                number: key.1,
-                refetch: true,
-            });
-        }
+        let mut a = self.app.lock_recover();
+        let view = a.view_visible.clone();
+        let App {
+            selection,
+            selected,
+            anchor,
+            ..
+        } = &mut *a;
+        pr_desk_rs::selection::handle_click(selection, selected, anchor, &view, &key, ctrl, shift);
     }
 
     /// 行右键：该行不在多选内则先单选它（多选内含它则不动多选），菜单由 UI 侧打开。
@@ -1814,8 +1787,11 @@ impl EguiApp {
             Msg::ReopenPanel => {
                 // 元数据补齐后重开面板（内容已变，身份不变）；
                 // refetch=false：这是刷新重载，不许再派发拉取命令（防 FetchPrMeta 死循环）
-                let sel = self.app.lock_recover().selected.clone();
-                if let Some((repo, number)) = sel {
+                let current = self
+                    .panel
+                    .as_ref()
+                    .map(|panel| (panel.repo.clone(), panel.number));
+                if let Some((repo, number)) = current {
                     let _ = self.cmd_tx.send(Cmd::OpenDrawer {
                         repo,
                         number,
@@ -1844,6 +1820,7 @@ impl EguiApp {
                 };
                 self.sync_inbox_selection();
                 if selected_removed {
+                    self.app.lock_recover().selected = None;
                     self.close_pr_panel();
                     return;
                 }
@@ -1898,7 +1875,7 @@ impl EguiApp {
                     a.status_gen = a.status_gen.wrapping_add(1);
                     a.status_msg_at = Some(Instant::now());
                 }
-                if panel_matches(&self.app, &repo, number) {
+                if panel_matches(&self.app, self.panel.is_some(), &repo, number) {
                     if self.review_run_started.is_none() {
                         self.review_run_started = Some(Instant::now());
                     }
@@ -1912,7 +1889,7 @@ impl EguiApp {
             Msg::ReviewDone { repo, number } => {
                 let lang = self.lang();
                 self.set_transient_status(trf(&lang, "review_done", &[&repo, &number.to_string()]));
-                if panel_matches(&self.app, &repo, number) {
+                if panel_matches(&self.app, self.panel.is_some(), &repo, number) {
                     self.review_run_started = None;
                     let _ = self.cmd_tx.send(Cmd::OpenDrawer {
                         repo: repo.clone(),
@@ -1933,7 +1910,7 @@ impl EguiApp {
                     "review_failed",
                     &[&repo, &number.to_string(), &err],
                 ));
-                if panel_matches(&self.app, &repo, number) {
+                if panel_matches(&self.app, self.panel.is_some(), &repo, number) {
                     self.review_run_started = None;
                     if let Some(p) = self.panel.as_mut() {
                         p.review_status = "failed".into();
@@ -1946,7 +1923,7 @@ impl EguiApp {
                 number,
             } => {
                 if self.app.lock_recover().cfg.active_profile == profile {
-                    if panel_matches(&self.app, &repo, number) {
+                    if panel_matches(&self.app, self.panel.is_some(), &repo, number) {
                         let _ = self.cmd_tx.send(Cmd::OpenDrawer {
                             repo,
                             number,
@@ -2107,7 +2084,7 @@ impl EguiApp {
             } => {
                 // 实时数据只刷当前打开的面板；None 的区块本次未拉取，保持不动。
                 // 面板已切走/关闭则丢弃（列表行已随落库 reload 更新）
-                if panel_matches(&self.app, &repo, number) {
+                if panel_matches(&self.app, self.panel.is_some(), &repo, number) {
                     if let Some(p) = self.panel.as_mut() {
                         if let Some(ci) = ci {
                             p.ci = ci;
@@ -2213,11 +2190,11 @@ impl EguiApp {
         true
     }
 
+    /// 关闭详情浮层，但保留列表的主选中和多选状态。
     pub(crate) fn close_pr_panel(&mut self) {
         if let Some(terminal) = self.kimi_terminal.as_ref() {
             terminal.surrender_focus();
         }
-        self.app.lock_recover().selected = None;
         self.panel = None;
         self.diff_files.clear();
         self.diff_requested = None;

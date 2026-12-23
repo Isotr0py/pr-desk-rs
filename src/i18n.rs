@@ -60,11 +60,11 @@ const ZH: &[(&str, &str)] = &[
     ("tab_inbox", "Inbox"),
     (
         "statusbar_hints",
-        "↑/↓ 移动 · PgUp/PgDn 翻页 · Enter 详情 · o 浏览器打开 · p 置顶 · 1/2/3 优先级 · Ctrl+V URL 导入 · Ctrl/Shift+点击多选 · / 搜索 · Esc 返回",
+        "↑/↓ 移动 · PgUp/PgDn 翻页 · 双击/Enter 详情 · o 浏览器打开 · p 置顶 · 1/2/3 优先级 · Ctrl+V URL 导入 · Ctrl/Shift+点击多选 · / 搜索 · Esc 返回",
     ),
     (
         "statusbar_hints_mac",
-        "↑/↓ 移动 · PgUp/PgDn 翻页 · Enter 详情 · o 浏览器打开 · p 置顶 · 1/2/3 优先级 · Cmd+V URL 导入 · Ctrl/Shift+点击多选 · / 搜索 · Esc 返回",
+        "↑/↓ 移动 · PgUp/PgDn 翻页 · 双击/Enter 详情 · o 浏览器打开 · p 置顶 · 1/2/3 优先级 · Cmd+V URL 导入 · Ctrl/Shift+点击多选 · / 搜索 · Esc 返回",
     ),
     (
         "statusbar_hints_inbox",
@@ -731,11 +731,11 @@ const EN: &[(&str, &str)] = &[
     ("tab_inbox", "Inbox"),
     (
         "statusbar_hints",
-        "↑/↓ move · PgUp/PgDn page · Enter details · o open in browser · p pin · 1/2/3 priority · Ctrl+V import URL · Ctrl/Shift+click multi-select · / search · Esc back",
+        "↑/↓ move · PgUp/PgDn page · Double-click/Enter details · o open in browser · p pin · 1/2/3 priority · Ctrl+V import URL · Ctrl/Shift+click multi-select · / search · Esc back",
     ),
     (
         "statusbar_hints_mac",
-        "↑/↓ move · PgUp/PgDn page · Enter details · o open in browser · p pin · 1/2/3 priority · Cmd+V import URL · Ctrl/Shift+click multi-select · / search · Esc back",
+        "↑/↓ move · PgUp/PgDn page · Double-click/Enter details · o open in browser · p pin · 1/2/3 priority · Cmd+V import URL · Ctrl/Shift+click multi-select · / search · Esc back",
     ),
     (
         "statusbar_hints_inbox",

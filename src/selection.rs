@@ -29,6 +29,38 @@ pub fn select_single(selection: &mut Vec<PrKey>, key: &PrKey) {
     selection.push(key.clone());
 }
 
+/// 列表点击只更新选择状态；打开详情由双击或回车单独触发。
+pub fn handle_click(
+    selection: &mut Vec<PrKey>,
+    selected: &mut Option<PrKey>,
+    anchor: &mut Option<PrKey>,
+    view: &[PrKey],
+    key: &PrKey,
+    ctrl: bool,
+    shift: bool,
+) {
+    if shift {
+        let range_anchor = anchor.clone().unwrap_or_else(|| key.clone());
+        extend_range(selection, view, &range_anchor, key);
+        if anchor.is_none() {
+            *anchor = Some(key.clone());
+        }
+    } else if ctrl {
+        if selection.is_empty()
+            && let Some(current) = selected.clone()
+            && current != *key
+        {
+            selection.push(current);
+        }
+        toggle(selection, key);
+        *anchor = Some(key.clone());
+    } else {
+        selection.clear();
+        *anchor = Some(key.clone());
+    }
+    *selected = Some(key.clone());
+}
+
 /// Shift+点击：view 序（可见行展示序）上 anchor 到 target 之间（含两端）全部并入
 /// selection（已有项不重复、不动顺序；新增项按 view 序追加）。
 /// anchor 或 target 不在 view 里时退化为单选 target。
@@ -90,6 +122,60 @@ mod tests {
         let mut s = vec![k("o/r", 1), k("o/r", 2)];
         select_single(&mut s, &k("a/b", 9));
         assert_eq!(s, vec![k("a/b", 9)]);
+    }
+
+    #[test]
+    fn click_handles_single_ctrl_and_shift_selection() {
+        let view = vec![k("o/r", 1), k("o/r", 2), k("o/r", 3), k("o/r", 4)];
+        let mut selection = Vec::new();
+        let mut selected = None;
+        let mut anchor = None;
+
+        handle_click(
+            &mut selection,
+            &mut selected,
+            &mut anchor,
+            &view,
+            &view[0],
+            false,
+            false,
+        );
+        assert_eq!(selected, Some(view[0].clone()));
+        assert!(selection.is_empty());
+
+        handle_click(
+            &mut selection,
+            &mut selected,
+            &mut anchor,
+            &view,
+            &view[1],
+            true,
+            false,
+        );
+        assert_eq!(selection, vec![view[0].clone(), view[1].clone()]);
+
+        handle_click(
+            &mut selection,
+            &mut selected,
+            &mut anchor,
+            &view,
+            &view[3],
+            false,
+            true,
+        );
+        assert_eq!(selection, view);
+
+        handle_click(
+            &mut selection,
+            &mut selected,
+            &mut anchor,
+            &view,
+            &view[2],
+            false,
+            false,
+        );
+        assert_eq!(selected, Some(view[2].clone()));
+        assert!(selection.is_empty());
     }
 
     #[test]

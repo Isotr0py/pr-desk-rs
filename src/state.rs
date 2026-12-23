@@ -846,13 +846,14 @@ pub fn find_row(a: &App, repo: &str, number: i64) -> Option<usize> {
 }
 
 /// 详情面板当前是否正打开指定 PR（评审进度/结果只刷对应面板）。
-/// 选中态存身份（repo, number），刷新后行序变化/行被移除都不影响匹配。
-pub fn panel_matches(app: &Arc<Mutex<App>>, repo: &str, number: i64) -> bool {
-    let a = app.lock_recover();
-    a.selected
-        .as_ref()
-        .map(|(r, n)| r == repo && *n == number)
-        .unwrap_or(false)
+/// 列表选择在浮窗关闭后仍保留，因此必须同时检查浮窗开关和选中身份。
+pub fn panel_matches(app: &Arc<Mutex<App>>, panel_open: bool, repo: &str, number: i64) -> bool {
+    panel_open
+        && app
+            .lock_recover()
+            .selected
+            .as_ref()
+            .is_some_and(|(r, n)| r == repo && *n == number)
 }
 
 pub fn head_matches(current: Option<&str>, expected: &str) -> bool {
@@ -1492,16 +1493,17 @@ mod tests {
     }
 
     #[test]
-    fn panel_matches_identity_surviving_row_removal() {
+    fn panel_matches_requires_open_panel_and_identity() {
         let app = test_app(vec![serde_json::json!({"repo": "o/r", "number": 1})]);
         app.lock_recover().selected = Some(("o/r".into(), 1));
-        assert!(panel_matches(&app, "o/r", 1));
-        assert!(!panel_matches(&app, "o/r", 2));
-        assert!(!panel_matches(&app, "x/y", 1));
+        assert!(panel_matches(&app, true, "o/r", 1));
+        assert!(!panel_matches(&app, false, "o/r", 1));
+        assert!(!panel_matches(&app, true, "o/r", 2));
+        assert!(!panel_matches(&app, true, "x/y", 1));
         app.lock_recover().rows = Vec::new();
-        assert!(panel_matches(&app, "o/r", 1));
+        assert!(panel_matches(&app, true, "o/r", 1));
         app.lock_recover().selected = None;
-        assert!(!panel_matches(&app, "o/r", 1));
+        assert!(!panel_matches(&app, true, "o/r", 1));
     }
 
     #[test]

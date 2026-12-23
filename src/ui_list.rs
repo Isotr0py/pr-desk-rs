@@ -1494,10 +1494,17 @@ fn pr_row(
     }
     paint_cell(ui, cell(12), &row.age, small.clone(), weak);
 
-    // 点击（带修饰键语义）
+    // 单击只选择，双击才打开详情，避免多选过程中反复弹出浮窗。
     if resp.clicked() {
         let mods = ui.ctx().input(|i| i.modifiers);
         app.row_clicked(row.key.clone(), mods.ctrl, mods.shift);
+        if resp.double_clicked() && !mods.ctrl && !mods.shift {
+            let _ = app.cmd_tx.send(Cmd::OpenDrawer {
+                repo: row.key.0.clone(),
+                number: row.key.1,
+                refetch: true,
+            });
+        }
     }
     // hover 快捷按钮：打开 / pin / 看板 / 跳过（行右缘的小按钮区）
     // painter 绘制 + interact 注册热区：不参与布局——scope_builder/ui.put 会把
