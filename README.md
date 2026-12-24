@@ -307,6 +307,16 @@ decision and result. Kimi plugins and MCP tools are not an OS-level sandbox, so
 the approval boundary does not replace isolating untrusted repositories or
 configuring CLI permissions.
 
+## AstrBot database plugin
+
+The optional [AstrBot plugin](plugin/README.md) gives a trusted AstrBot Agent
+direct SQL access to a PR Desk SQLite database and provides authenticated
+synchronization endpoints. It does not implement GitHub fetching, LLM reviews,
+or a Web admin UI. Full reads, writes and DDL are enabled by default without
+per-statement confirmation: back up the database, grant access only to trusted
+agents and sessions, and enable read-only mode when writes are unnecessary. See
+the Chinese plugin guide for installation, configuration, tools and sync setup.
+
 ## Testing
 
 Run `npm --prefix webui ci` in a fresh checkout or after frontend lockfile

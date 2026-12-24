@@ -279,6 +279,7 @@ pub fn apply_pull_scoped(
     let conn = db.conn();
     let new_pr_keys = (|| -> Result<Vec<(String, i64)>> {
         let tx = conn.unchecked_transaction()?;
+        Db::apply_sync_deletions_on(&tx, body)?;
         let existing = Db::existing_pr_keys_on(&tx, &keys)?;
         let mut seen = std::collections::HashSet::new();
         let new_pr_keys = keys
@@ -550,6 +551,87 @@ mod tests {
                 .new_pr_keys
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn apply_pull_deletions_run_before_current_row_upserts() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_pr(&serde_json::json!({"repo": "o/r", "number": 1, "title": "old pr"}))
+            .unwrap();
+        db.upsert_pr(&serde_json::json!({"repo": "o/r", "number": 2, "title": "other pr"}))
+            .unwrap();
+        db.upsert_remote_review(&serde_json::json!({
+            "repo": "o/r", "number": 1, "head_sha": "old", "summary": "pr review"
+        }))
+        .unwrap();
+        db.upsert_remote_review(&serde_json::json!({
+            "repo": "o/r", "number": 2, "head_sha": "h", "summary": "old review"
+        }))
+        .unwrap();
+        db.upsert_remote_review(&serde_json::json!({
+            "repo": "o/r", "number": 2, "head_sha": "keep", "summary": "keep review"
+        }))
+        .unwrap();
+        db.upsert_todo(&serde_json::json!({"id": 1, "text": "old todo"}))
+            .unwrap();
+        let body = serde_json::json!({
+            "deletions": [
+                {"table": "prs", "repo": "o/r", "number": 1},
+                {"table": "reviews", "repo": "o/r", "number": 2, "head_sha": "h"},
+                {"table": "todos", "id": 1}
+            ],
+            "prs": [{"repo": "o/r", "number": 1, "title": "current pr"}],
+            "reviews": [{
+                "repo": "o/r", "number": 2, "head_sha": "h", "summary": "current review"
+            }],
+            "todos": [{"id": 1, "text": "current todo"}],
+            "server_time": "43"
+        });
+
+        let summary = apply_pull_scoped(&db, "", 0, &body).unwrap();
+        assert_eq!(summary.new_pr_keys, vec![("o/r".to_string(), 1)]);
+        assert_eq!(
+            db.get_pr_full("o/r", 1).unwrap().unwrap()["title"],
+            "current pr"
+        );
+        assert!(db.is_tombstoned("o/r", 1).unwrap());
+        assert!(db.list_reviews_of("o/r", 1).unwrap().is_empty());
+        let reviews = db.list_reviews_of("o/r", 2).unwrap();
+        assert_eq!(reviews.len(), 2);
+        assert!(
+            reviews
+                .iter()
+                .any(|review| review["head_sha"] == "h" && review["summary"] == "current review")
+        );
+        assert!(reviews.iter().any(|review| review["head_sha"] == "keep"));
+        let todo: String = db
+            .conn()
+            .query_row("SELECT text FROM todos WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(todo, "current todo");
+        assert_eq!(db.get_cursor_scoped("", 0).unwrap().as_deref(), Some("43"));
+    }
+
+    #[test]
+    fn apply_pull_invalid_deletion_rolls_back_transaction() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_pr(&serde_json::json!({"repo": "o/r", "number": 1, "title": "keep"}))
+            .unwrap();
+        db.set_cursor_scoped("", 0, "old").unwrap();
+        let body = serde_json::json!({
+            "deletions": [
+                {"table": "prs", "repo": "o/r", "number": 1},
+                {"table": "todos", "id": 0}
+            ],
+            "prs": [{"repo": "o/r", "number": 2, "title": "must not apply"}],
+            "server_time": "new"
+        });
+
+        assert!(apply_pull_scoped(&db, "", 0, &body).is_err());
+        assert!(db.pr_exists("o/r", 1).unwrap());
+        assert!(!db.pr_exists("o/r", 2).unwrap());
+        assert!(!db.is_tombstoned("o/r", 1).unwrap());
+        assert_eq!(db.get_cursor_scoped("", 0).unwrap().as_deref(), Some("old"));
     }
 
     #[test]
