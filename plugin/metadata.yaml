@@ -1,0 +1,6 @@
+name: astrbot_plugin_github_pr_review
+desc: 让 AstrBot Agent 直接完整操作 PR Desk SQLite 数据库，默认开放 SQL 读写、DDL 和原子批量事务，并提供同步接口。
+version: 1.0.0
+astrbot_version: ">=4.30,<5"
+author: Isotr0py
+repo: https://github.com/Isotr0py/pr-desk-rs

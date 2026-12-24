@@ -1,0 +1,28 @@
+{
+  "database_path": {
+    "description": "PR Desk SQLite 数据库路径；留空使用插件数据目录下的 pr_desk.db，相对路径同样以该目录为基准。",
+    "type": "string",
+    "default": ""
+  },
+  "agent_read_only": {
+    "description": "仅禁止 Agent 的 execute 和 batch 写操作，不影响同步接口。",
+    "type": "bool",
+    "default": false
+  },
+  "default_rows": {
+    "description": "Agent 查询默认返回的最大行数。",
+    "type": "int",
+    "default": 200
+  },
+  "max_rows": {
+    "description": "Agent 查询允许返回的最大行数上限。",
+    "type": "int",
+    "default": 1000
+  },
+  "sync_token": {
+    "description": "PR Desk 同步接口的共享密钥；留空禁用同步。",
+    "type": "string",
+    "default": "",
+    "secret": true
+  }
+}

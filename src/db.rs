@@ -1631,6 +1631,88 @@ impl Db {
         Ok(pending)
     }
 
+    fn sync_deletion_pr_key(deletion: &serde_json::Value) -> Result<(&str, i64)> {
+        let repo = deletion["repo"].as_str().unwrap_or("");
+        let mut parts = repo.split('/');
+        let owner = parts.next().unwrap_or_default();
+        let name = parts.next().unwrap_or_default();
+        anyhow::ensure!(
+            !owner.is_empty()
+                && !name.is_empty()
+                && owner.trim() == owner
+                && name.trim() == name
+                && parts.next().is_none(),
+            "sync_pull deletion 的 repo 无效：{repo:?}"
+        );
+        let number = deletion["number"].as_i64().unwrap_or(0);
+        anyhow::ensure!(number > 0, "sync_pull deletion 的 number 必须为正整数");
+        Ok((repo, number))
+    }
+
+    pub(crate) fn apply_sync_deletions_on(
+        conn: &Connection,
+        body: &serde_json::Value,
+    ) -> Result<()> {
+        let Some(value) = body.get("deletions") else {
+            return Ok(());
+        };
+        let deletions = value
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("sync_pull 响应的 deletions 必须是数组"))?;
+        for deletion in deletions {
+            let table = deletion["table"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("sync_pull deletion 缺少有效 table"))?;
+            match table {
+                "prs" => {
+                    let (repo, number) = Self::sync_deletion_pr_key(deletion)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO deleted_prs(repo, number, deleted_at)
+                         VALUES (?1,?2,?3)",
+                        params![repo, number, now()],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM prs WHERE repo=?1 AND number=?2",
+                        params![repo, number],
+                    )?;
+                    for table in [
+                        "reviews",
+                        "diff_cache",
+                        "agent_decisions",
+                        "agent_findings",
+                        "agent_review_runs",
+                        "agent_reviews",
+                        "kimi_acp_sessions",
+                    ] {
+                        conn.execute(
+                            &format!("DELETE FROM {table} WHERE repo=?1 AND number=?2"),
+                            params![repo, number],
+                        )?;
+                    }
+                }
+                "reviews" => {
+                    let (repo, number) = Self::sync_deletion_pr_key(deletion)?;
+                    let head_sha = deletion["head_sha"].as_str().unwrap_or("");
+                    anyhow::ensure!(
+                        !head_sha.is_empty(),
+                        "sync_pull deletion 的 head_sha 不能为空"
+                    );
+                    conn.execute(
+                        "DELETE FROM reviews WHERE repo=?1 AND number=?2 AND head_sha=?3",
+                        params![repo, number, head_sha],
+                    )?;
+                }
+                "todos" => {
+                    let id = deletion["id"].as_i64().unwrap_or(0);
+                    anyhow::ensure!(id > 0, "sync_pull deletion 的 id 必须为正整数");
+                    conn.execute("DELETE FROM todos WHERE id=?1", params![id])?;
+                }
+                _ => anyhow::bail!("sync_pull deletion 的 table 未知：{table}"),
+            }
+        }
+        Ok(())
+    }
+
     pub fn begin_sync_pull_response(
         &self,
         endpoint: &str,
@@ -1646,6 +1728,7 @@ impl Db {
             active: true,
         };
         let result = (|| -> Result<_> {
+            Self::apply_sync_deletions_on(&pending.conn, body)?;
             let prs = body["prs"].as_array().cloned().unwrap_or_default();
             let reviews = body["reviews"].as_array().cloned().unwrap_or_default();
             let todos = body["todos"].as_array().cloned().unwrap_or_default();
@@ -5813,6 +5896,163 @@ mod tests {
         );
         assert!(pending.iter().any(|review| review["head_sha"] == "h2"));
         assert!(db.unpushed_reviews_for_sync("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_pull_deletions_remove_all_types_and_pr_related_rows() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_pr(&pr_json("o/r", 1, "delete pr")).unwrap();
+        db.upsert_pr(&pr_json("o/r", 2, "keep pr")).unwrap();
+        db.upsert_remote_review(&review_json("o/r", 1, "s", 8.0))
+            .unwrap();
+        db.upsert_remote_review(&review_json("o/r", 2, "delete-head", 8.0))
+            .unwrap();
+        db.upsert_remote_review(&review_json("o/r", 2, "keep-head", 7.0))
+            .unwrap();
+        db.put_diff_for_head("o/r", 1, "s", "diff").unwrap();
+        db.enqueue_agent_review("o/r", 1, "initial", "b", "s", None, "w")
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO agent_findings(repo,number,fingerprint) VALUES ('o/r',1,'f')",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO agent_decisions(repo,number,kind) VALUES ('o/r',1,'clarification')",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO kimi_acp_sessions(
+                    repo, number, session_id, cwd, workspace_root,
+                    base_sha, head_sha, created_at, updated_at)
+                 VALUES ('o/r',1,'session','cwd','workspace','b','s','t','t')",
+                [],
+            )
+            .unwrap();
+        db.upsert_todo(&serde_json::json!({"id": 1, "text": "delete"}))
+            .unwrap();
+        db.upsert_todo(&serde_json::json!({"id": 2, "text": "keep"}))
+            .unwrap();
+
+        let body = serde_json::json!({
+            "prs": [], "reviews": [], "todos": [], "server_time": "42",
+            "deletions": [
+                {"table": "prs", "repo": "o/r", "number": 1},
+                {"table": "reviews", "repo": "o/r", "number": 2, "head_sha": "delete-head"},
+                {"table": "todos", "id": 1}
+            ]
+        });
+        let summary = db
+            .begin_sync_pull_response("", 0, &body, &[])
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert_eq!(
+            (summary.pr_count, summary.review_count, summary.todo_count),
+            (0, 0, 0)
+        );
+        assert!(!db.pr_exists("o/r", 1).unwrap());
+        assert!(db.pr_exists("o/r", 2).unwrap());
+        assert!(db.is_tombstoned("o/r", 1).unwrap());
+        assert!(db.list_reviews_of("o/r", 1).unwrap().is_empty());
+        let reviews = db.list_reviews_of("o/r", 2).unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["head_sha"], "keep-head");
+        assert!(db.get_diff_for_head("o/r", 1, "s").unwrap().is_none());
+        assert!(db.load_agent_review("o/r", 1).unwrap().is_none());
+        assert!(db.list_agent_findings("o/r", 1).unwrap().is_empty());
+        assert!(db.list_agent_decisions("o/r", 1).unwrap().is_empty());
+        for table in ["agent_review_runs", "kimi_acp_sessions"] {
+            let count: i64 = db
+                .conn()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} 应随 PR 删除");
+        }
+        let todo_ids: Vec<i64> = db
+            .conn()
+            .prepare("SELECT id FROM todos ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(todo_ids, vec![2]);
+        assert_eq!(db.get_cursor_scoped("", 0).unwrap().as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn sync_pull_legacy_response_without_deletions_preserves_pending_replay() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_pr(&pr_json("o/r", 1, "local")).unwrap();
+        db.local_pr_update_scoped("", 0, "o/r", 1, "priority", &serde_json::json!(9))
+            .unwrap();
+        let mut remote = pr_json("o/r", 1, "remote");
+        remote["priority"] = serde_json::json!(2);
+        let body = serde_json::json!({
+            "prs": [remote],
+            "reviews": [review_json("o/r", 1, "s", 8.0)],
+            "todos": [{"id": 7, "text": "legacy"}],
+            "server_time": "9"
+        });
+
+        let summary = db
+            .begin_sync_pull_response("", 0, &body, &[])
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert_eq!(
+            (summary.pr_count, summary.review_count, summary.todo_count),
+            (1, 1, 1)
+        );
+        assert_eq!(db.get_pr_full("o/r", 1).unwrap().unwrap()["priority"], 9);
+        assert_eq!(db.outbox_drain_for_sync("").unwrap().len(), 1);
+        assert_eq!(db.list_reviews_of("o/r", 1).unwrap().len(), 1);
+        let todo_count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM todos WHERE id=7", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(todo_count, 1);
+        assert_eq!(db.get_cursor_scoped("", 0).unwrap().as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn sync_pull_invalid_deletion_rolls_back_earlier_deletions_and_tombstones() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_pr(&pr_json("o/r", 1, "keep")).unwrap();
+        db.set_cursor_scoped("", 0, "old").unwrap();
+        for invalid in [
+            serde_json::json!({"table": "unknown", "id": 2}),
+            serde_json::json!({"table": "prs", "repo": "invalid", "number": 1}),
+            serde_json::json!({"table": "prs", "repo": "o/r", "number": 0}),
+            serde_json::json!({"table": "reviews", "repo": "o/r", "number": 1, "head_sha": ""}),
+            serde_json::json!({"table": "todos", "id": 0}),
+        ] {
+            let body = serde_json::json!({
+                "prs": [{"repo": "o/r", "number": 2, "title": "must not apply"}],
+                "reviews": [], "todos": [], "server_time": "new",
+                "deletions": [
+                    {"table": "prs", "repo": "o/r", "number": 1},
+                    invalid
+                ]
+            });
+            assert!(
+                db.begin_sync_pull_response("", 0, &body, &[]).is_err(),
+                "非法 deletion 应被拒绝：{invalid}"
+            );
+            assert!(db.pr_exists("o/r", 1).unwrap());
+            assert!(!db.pr_exists("o/r", 2).unwrap());
+            assert!(!db.is_tombstoned("o/r", 1).unwrap());
+            assert_eq!(db.get_cursor_scoped("", 0).unwrap().as_deref(), Some("old"));
+        }
     }
 
     #[test]
